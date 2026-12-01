@@ -37,6 +37,9 @@ struct fit_advisor_solve_input {
     std::vector<int64_t>   capacity;    // per allocation device: bytes the weights may take (free - overheads - margin - pad)
     bool   move_draft_block = false;    // the MTP layers and the output head may change home
     double time_limit_s     = 10;
+    // a tie-break towards layouts that keep layers whole: every group placed away from its layer's home (and the draft
+    // block away from the last trunk layer's card) costs this fraction of the request time of the groups at home
+    double move_penalty_frac = 0;
     const std::vector<double> * seed = nullptr; // a previous solution with the same groups and devices, as a start
 };
 

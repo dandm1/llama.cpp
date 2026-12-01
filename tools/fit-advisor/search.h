@@ -23,6 +23,10 @@ struct fit_advisor_search_options {
     uint32_t max_slots  = 1;     // from the workload's concurrency
     int8_t base_flash_attn    = -1;   // the user's -fa
     bool   base_no_kv_offload = false;
+    // layouts that keep layers whole win ties: every tensor group placed away from its layer's card adds this fraction
+    // of the request time to the score, so it decides only between layouts the model cannot tell apart
+    double layout_bias = 5e-4;
+    uint32_t n_finalists = 3;    // keys (best per ubatch, slots and drafting) that go through polish and the real probe
     std::vector<std::vector<uint32_t>> extra_partitions; // layers per device to seed from besides the generated ones (the fitter's split)
 };
 

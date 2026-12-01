@@ -102,6 +102,26 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
             cost[g * nk + k] = c + excursion_us(groups[g].home, dev);
         }
     }
+    // the layout bias: a flat price per group away from home, scaled to the request time of the groups at home so
+    // that it only decides between layouts the cost model cannot tell apart
+    double move_penalty_us = 0;
+    if (in.move_penalty_frac > 0) {
+        double at_home = 0;
+        for (size_t g = 0; g < groups.size(); g++) {
+            const int home = groups[g].home;
+            if (home >= 0 && (size_t) home < nk) {
+                at_home += cost[g * nk + (size_t) home];
+            }
+        }
+        move_penalty_us = in.move_penalty_frac * at_home;
+        for (size_t g = 0; g < groups.size(); g++) {
+            for (size_t k = 0; k < nk; k++) {
+                if (dev_of(k) != groups[g].home) {
+                    cost[g * nk + k] += move_penalty_us;
+                }
+            }
+        }
+    }
     // the draft block on each card: its tensors' request time there, the draft decode's overhead on that device, and
     // the crossing from the last trunk layer's device when it differs
     std::vector<double> block_cost(nd, 0.0);
@@ -116,6 +136,9 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
             if ((int) k != last_trunk_dev) {
                 c += n_gen * (fit_advisor_hop_us(inv, devices, *in.pairs, last_trunk_dev, (int) k, batch_ver) + wl.split_extra_us)
                    + n_pp  * (fit_advisor_hop_us(inv, devices, *in.pairs, last_trunk_dev, (int) k, n_ub) + wl.split_extra_us);
+            }
+            if ((int) k != last_trunk_dev) {
+                c += move_penalty_us;
             }
             block_cost[k] = c;
         }

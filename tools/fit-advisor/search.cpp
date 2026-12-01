@@ -166,6 +166,37 @@ struct searcher {
     double score(const fit_advisor_cost & c, const fit_advisor_workload & wl) const {
         return wl.throughput ? -c.gen_tokens_per_s * 1e6 : c.score();
     }
+
+    // how scattered an allocation is: the tensor groups placed away from their layer's card (a layer's expert tensors
+    // count once) and the layers re-homed away from the partition
+    size_t complexity(const fit_advisor_allocation & a) const {
+        size_t n = a.layer_home.size();
+        std::vector<bool> exps_away(n_layer_all + 1, false);
+        for (size_t i = 0; i < inv.tensors.size(); i++) {
+            const auto & t = inv.tensors[i];
+            if (t.layer < 0 || (uint32_t) t.layer > n_layer_all || (t.layer >= (int32_t) inv.n_layer && !a.draft_mtp)) {
+                continue;
+            }
+            if (a.tensor_device[i] == a.layer_device((uint32_t) t.layer, n_layer_all)) {
+                continue;
+            }
+            if (t.kind == FIT_ADVISOR_TENSOR_FFN_EXPS) {
+                if (!exps_away[t.layer]) {
+                    exps_away[t.layer] = true;
+                    n++;
+                }
+            } else {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    // the score keys and moves are ranked on: the modelled one plus the layout bias per scattered group
+    double ranked(const fit_advisor_allocation & a, const fit_advisor_cost & c, const fit_advisor_workload & wl) const {
+        const double s = score(c, wl);
+        return s + opts.layout_bias * std::fabs(s) * (double) complexity(a);
+    }
 };
 
 } // namespace
@@ -300,6 +331,10 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             fit_advisor_workload   wl;
             fit_advisor_cost       cost;
             double score = 0;
+            std::vector<uint32_t> part;
+            uint32_t ub = 0, slots = 1;
+            bool draft = false;
+            bool verified = false; // the real probe found every card within its margin
         };
         int n_solves = 0;
         const uint32_t n_layer_all = S.n_layer_all;
@@ -485,6 +520,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             in.move_draft_block = draft;
             in.groups   = S.build_groups(base, wl);
             in.capacity = cap_override ? *cap_override : capacity_of(project(base, m));
+            in.move_penalty_frac = opts.layout_bias;
             auto seed_it = last_solution.find(draft);
             if (seed_it != last_solution.end()) {
                 in.seed = &seed_it->second;
@@ -506,7 +542,8 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             }
             out.ok    = true;
             out.alloc = sol.alloc;
-            out.score = S.score(out.cost, out.wl);
+            out.score = S.ranked(out.alloc, out.cost, out.wl);
+            out.part = part; out.ub = ub; out.slots = slots; out.draft = draft;
             LOG_INF("%s: key %-28s gen %6.2f tok/s, pp %6.0f tok/s, request %7.2f s, %d groups, %s in %.1f s\n", __func__, name.c_str(),
                 out.cost.gen_tokens_per_s, out.cost.prompt_tokens_per_s, out.cost.t_request_us * 1e-6, sol.n_groups,
                 sol.optimal ? "optimal" : "feasible", sol.t_solve_s);
@@ -517,18 +554,20 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         if (S.mtp_searchable()) {
             draft_options = { true, false };
         }
+        // every key that solved, for the finalists
+        std::vector<solved_key> pool;
         solved_key best_key;
-        std::vector<uint32_t> best_part;
-        uint32_t best_ub = 0, best_slots = 1;
-        bool best_draft = false;
         for (const auto & part : partitions) {
             for (const uint32_t ub : opts.ubatch_options) {
                 for (const uint32_t slots : slot_options) {
                     for (const bool draft : draft_options) {
                         solved_key r = eval_key(part, ub, slots, draft, nullptr);
-                        if (r.ok && (!best_key.ok || r.score < best_key.score)) {
-                            best_key = r; best_part = part; best_ub = ub; best_slots = slots; best_draft = draft;
-                            LOG_INF("%s:   <- best so far\n", __func__);
+                        if (r.ok) {
+                            pool.push_back(r);
+                            if (!best_key.ok || r.score < best_key.score) {
+                                best_key = r;
+                                LOG_INF("%s:   <- best so far\n", __func__);
+                            }
                         }
                     }
                 }
@@ -545,7 +584,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         if (nd > 1) {
             for (int round = 0; round < 4; round++) {
                 bool improved = false;
-                std::vector<uint32_t> part0 = best_part;
+                std::vector<uint32_t> part0 = best_key.part;
                 for (size_t d = 0; d + 1 < nd && !improved; d++) {
                     for (const int shift : { 1, -1, 2, -2, 3, -3 }) {
                         std::vector<uint32_t> part = part0;
@@ -554,9 +593,12 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                         part[d + 1] = (uint32_t) ((int) part[d + 1] + shift);
                         if (std::find(partitions.begin(), partitions.end(), part) != partitions.end()) continue;
                         partitions.push_back(part); // never twice
-                        solved_key r = eval_key(part, best_ub, best_slots, best_draft, nullptr);
+                        solved_key r = eval_key(part, best_key.ub, best_key.slots, best_key.draft, nullptr);
+                        if (r.ok) {
+                            pool.push_back(r);
+                        }
                         if (r.ok && r.score < best_key.score) {
-                            best_key = r; best_part = part;
+                            best_key = r;
                             improved = true;
                             LOG_INF("%s:   <- refined partition\n", __func__);
                             break;
@@ -569,16 +611,20 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             }
         }
 
-        // ---- polish: the solver optimised a linear proxy of the cost; a few passes of single-group moves under the
-        // full cost model, within the memory the model allows, take what the proxy could not see
-        {
-            const overhead_model & m = model_for(best_ub, best_draft);
-            fit_advisor_allocation cur = best_key.alloc;
-            fit_advisor_workload   wl  = best_key.wl;
-            double cur_score = best_key.score;
-            fit_advisor_cost cur_cost = best_key.cost;
-            fit_advisor_projection cur_proj = best_key.proj;
-            const std::vector<searcher::group> groups = S.build_groups(best_key.alloc, wl);
+        // ---- a key is finished in two steps: polish, then the one real probe. the memory model only approximates the
+        // loader, so a key that wins on the model can turn out to be over on a card and have to give up room, which
+        // can cost it the lead. every finalist goes through both steps and the finished keys are compared
+        //
+        // polish: the solver optimised a linear proxy of the cost; a few passes of single-group moves under the full
+        // cost model, within the memory the model allows, take what the proxy could not see
+        auto polish = [&](solved_key & key) {
+            const overhead_model & m = model_for(key.ub, key.draft);
+            fit_advisor_allocation cur = key.alloc;
+            const fit_advisor_workload & wl = key.wl;
+            double cur_score = key.score;
+            fit_advisor_cost cur_cost = key.cost;
+            fit_advisor_projection cur_proj = key.proj;
+            const std::vector<searcher::group> groups = S.build_groups(key.alloc, wl);
             auto fits = [&](const fit_advisor_projection & pj) {
                 for (size_t d = 0; d < nd && d < pj.devices.size(); d++) {
                     if (pj.devices[d].projected_free() < pj.devices[d].margin + (int64_t) (64 * UNIT)) return false;
@@ -600,7 +646,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                         if (!fits(pj)) continue;
                         const fit_advisor_cost c = fit_advisor_cost_estimate(inv, nxt, pj, gp, cost_devs, pairs, wl);
                         if (!c.ok) continue;
-                        const double sc = S.score(c, wl);
+                        const double sc = S.ranked(nxt, c, wl);
                         if (sc < cur_score - 1.0) {
                             cur = nxt; cur_score = sc; cur_cost = c; cur_proj = pj; any = true; n_moves++;
                             break;
@@ -611,18 +657,18 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             }
             if (n_moves > 0) {
                 LOG_INF("%s: polish moved %d groups under the full cost model: request %.2f -> %.2f s\n", __func__,
-                    n_moves, best_key.cost.t_request_us * 1e-6, cur_cost.t_request_us * 1e-6);
-                best_key.alloc = cur; best_key.proj = cur_proj; best_key.cost = cur_cost; best_key.score = cur_score;
+                    n_moves, key.cost.t_request_us * 1e-6, cur_cost.t_request_us * 1e-6);
+                key.alloc = cur; key.proj = cur_proj; key.cost = cur_cost; key.score = cur_score;
             }
-        }
+        };
 
-        // ---- the one real probe: the chosen allocation through the loader's own projection. if a card is over its
-        // margin the model missed something there; the key is re-solved with that card's capacity reduced by the
-        // shortfall, a few times at most
-        {
-            std::vector<int64_t> cap = capacity_of(project(base_alloc(best_part, best_ub, best_slots, best_draft), model_for(best_ub, best_draft)));
+        // the real probe: the allocation through the loader's own projection. if a card is over its margin the model
+        // missed something there; the key is re-solved with that card's capacity reduced by the shortfall, a few
+        // times at most. the key comes back priced on the probed projection, verified when no card was over
+        auto verify = [&](solved_key key) -> solved_key {
+            std::vector<int64_t> cap = capacity_of(project(base_alloc(key.part, key.ub, key.slots, key.draft), model_for(key.ub, key.draft)));
             for (int round = 0; round < 4; round++) {
-                const fit_advisor_projection & pj = S.probe_alloc(best_key.alloc, alloc_name(best_key.alloc));
+                const fit_advisor_projection & pj = S.probe_alloc(key.alloc, alloc_name(key.alloc));
                 if (!pj.ok) {
                     LOG_WRN("%s: the chosen allocation could not be probed\n", __func__);
                     break;
@@ -636,7 +682,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                         // or the same solution comes back
                         int64_t placed = 0;
                         for (size_t i = 0; i < inv.tensors.size(); i++) {
-                            if (best_key.alloc.tensor_device[i] == (int) d) placed += (int64_t) inv.tensors[i].nbytes;
+                            if (key.alloc.tensor_device[i] == (int) d) placed += (int64_t) inv.tensors[i].nbytes;
                         }
                         cap[d] = std::min(cap[d], placed) - deficit - (int64_t) (32 * UNIT);
                         over = true;
@@ -644,18 +690,46 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                     }
                 }
                 if (!over) {
-                    best_key.proj = pj;
-                    best_key.cost = fit_advisor_cost_estimate(inv, best_key.alloc, pj, gp, cost_devs, pairs, best_key.wl);
+                    key.proj  = pj;
+                    key.cost  = fit_advisor_cost_estimate(inv, key.alloc, pj, gp, cost_devs, pairs, key.wl);
+                    key.score = S.ranked(key.alloc, key.cost, key.wl);
+                    key.verified = key.cost.ok;
                     break;
                 }
-                solved_key r = eval_key(best_part, best_ub, best_slots, best_draft, &cap);
+                solved_key r = eval_key(key.part, key.ub, key.slots, key.draft, &cap);
                 if (!r.ok) {
                     LOG_WRN("%s: no placement fits the probed capacities, keeping the last one\n", __func__);
                     break;
                 }
-                best_key = r;
+                key = r;
+            }
+            return key;
+        };
+
+        // the finalists: the best key of every (ubatch, slots, drafting), best first, up to n_finalists
+        std::stable_sort(pool.begin(), pool.end(), [](const solved_key & a, const solved_key & b) { return a.score < b.score; });
+        std::vector<solved_key> finalists;
+        for (const auto & k : pool) {
+            const bool seen = std::any_of(finalists.begin(), finalists.end(), [&](const solved_key & f) {
+                return f.ub == k.ub && f.slots == k.slots && f.draft == k.draft;
+            });
+            if (!seen && finalists.size() < std::max<uint32_t>(1, opts.n_finalists)) {
+                finalists.push_back(k);
             }
         }
+        solved_key chosen;
+        for (auto & f : finalists) {
+            polish(f);
+            solved_key done = verify(f);
+            LOG_INF("%s: finalist %s: request %.2f s, gen %.2f tok/s, %s\n", __func__,
+                cell_name(done.part, done.ub, done.slots).c_str(), done.cost.t_request_us * 1e-6, done.cost.gen_tokens_per_s,
+                done.verified ? "fits on probe" : "does not fit on probe");
+            // a key that fits beats any that does not; among those, the better ranked score
+            if (!chosen.ok || (done.verified && !chosen.verified) || (done.verified == chosen.verified && done.score < chosen.score)) {
+                chosen = done;
+            }
+        }
+        best_key = chosen;
 
         best.seed_request_us = best_key.cost.t_request_us;
         finish_result(best, best_key.alloc, best_key.wl, best_key.proj, inv, gp, cost_devs, pairs, device_bufts, wl_base, S.n_probes, n_solves);
