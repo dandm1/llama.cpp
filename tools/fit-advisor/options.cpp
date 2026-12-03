@@ -15,7 +15,7 @@ struct option_spec {
 const option_spec specs[] = {
     { "--optimize-for",    "PRESET", "workload preset to optimise for: chat, rag, batch, agent (default: chat)" },
     { "--search-ubatch",   "N,...",  "ubatch sizes the search may choose from, a single value pins it (default: 512,1024,2048)" },
-    { "--validate",        nullptr,  "load the chosen allocation for real, time its steps and measure its memory, then search again with what was measured" },
+    { "--validate",        nullptr,  "load the chosen allocation for real, time its steps and measure its memory, then search again with what was measured; downloads an -hf / -mu model in full (without it only the GGUF headers are fetched)" },
     { "--validate-prompt", "FILE",   "text the validation prompt is built from (default: a built-in paragraph)" },
     { "--no-mtp",          nullptr,  "never choose MTP drafting (default: the search decides per allocation when the model has MTP layers)" },
     { "--mtp-accept",      "P",      "assumed acceptance probability per drafted MTP token up to the model's trained MTP depth (default: 0.75)" },
@@ -25,7 +25,6 @@ const option_spec specs[] = {
     { "--remeasure",       nullptr,  "discard the cached device measurements and measure again" },
     { "--no-measure",      nullptr,  "skip the device measurements, only project memory" },
     { "--emit-ini",        "PATH",   "write the chosen allocation as a preset section to this INI file (created or updated in place)" },
-    { "--headers-only",    nullptr,  "plan before downloading: fetch only the header of every GGUF file of -hf / -mu (and the repo's MTP model), not the weights; no --validate" },
 };
 
 double parse_unit(const char * flag, const char * v, double lo, double hi, bool lo_open, std::string & error) {
@@ -76,7 +75,6 @@ bool fit_advisor_parse_options(int & argc, char ** argv, fit_advisor_options & o
         else if (name == "--remeasure")       opts.remeasure = true;
         else if (name == "--no-measure")      opts.no_measure = true;
         else if (name == "--emit-ini")        opts.emit_ini = v;
-        else if (name == "--headers-only")    opts.headers_only = true;
         if (!error.empty()) {
             return false;
         }

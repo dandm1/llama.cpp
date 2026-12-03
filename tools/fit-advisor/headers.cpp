@@ -70,9 +70,15 @@ std::string read_text(const std::string & path) {
     return ss.str();
 }
 
+bool g_offline = false;
+
 bool fetch_header(const remote_file & rf, const std::string & bearer_token, std::string & error) {
     if (fs::exists(rf.stub) && read_text(rf.stub + ".source") == rf.source) {
         return true; // made before from the same file
+    }
+    if (g_offline) {
+        error = "the header of " + rf.url + " is not cached and --offline forbids fetching it";
+        return false;
     }
     std::error_code ec;
     fs::create_directories(fs::path(rf.stub).parent_path(), ec);
@@ -194,8 +200,27 @@ bool files_from_hf(const hf_cache::hf_files & files, const hf_cache::hf_file & p
     return true;
 }
 
-bool files_from_url(const std::string & url, std::string & path_out, std::string & error) {
+// where a full download of -mu puts each part, as common's url download does (-m names the file or the folder)
+std::string url_local_path(const common_params_model & model, const std::string & part, size_t n_parts) {
+    if (model.path.empty()) {
+        return common_get_default_local_path(part);
+    }
+    if (n_parts == 1) {
+        return model.path;
+    }
+    const std::string local = common_get_default_local_path(part);
+    const size_t pos = model.path.rfind('/');
+    return (pos == std::string::npos ? std::string(".") : model.path.substr(0, pos)) + "/" + fs::path(local).filename().string();
+}
+
+bool files_from_url(const common_params_model & model, std::string & path_out, std::string & error) {
+    const std::string & url = model.url;
     const std::vector<std::string> parts = common_download_get_all_parts(url);
+    // downloaded in full already (an unfinished download carries another name): use the files
+    if (std::all_of(parts.begin(), parts.end(), [&](const std::string & p) { return fs::exists(url_local_path(model, p, parts.size())); })) {
+        path_out = url_local_path(model, parts[0], parts.size());
+        return true;
+    }
     for (size_t i = 0; i < parts.size(); i++) {
         remote_file rf;
         rf.url    = parts[i];
@@ -217,10 +242,7 @@ bool files_from_url(const std::string & url, std::string & path_out, std::string
 bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin & origin, std::string & error) {
     origin.model = params.model;
     origin.draft = params.speculative.draft.mparams;
-    if (params.offline) {
-        error = "--headers-only fetches from the network, which --offline forbids";
-        return false;
-    }
+    g_offline    = params.offline;
     try {
         // ask for the MTP sidecar whatever the user's spec types: the advisor decides about drafting itself
         common_params pq = params;
@@ -240,7 +262,7 @@ bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin 
                 LOG_INF("%s: the repo ships an MTP model: %s\n", __func__, handler.plan.mtp.path.c_str());
             }
         } else if (!params.model.url.empty()) {
-            if (!files_from_url(params.model.url, params.model.path, error)) {
+            if (!files_from_url(params.model, params.model.path, error)) {
                 return false;
             }
         }
@@ -252,7 +274,7 @@ bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin 
                 return false;
             }
         } else if (!params.speculative.draft.mparams.url.empty()) {
-            if (!files_from_url(params.speculative.draft.mparams.url, params.speculative.draft.mparams.path, error)) {
+            if (!files_from_url(params.speculative.draft.mparams, params.speculative.draft.mparams.path, error)) {
                 return false;
             }
         }

@@ -17,7 +17,7 @@ struct fit_advisor_model_origin {
 };
 
 // resolve -hf / -mu (and the MTP sidecar the repo ships) to header stubs and point params at them; local files are
-// used as they are, as are files already downloaded in full. false with error set on failure
+// used as they are, as are files already downloaded in full, and nothing is fetched for them. false with error set
 bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin & origin, std::string & error);
 
 // download the model as the common parser would (the advisor defers it to choose between this and the headers)

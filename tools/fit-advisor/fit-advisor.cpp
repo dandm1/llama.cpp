@@ -37,13 +37,14 @@ int llama_fit_advisor(int argc, char ** argv);
 
 static fit_advisor_options g_opts; // the advisor's own options, parsed before the common ones
 
-// the model as the user named it, when the plan was made on header stubs (--headers-only)
+// the model as the user named it, when the plan was made on header stubs
 static fit_advisor_model_origin g_origin;
+static bool g_on_headers = false;
 
 // the parameters a plan is emitted with: the model's own source, not the stubs it may have been planned on
 static common_params params_for_emit(const common_params & params) {
     common_params pe = params;
-    if (g_opts.headers_only) {
+    if (g_on_headers) {
         pe.model = g_origin.model;
         pe.speculative.draft.mparams = params.speculative.draft.mparams.empty() ? common_params_model{} : g_origin.draft;
     }
@@ -552,20 +553,18 @@ int llama_fit_advisor(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_FIT_ADVISOR, fit_advisor_print_usage)) {
         return 1;
     }
-    // the common parser leaves -hf / -mu to the advisor: the whole model, or only its headers to plan before downloading
+    // the common parser leaves -hf / -mu to the advisor. planning needs only the GGUF headers, so a model that is not
+    // downloaded yet is planned from them; only --validate, which runs the weights, downloads it in full
     try {
-        if (g_opts.headers_only) {
+        if (g_opts.validate) {
+            fit_advisor_download_models(params);
+        } else {
             std::string error;
             if (!fit_advisor_fetch_headers(params, g_origin, error)) {
-                LOG_ERR("%s: --headers-only: %s\n", __func__, error.c_str());
+                LOG_ERR("%s: %s\n", __func__, error.c_str());
                 return 1;
             }
-            if (g_opts.validate) {
-                LOG_WRN("%s: --validate needs the weights, it is skipped with --headers-only; the figures are unvalidated\n", __func__);
-                g_opts.validate = false;
-            }
-        } else {
-            fit_advisor_download_models(params);
+            g_on_headers = true;
         }
     } catch (const std::exception & e) {
         LOG_ERR("%s: %s\n", __func__, e.what());

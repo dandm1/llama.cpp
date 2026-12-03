@@ -7,7 +7,7 @@ set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common llama ${CMAKE_THREAD_LIBS_INIT})
-# --headers-only makes ranged requests; linking the target carries its TLS defines, which change httplib's class layout
+# the GGUF headers are fetched with ranged requests; linking the target carries its TLS defines, which change httplib's class layout
 target_link_libraries(${TARGET} PRIVATE cpp-httplib)
 target_compile_features(${TARGET} PUBLIC cxx_std_17)
 
