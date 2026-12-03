@@ -6,6 +6,7 @@
 #include "allocation.h"
 #include "cost.h"
 #include "emit.h"
+#include "headers.h"
 #include "inventory.h"
 #include "measure.h"
 #include "probe.h"
@@ -35,6 +36,19 @@
 int llama_fit_advisor(int argc, char ** argv);
 
 static fit_advisor_options g_opts; // the advisor's own options, parsed before the common ones
+
+// the model as the user named it, when the plan was made on header stubs (--headers-only)
+static fit_advisor_model_origin g_origin;
+
+// the parameters a plan is emitted with: the model's own source, not the stubs it may have been planned on
+static common_params params_for_emit(const common_params & params) {
+    common_params pe = params;
+    if (g_opts.headers_only) {
+        pe.model = g_origin.model;
+        pe.speculative.draft.mparams = params.speculative.draft.mparams.empty() ? common_params_model{} : g_origin.draft;
+    }
+    return pe;
+}
 
 // the user's op offload thresholds as a per-device list (empty when everything is at the default)
 static std::vector<int32_t> user_offload_dev(const common_params & params) {
@@ -281,7 +295,7 @@ static void print_table(const std::vector<fit_advisor_candidate> & cands, fit_ad
         if (!c.layer_devices.empty()) {
             args += " -old " + c.layer_devices_cli();
         }
-        args += fit_advisor_passthrough_cli(params, c);
+        args += fit_advisor_passthrough_cli(params_for_emit(params), c);
         printf("  %-16s %s\n", c.name.c_str(), args.c_str());
     }
     fflush(stdout); // stdout is block-buffered when redirected, keep the tables separate from the log lines
@@ -378,13 +392,14 @@ static void print_layer_costs(const fit_advisor_inventory & inv, const std::vect
     fflush(stdout);
 }
 
-static void emit_if_requested(const common_params & params, const fit_advisor_candidate & cand, const char * what) {
+static void emit_if_requested(const common_params & params_in, const fit_advisor_candidate & cand, const char * what) {
     if (g_opts.emit_ini.empty()) {
         return;
     }
+    const common_params params = params_for_emit(params_in);
     std::string name;
     {
-        name = params.model.path;
+        name = !params.model.hf_repo.empty() ? params.model.hf_repo : params_in.model.path;
         const size_t slash = name.find_last_of("/\\");
         if (slash != std::string::npos) {
             name = name.substr(slash + 1);
@@ -394,7 +409,7 @@ static void emit_if_requested(const common_params & params, const fit_advisor_ca
             name = name.substr(0, dot);
         }
     }
-    const fit_advisor_emit_result er = fit_advisor_emit_ini(g_opts.emit_ini, name, params.model.path, cand, params.n_batch,
+    const fit_advisor_emit_result er = fit_advisor_emit_ini(g_opts.emit_ini, name, params.model, cand, params.n_batch,
                                                             fit_advisor_passthrough(params, cand));
     if (er.ok) {
         LOG_INF("%s: wrote the %s allocation as section [%s] to %s and verified it reloads unchanged\n", __func__, what, er.section.c_str(), er.path.c_str());
@@ -515,7 +530,7 @@ static fit_advisor_search_result search_and_report(const common_params & params,
         }
         if (!c.overrides.empty()) args += " -ot \"" + c.overrides_str() + "\"";
         if (!c.layer_devices.empty()) args += " -old " + c.layer_devices_cli();
-        args += fit_advisor_passthrough_cli(params, c);
+        args += fit_advisor_passthrough_cli(params_for_emit(params), c);
         printf("  args: %s\n", args.c_str());
     }
     fflush(stdout);
@@ -535,6 +550,29 @@ int llama_fit_advisor(int argc, char ** argv) {
         }
     }
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_FIT_ADVISOR, fit_advisor_print_usage)) {
+        return 1;
+    }
+    // the common parser leaves -hf / -mu to the advisor: the whole model, or only its headers to plan before downloading
+    try {
+        if (g_opts.headers_only) {
+            std::string error;
+            if (!fit_advisor_fetch_headers(params, g_origin, error)) {
+                LOG_ERR("%s: --headers-only: %s\n", __func__, error.c_str());
+                return 1;
+            }
+            if (g_opts.validate) {
+                LOG_WRN("%s: --validate needs the weights, it is skipped with --headers-only; the figures are unvalidated\n", __func__);
+                g_opts.validate = false;
+            }
+        } else {
+            fit_advisor_download_models(params);
+        }
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return 1;
+    }
+    if (params.model.path.empty()) {
+        LOG_ERR("%s: --model or -hf is required\n", __func__);
         return 1;
     }
 

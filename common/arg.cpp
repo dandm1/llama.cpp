@@ -935,7 +935,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // download calls common_params_handle_models() itself and prints the paths
         ctx_arg.ex == LLAMA_EXAMPLE_DOWNLOAD ||
         // export_graph_ops loads only metadata
-        ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS;
+        ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS ||
+        // fit-advisor downloads the model or only its headers (--headers-only) itself
+        ctx_arg.ex == LLAMA_EXAMPLE_FIT_ADVISOR;
 
     if (!skip_model_download) {
         // handle model and download
@@ -4116,7 +4118,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.speculative.draft.mparams.hf_repo = value;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_HF_REPO"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_FIT_ADVISOR}).set_env("LLAMA_ARG_SPEC_DRAFT_HF_REPO"));
     add_opt(common_arg(
         {"--spec-draft-threads", "-td", "--threads-draft"}, "N",
         "number of threads to use during generation (default: same as --threads)",

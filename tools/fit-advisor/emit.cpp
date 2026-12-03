@@ -132,10 +132,15 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
             ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_N_MAX", n, "--spec-draft-n-max " + n });
         }
     }
-    if (cand.spec_mtp && params.speculative.has_dft()) {
-        // a separate MTP model, pinned where the plan put it so the main model's -ts and -old do not move it
-        const std::string & md = params.speculative.draft.mparams.path;
-        ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_MODEL", md, "-md " + md });
+    if (cand.spec_mtp && (params.speculative.has_dft() || !cand.draft_device.empty())) {
+        // a separate MTP model, pinned where the plan put it so the main model's -ts and -old do not move it. an MTP
+        // sidecar of an -hf repo is not named: the server fetches it by itself for draft-mtp
+        const common_params_model & md = params.speculative.draft.mparams;
+        if (!md.path.empty()) {
+            ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_MODEL", md.path, "-md " + md.path });
+        } else if (!md.hf_repo.empty()) {
+            ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_HF_REPO", md.hf_repo, "-hfd " + md.hf_repo });
+        }
         if (!cand.draft_device.empty()) {
             std::string dev = "none";
             for (size_t i = 0; i < ggml_backend_dev_count() && cand.draft_device != "CPU"; i++) {
@@ -163,7 +168,7 @@ std::string fit_advisor_passthrough_cli(const common_params & params, const fit_
     return ret;
 }
 
-fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const std::string & model_path,
+fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const common_params_model & model,
                                              const fit_advisor_candidate & cand, int32_t n_batch_base,
                                              const std::vector<fit_advisor_passthrough_option> & passthrough) {
     fit_advisor_emit_result r;
@@ -175,7 +180,13 @@ fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std
     p.name = section;
 
     std::vector<std::pair<std::string, std::string>> kv;
-    kv.push_back({ "LLAMA_ARG_MODEL", model_path });
+    if (!model.hf_repo.empty()) {
+        kv.push_back({ "LLAMA_ARG_HF_REPO", model.hf_repo });
+    } else if (!model.url.empty()) {
+        kv.push_back({ "LLAMA_ARG_MODEL_URL", model.url });
+    } else {
+        kv.push_back({ "LLAMA_ARG_MODEL", model.path });
+    }
     kv.push_back({ "LLAMA_ARG_FIT", "off" }); // the placement is explicit, the built-in fitter must not second-guess it
     if (cand.n_ctx > 0) {
         kv.push_back({ "LLAMA_ARG_CTX_SIZE", std::to_string(cand.n_ctx) });

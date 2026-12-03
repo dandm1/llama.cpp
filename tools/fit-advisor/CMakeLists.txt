@@ -2,11 +2,13 @@
 
 set(TARGET llama-fit-advisor-impl)
 
-add_library(${TARGET} inventory.cpp probe.cpp allocation.cpp measure.cpp cost.cpp search.cpp emit.cpp validate.cpp options.cpp fit-advisor.cpp)
+add_library(${TARGET} inventory.cpp probe.cpp allocation.cpp measure.cpp cost.cpp search.cpp emit.cpp validate.cpp options.cpp headers.cpp fit-advisor.cpp)
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+# --headers-only makes ranged requests; linking the target carries its TLS defines, which change httplib's class layout
+target_link_libraries(${TARGET} PRIVATE cpp-httplib)
 target_compile_features(${TARGET} PUBLIC cxx_std_17)
 
 # the placement is solved exactly as a mixed-integer program with HiGHS (MIT), fetched at configure time

@@ -25,6 +25,7 @@ const option_spec specs[] = {
     { "--remeasure",       nullptr,  "discard the cached device measurements and measure again" },
     { "--no-measure",      nullptr,  "skip the device measurements, only project memory" },
     { "--emit-ini",        "PATH",   "write the chosen allocation as a preset section to this INI file (created or updated in place)" },
+    { "--headers-only",    nullptr,  "plan before downloading: fetch only the header of every GGUF file of -hf / -mu (and the repo's MTP model), not the weights; no --validate" },
 };
 
 double parse_unit(const char * flag, const char * v, double lo, double hi, bool lo_open, std::string & error) {
@@ -75,6 +76,7 @@ bool fit_advisor_parse_options(int & argc, char ** argv, fit_advisor_options & o
         else if (name == "--remeasure")       opts.remeasure = true;
         else if (name == "--no-measure")      opts.no_measure = true;
         else if (name == "--emit-ini")        opts.emit_ini = v;
+        else if (name == "--headers-only")    opts.headers_only = true;
         if (!error.empty()) {
             return false;
         }

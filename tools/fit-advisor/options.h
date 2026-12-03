@@ -20,6 +20,7 @@ struct fit_advisor_options {
     bool        remeasure  = false;        // --remeasure: discard cached device measurements
     bool        no_measure = false;        // --no-measure: skip the measurements, only project memory
     std::string emit_ini;                  // --emit-ini: write the chosen allocation as a preset section to this INI file
+    bool        headers_only = false;      // --headers-only: plan from the GGUF headers of -hf / -mu, without the weights
 };
 
 // consume the advisor's options from argv, leaving the rest for the common parser (argc and argv are rewritten in

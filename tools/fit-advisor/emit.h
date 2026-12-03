@@ -31,9 +31,9 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
 // the command-line text of every pass-through option, with a leading space, or empty
 std::string fit_advisor_passthrough_cli(const common_params & params, const fit_advisor_candidate & cand);
 
-// model_path: what the section's model key points at; n_batch_base: the -b to write when the candidate sets a ubatch
+// model: what the section loads (-m, -mu or -hf, as the user named it); n_batch_base: the -b to write when the candidate sets a ubatch
 // the file is created if missing; an existing section with the same name is replaced, everything else is kept
 // after writing, the file is reloaded and every written option compared, so a silent truncation cannot pass
-fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const std::string & model_path,
+fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const common_params_model & model,
                                              const fit_advisor_candidate & cand, int32_t n_batch_base,
                                              const std::vector<fit_advisor_passthrough_option> & passthrough = {});
