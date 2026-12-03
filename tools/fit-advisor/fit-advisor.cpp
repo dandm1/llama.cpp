@@ -571,7 +571,7 @@ int llama_fit_advisor(int argc, char ** argv) {
 
     fit_advisor_inventory inv;
     try {
-        inv = fit_advisor_inventory_load(params.model.path);
+        inv = fit_advisor_inventory_load(params.model.get_paths());
     } catch (const std::exception & e) {
         LOG_ERR("%s: %s\n", __func__, e.what());
         return 1;
@@ -584,6 +584,11 @@ int llama_fit_advisor(int argc, char ** argv) {
                                    params.speculative.types.end());
     if (inv.n_layer_nextn == 0) {
         LOG_INF("%s: the model has no MTP layers, drafting is not considered\n", __func__);
+    } else if (!inv.has_nextn_weights()) {
+        // a trunk-only GGUF: the server can draft from a separate MTP-only file (-md), but the search only places
+        // MTP layers that load with the trunk
+        LOG_WRN("%s: the model declares %u MTP layer(s) but this file has no weights for them; pass the MTP-only GGUF with --shard so the search can place and price them, drafting is not considered\n",
+            __func__, inv.n_layer_nextn);
     } else if (!g_opts.mtp) {
         LOG_INF("%s: --no-mtp: the model's %u MTP layer(s) are not loaded and drafting is not considered\n", __func__, inv.n_layer_nextn);
     } else {
@@ -591,6 +596,10 @@ int llama_fit_advisor(int argc, char ** argv) {
     }
 
     fit_advisor_probe probe(params);
+    if (inv.n_layer_nextn == 1) {
+        // several heads are chained through host rows, a single head reads the target's rows from the device
+        probe.set_mtp_state_rows(inv.n_embd_out);
+    }
 
     // the user's own arguments come first; their probe also reveals the model's devices for the allocations
     std::vector<fit_advisor_candidate> cands = { user_candidate(params) };

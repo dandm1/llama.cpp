@@ -226,7 +226,7 @@ int fit_advisor_verify_allocation(const common_params & params, const fit_adviso
     mparams.no_alloc  = true;
     mparams.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = llama_model_load_from_file(p.model.path.c_str(), mparams);
+    llama_model * model = common_model_load(p.model.get_paths(), mparams);
     if (model == nullptr) {
         LOG_ERR("%s: no_alloc load failed for candidate %s\n", __func__, cand.name.c_str());
         return -1;

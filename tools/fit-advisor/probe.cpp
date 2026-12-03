@@ -123,6 +123,34 @@ fit_advisor_probe::fit_advisor_probe(const common_params & params) :
     log_level(params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR) {
 }
 
+// the device of the output layer as the loader picks it (an -old output= entry, else the last device the layer split
+// gives layers to), -1 for the CPU
+static int output_device(const fit_advisor_candidate & cand, const std::vector<ggml_backend_dev_t> & devs) {
+    if (cand.n_gpu_layers == 0 || devs.empty()) {
+        return -1;
+    }
+    for (const auto & item : string_split<std::string>(cand.layer_devices, ',')) {
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || item.substr(0, eq) != "output") {
+            continue;
+        }
+        const std::string buft = item.substr(eq + 1);
+        for (size_t id = 0; id < devs.size(); id++) {
+            ggml_backend_buffer_type_t b = ggml_backend_dev_buffer_type(devs[id]);
+            if (b && buft == ggml_backend_buft_name(b)) {
+                return (int) id;
+            }
+        }
+        return -1;
+    }
+    for (size_t id = std::min(cand.tensor_split.size(), devs.size()); id > 0; id--) {
+        if (cand.tensor_split[id - 1] > 0.0f) {
+            return (int) id - 1;
+        }
+    }
+    return (int) devs.size() - 1;
+}
+
 const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidate & cand) {
     const std::string key = cand.key();
     auto it = memo.find(key);
@@ -147,16 +175,19 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
 
         std::vector<ggml_backend_dev_t> devs;
         uint32_t hp_ngl = 0;
+        uint32_t hp_nsk = 0;
         uint32_t hp_nct = 0;
         uint32_t hp_nex = 0;
         common_device_memory_data_vec dmds = common_get_device_memory_data(
-            p.model.path.c_str(), &mparams, &cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            p.model.get_paths(), &mparams, &cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
 
-        // with MTP drafting the server creates a second context on the same weights for the MTP layer(s); its
-        // KV cache and compute buffers compete for the same devices, so they are measured and added like the fitter does
+        // with MTP drafting the server creates a second context for the MTP layer(s), on the main model's weights or on
+        // a separate MTP model given with -md; its KV cache and compute buffers (and a separate model's weights) compete
+        // for the same devices, so they are measured and added as common_fit_apply does
         const bool spec_mtp = std::find(p.speculative.types.begin(), p.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end();
         if (spec_mtp) {
+            const bool has_dft = p.speculative.has_dft();
             common_params p_dft = common_base_params_to_speculative(p);
             llama_model_params   mparams_dft = common_model_params_to_llama(p_dft);
             llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
@@ -164,22 +195,40 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
             cparams_dft.n_rs_seq = 0;
             cparams_dft.n_ctx    = cparams.n_ctx;
             std::vector<ggml_backend_dev_t> devs_dft;
-            uint32_t ngl_dft = 0, nct_dft = 0, nex_dft = 0;
-            const common_device_memory_data_vec dmds_dft = common_get_device_memory_data(
-                p.model.path.c_str(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nct_dft, nex_dft, log_level);
-            for (size_t je = 0; je < devs_dft.size(); je++) {
-                for (size_t id = 0; id < devs.size(); id++) {
-                    if (devs_dft[je] == devs[id]) {
-                        // the weights are the main model's, already counted; context, compute and scratch are extra
-                        dmds[id].context += dmds_dft[je].context;
-                        dmds[id].compute += dmds_dft[je].compute;
-                        dmds[id].scratch  = std::max(dmds[id].scratch, dmds_dft[je].scratch);
-                        break;
+            uint32_t ngl_dft = 0, nsk_dft = 0, nct_dft = 0, nex_dft = 0;
+            try {
+                const common_device_memory_data_vec dmds_dft = common_get_device_memory_data(
+                    p_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nsk_dft, nct_dft, nex_dft, log_level);
+                for (size_t je = 0; je < devs_dft.size(); je++) {
+                    for (size_t id = 0; id < devs.size(); id++) {
+                        if (devs_dft[je] == devs[id]) {
+                            if (has_dft) {
+                                dmds[id].model += dmds_dft[je].model;
+                            }
+                            dmds[id].context += dmds_dft[je].context;
+                            dmds[id].compute += dmds_dft[je].compute;
+                            dmds[id].scratch  = std::max(dmds[id].scratch, dmds_dft[je].scratch);
+                            break;
+                        }
                     }
                 }
+                if (has_dft) {
+                    dmds.back().model += dmds_dft.back().model;
+                }
+                dmds.back().context += dmds_dft.back().context;
+                dmds.back().compute += dmds_dft.back().compute;
+            } catch (const std::exception & e) {
+                // e.g. a draft that needs the target context to exist (gemma4-assistant); the built-in fitter skips it too
+                LOG_WRN("%s: could not measure the MTP draft context, projecting without it: %s\n", __func__, e.what());
             }
-            dmds.back().context += dmds_dft.back().context;
-            dmds.back().compute += dmds_dft.back().compute;
+
+            // the target's hidden rows for the draft, see llama_set_embeddings_nextn_dev(); not in the breakdown above
+            if (mtp_state_n_embd > 0) {
+                const int od = output_device(cand, devs);
+                if (od >= 0) {
+                    dmds[od].context += (size_t) mtp_state_n_embd * ((size_t) cparams.n_batch + cparams.n_seq_max) * sizeof(float);
+                }
+            }
         }
 
         // dmds has one entry per device followed by the host
@@ -377,7 +426,7 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(uint32_t n_layer_all,
     mparams.no_alloc  = true;
     mparams.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = llama_model_load_from_file(p.model.path.c_str(), mparams);
+    llama_model * model = common_model_load(p.model.get_paths(), mparams);
     if (!model) {
         gp.error = "no_alloc load failed";
         return gp;
@@ -450,9 +499,27 @@ common_params_fit_status fit_advisor_probe::fitter_choice(fit_advisor_candidate 
     llama_model_params   mparams = common_model_params_to_llama(p);
     llama_context_params cparams = common_context_params_to_llama(p);
 
-    const common_params_fit_status status = common_fit_params(p.model.path.c_str(), &mparams, &cparams,
+    // the draft context is fitted alongside the main model, as common_fit_apply does for the server
+    const bool has_draft = p.speculative.has_dft();
+    const bool spec_mtp  = std::find(p.speculative.types.begin(), p.speculative.types.end(),
+                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end();
+    common_params p_dft = common_base_params_to_speculative(p);
+    llama_model_params   mparams_dft = common_model_params_to_llama(p_dft);
+    llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
+    if (spec_mtp) {
+        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    }
+    cparams_dft.n_rs_seq = 0;
+    const common_fit_extra_model extra = {
+        /*.paths_model  =*/ p_dft.model.get_paths(),
+        /*.mparams      =*/ &mparams_dft,
+        /*.cparams      =*/ &cparams_dft,
+        /*.shares_model =*/ !has_draft,
+    };
+
+    const common_params_fit_status status = common_fit_params(p.model.get_paths(), &mparams, &cparams,
         p.tensor_split, p.tensor_buft_overrides.data(), p.fit_params_target.data(), p.fit_params_min_ctx,
-        nullptr, log_level);
+        has_draft || spec_mtp ? &extra : nullptr, log_level);
 
     out = {};
     out.name         = "fit";

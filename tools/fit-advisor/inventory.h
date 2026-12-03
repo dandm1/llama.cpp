@@ -54,6 +54,7 @@ struct fit_advisor_inventory {
 
     // attention geometry, for sizing the attention measurements
     uint32_t n_embd    = 0;
+    uint32_t n_embd_out = 0; // width of the hidden state the head reads, the MTP state rows are this wide
     uint32_t n_head    = 0;
     uint32_t n_head_kv = 0;
     uint32_t head_size = 0;   // K width per head as attention sees it (MLA: kv_lora_rank + rope dims)
@@ -72,6 +73,16 @@ struct fit_advisor_inventory {
 
     bool is_moe() const { return n_expert > 0; }
 
+    // the metadata may declare MTP layers whose weights ship in a separate MTP-only GGUF (a trunk-only file)
+    bool has_nextn_weights() const {
+        for (uint32_t il = n_layer; il < layers.size(); il++) {
+            if (layers[il].total() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // bytes of a given kind across the layers [il_begin, il_end)
     size_t layer_bytes(uint32_t il_begin, uint32_t il_end, fit_advisor_tensor_kind kind) const;
 
@@ -86,8 +97,8 @@ struct fit_advisor_inventory {
     double expert_active_fraction() const { return n_expert > 0 && n_expert_used > 0 ? (double) n_expert_used / n_expert : 1.0; }
 };
 
-// throws std::runtime_error on failure
-fit_advisor_inventory fit_advisor_inventory_load(const std::string & path);
+// the model's main file and its extra --shard files (e.g. an MTP-only GGUF); throws std::runtime_error on failure
+fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> & paths);
 
 // log a summary at info level
 void fit_advisor_inventory_print(const fit_advisor_inventory & inv);

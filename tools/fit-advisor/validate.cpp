@@ -175,7 +175,7 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         p.n_gpu_layers, p.n_ctx, cand.n_slots, p.n_ubatch);
     const int64_t t0 = ggml_time_us();
 
-    llama_model * model = llama_model_load_from_file(p.model.path.c_str(), mparams);
+    llama_model * model = common_model_load(p.model.get_paths(), mparams);
     if (model == nullptr) {
         vr.error = "model load failed";
         return vr;
@@ -196,9 +196,20 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         cparams_dft.n_rs_seq = 0;
         cparams_dft.n_ctx    = cparams.n_ctx;
+        cparams_dft.ctx_other = ctx;
         ctx_mtp = llama_init_from_model(model, cparams_dft);
         if (ctx_mtp == nullptr) {
             LOG_WRN("%s: MTP draft context creation failed, validating without it\n", __func__);
+        } else {
+            // the server's setup (common_speculative_impl_draft_mtp): the target extracts the hidden rows, a single
+            // head reads them from a device buffer on the output device, whose memory the measurement must include
+            llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
+            llama_set_embeddings_nextn(ctx_mtp, true, /*masked*/ true);
+            if (llama_model_n_layer_nextn(model) == 1 &&
+                !(llama_set_embeddings_nextn_dev(ctx, true) && llama_set_ctx_state_src(ctx_mtp, ctx))) {
+                llama_set_ctx_state_src(ctx_mtp, nullptr);
+                llama_set_embeddings_nextn_dev(ctx, false);
+            }
         }
     }
     vr.t_load_s = (ggml_time_us() - t0) * 1e-6;

@@ -140,6 +140,7 @@ static void add_shard(fit_advisor_inventory & inv, const std::string & path, boo
         inv.n_expert      = (uint32_t) get_kv_uint(ctx, inv.arch + ".expert_count",         0);
         inv.n_expert_used = (uint32_t) get_kv_uint(ctx, inv.arch + ".expert_used_count",    0);
         inv.n_embd        = (uint32_t) get_kv_uint(ctx, inv.arch + ".embedding_length",     0);
+        inv.n_embd_out    = (uint32_t) get_kv_uint(ctx, inv.arch + ".embedding_length_out", inv.n_embd);
         inv.n_ff_exp      = (uint32_t) get_kv_uint(ctx, inv.arch + ".expert_feed_forward_length",
                                                    inv.n_expert > 0 ? (uint32_t) get_kv_uint(ctx, inv.arch + ".feed_forward_length", 0) : 0);
         inv.n_head        = (uint32_t) get_kv_uint_or_arr_max(ctx, inv.arch + ".attention.head_count",    0);
@@ -172,7 +173,11 @@ static void add_shard(fit_advisor_inventory & inv, const std::string & path, boo
     gguf_free(ctx);
 }
 
-fit_advisor_inventory fit_advisor_inventory_load(const std::string & path) {
+fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> & paths) {
+    if (paths.empty()) {
+        throw std::runtime_error("no model path");
+    }
+    const std::string & path = paths[0];
     fit_advisor_inventory inv;
     inv.path = path;
 
@@ -197,6 +202,11 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::string & path) {
             llama_split_path(shard, sizeof(shard), prefix, i, (int) inv.n_split);
             add_shard(inv, shard, false);
         }
+    }
+
+    // --shard files add their tensors to the model, as llama_model_load_from_splits does
+    for (size_t i = 1; i < paths.size(); i++) {
+        add_shard(inv, paths[i], false);
     }
 
     // group into layers; MTP layers, if any, sit after the regular ones

@@ -67,6 +67,14 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
         }
         ret.push_back({ "LLAMA_ARG_OP_OFFLOAD_MIN_BATCH", v, "--op-offload-min-batch " + v });
     }
+    if (!params.model.shards.empty()) {
+        // e.g. an MTP-only GGUF: the plan placed its tensors, the server has to load the same files
+        std::string v;
+        for (const auto & s : params.model.shards) {
+            v += (v.empty() ? "" : ",") + s;
+        }
+        ret.push_back({ "LLAMA_ARG_SHARD", v, "--shard " + v });
+    }
     if (params.cpuparams.n_threads != defaults.cpuparams.n_threads && params.cpuparams.n_threads > 0) {
         const std::string v = std::to_string(params.cpuparams.n_threads);
         ret.push_back({ "LLAMA_ARG_THREADS", v, "-t " + v });

@@ -132,6 +132,10 @@ struct fit_advisor_probe {
     void set_margin(size_t device, int64_t margin);
     int64_t margin(size_t device) const { return device < margins.size() ? margins[device] : -1; }
 
+    // with MTP drafting from a single head the server keeps the target's hidden rows in a device buffer on the output
+    // layer's device, F32 [n_embd_out, n_batch + n_seq_max], allocated outside the memory breakdown; 0 = none
+    void set_mtp_state_rows(uint32_t n_embd_out) { mtp_state_n_embd = n_embd_out; }
+
     // op counts per layer and per-weight op usage for the base parameters (independent of placement)
     fit_advisor_graph_profile graph_profile(uint32_t n_layer_all, const std::vector<std::string> & tensor_names);
 
@@ -150,4 +154,5 @@ private:
     // while the server starts fresh, so every projection uses the first reading
     std::vector<int64_t> free_snapshot;
     std::vector<int64_t> margins; // per device, -1 = default rule
+    uint32_t mtp_state_n_embd = 0;
 };
