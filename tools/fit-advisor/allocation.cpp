@@ -4,6 +4,7 @@
 #include "llama.h"
 #include "../../src/llama-ext.h"
 #include "log.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <map>
@@ -137,8 +138,19 @@ fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inv
         return dev == DEV_CPU ? cpu_buft : device_bufts.at(dev);
     };
 
+    // a separate draft model: pinned to its MTP layer's device (-devd), its own overrides (-otd); the main model has no
+    // weights in those layers, so its -old leaves them out
+    const bool separate_draft = inv.draft_component() >= 0;
+    if (separate_draft && draft_mtp) {
+        const int d = layer_device(inv.n_layer, n_layer_all);
+        c.draft_device = d == DEV_CPU ? std::string("CPU") : device_bufts.at(d);
+    }
+
     // -old for the layers with an explicit home
     for (const auto & [il, dev] : layer_home) {
+        if (separate_draft && il >= inv.n_layer && il < n_layer_all) {
+            continue;
+        }
         c.layer_devices += (c.layer_devices.empty() ? "" : ",") + (il == n_layer_all ? std::string("output") : std::to_string(il)) + "=" + (dev == DEV_CPU ? std::string("CPU") : device_bufts.at(dev));
     }
 
@@ -156,6 +168,9 @@ fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inv
                 out.push_back({ "^" + regex_escape(n) + "$", buft_name(dev) });
             }
         }
+    }
+    if (!(separate_draft && draft_mtp)) {
+        c.draft_overrides.clear(); // the draft model is not loaded
     }
     return c;
 }
@@ -220,49 +235,61 @@ int fit_advisor_verify_allocation(const common_params & params, const fit_adviso
         return -1;
     }
 
-    llama_model_params mparams = common_model_params_to_llama(p);
-    mparams.no_alloc  = true;
-    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
-
-    llama_model * model = common_model_load(p.model.get_paths(), mparams);
-    if (model == nullptr) {
-        LOG_ERR("%s: no_alloc load failed for candidate %s\n", __func__, cand.name.c_str());
-        return -1;
-    }
-
     verify_ud ud;
     ud.inv = &inv;
     ud.alloc = &alloc;
     ud.device_bufts = &device_bufts;
-    for (size_t i = 0; i < inv.tensors.size(); i++) {
-        if (inv.tensors[i].component == 0) {
-            ud.index_by_name[inv.tensors[i].name] = i; // the other components' names repeat the main model's
-        }
-    }
 
-    llama_model_for_each_tensor(model, [](const ggml_tensor * t, void * vud) -> bool {
-        verify_ud & u = *(verify_ud *) vud;
-        const auto it = u.index_by_name.find(ggml_get_name(t));
-        if (it == u.index_by_name.end() || it->second >= u.alloc->tensor_device.size()) {
-            return true; // not in the inventory (e.g. a tensor the loader synthesized)
+    // every loaded model against its own component's tensors: names repeat across components
+    auto check = [&](common_params pm, uint32_t component) -> bool {
+        llama_model_params mparams = common_model_params_to_llama(pm);
+        mparams.no_alloc  = true;
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model * model = common_model_load(pm.model.get_paths(), mparams);
+        if (model == nullptr) {
+            return false;
         }
-        const int want = u.alloc->tensor_device[it->second];
-        const std::string want_buft = want == fit_advisor_allocation::DEV_CPU ? "CPU" : u.device_bufts->at(want);
-        std::string got = t->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)) : "(none)";
-        // the CPU may pick a specialised buffer type such as a repacking one; those are host buffers
-        const bool got_is_host = t->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
-        const bool ok = got == want_buft || (want == fit_advisor_allocation::DEV_CPU && got_is_host);
-        u.n_checked++;
-        if (!ok) {
-            u.n_bad++;
-            if (u.n_bad <= 20) {
-                LOG_WRN("%s: %s expected on %s, loader put it on %s\n", __func__, ggml_get_name(t), want_buft.c_str(), got.c_str());
+        ud.index_by_name.clear();
+        for (size_t i = 0; i < inv.tensors.size(); i++) {
+            if (inv.tensors[i].component == component) {
+                ud.index_by_name[inv.tensors[i].name] = i;
             }
         }
+        llama_model_for_each_tensor(model, [](const ggml_tensor * t, void * vud) -> bool {
+            verify_ud & u = *(verify_ud *) vud;
+            const auto it = u.index_by_name.find(ggml_get_name(t));
+            if (it == u.index_by_name.end() || it->second >= u.alloc->tensor_device.size()) {
+                return true; // not in the inventory (e.g. a tensor the loader synthesized)
+            }
+            const int want = u.alloc->tensor_device[it->second];
+            const std::string want_buft = want == fit_advisor_allocation::DEV_CPU ? "CPU" : u.device_bufts->at(want);
+            std::string got = t->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)) : "(none)";
+            // the CPU may pick a specialised buffer type such as a repacking one; those are host buffers
+            const bool got_is_host = t->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
+            const bool ok = got == want_buft || (want == fit_advisor_allocation::DEV_CPU && got_is_host);
+            u.n_checked++;
+            if (!ok) {
+                u.n_bad++;
+                if (u.n_bad <= 20) {
+                    LOG_WRN("%s: %s expected on %s, loader put it on %s\n", __func__, ggml_get_name(t), want_buft.c_str(), got.c_str());
+                }
+            }
+            return true;
+        }, &ud);
+        llama_model_free(model);
         return true;
-    }, &ud);
+    };
 
-    llama_model_free(model);
+    if (!check(p, 0)) {
+        LOG_ERR("%s: no_alloc load failed for candidate %s\n", __func__, cand.name.c_str());
+        return -1;
+    }
+    const int dc = inv.draft_component();
+    if (dc >= 0 && cand.spec_mtp && p.speculative.has_dft() && !check(common_base_params_to_speculative(p), (uint32_t) dc)) {
+        LOG_ERR("%s: no_alloc load of the MTP draft model failed for candidate %s\n", __func__, cand.name.c_str());
+        return -1;
+    }
+
     LOG_INF("%s: %s: %d tensors checked, %d misplaced\n", __func__, cand.name.c_str(), ud.n_checked, ud.n_bad);
     return ud.n_bad;
 }

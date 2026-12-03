@@ -188,8 +188,10 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         vr.error = "context creation failed (out of memory?)";
         return vr;
     }
-    // the MTP draft context on the same weights, as the server creates it; its buffers count, its kernels are not run
-    llama_context * ctx_mtp = nullptr;
+    // the MTP draft context as the server creates it (common_speculative_init_result): on the main model's weights, or
+    // on a separate MTP model (-md) loaded with the draft's own placement
+    llama_context * ctx_mtp   = nullptr;
+    llama_model   * model_dft = nullptr;
     if (std::find(p.speculative.types.begin(), p.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end()) {
         common_params p_dft = common_base_params_to_speculative(p);
         llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
@@ -197,7 +199,14 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         cparams_dft.n_rs_seq = 0;
         cparams_dft.n_ctx    = cparams.n_ctx;
         cparams_dft.ctx_other = ctx;
-        ctx_mtp = llama_init_from_model(model, cparams_dft);
+        if (p.speculative.has_dft()) {
+            model_dft = common_model_load(p_dft.model.get_paths(), common_model_params_to_llama(p_dft));
+            if (model_dft == nullptr) {
+                LOG_WRN("%s: MTP draft model load failed, validating without it\n", __func__);
+            }
+        }
+        llama_model * model_mtp = p.speculative.has_dft() ? model_dft : model;
+        ctx_mtp = model_mtp ? llama_init_from_model(model_mtp, cparams_dft) : nullptr;
         if (ctx_mtp == nullptr) {
             LOG_WRN("%s: MTP draft context creation failed, validating without it\n", __func__);
         } else {
@@ -205,7 +214,7 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
             // head reads them from a device buffer on the output device, whose memory the measurement must include
             llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
             llama_set_embeddings_nextn(ctx_mtp, true, /*masked*/ true);
-            if (llama_model_n_layer_nextn(model) == 1 &&
+            if (llama_model_n_layer_nextn(model_mtp) == 1 &&
                 !(llama_set_embeddings_nextn_dev(ctx, true) && llama_set_ctx_state_src(ctx_mtp, ctx))) {
                 llama_set_ctx_state_src(ctx_mtp, nullptr);
                 llama_set_embeddings_nextn_dev(ctx, false);
@@ -441,11 +450,14 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
     };
     add_breakdown(ctx, true);
     if (ctx_mtp) {
-        add_breakdown(ctx_mtp, false); // shares the weights
+        add_breakdown(ctx_mtp, model_dft != nullptr); // on the main model it shares the weights
     }
 
     if (ctx_mtp) {
         llama_free(ctx_mtp);
+    }
+    if (model_dft) {
+        llama_model_free(model_dft);
     }
     llama_free(ctx);
     llama_model_free(model);

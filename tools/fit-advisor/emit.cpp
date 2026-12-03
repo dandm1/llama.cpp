@@ -132,6 +132,26 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
             ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_N_MAX", n, "--spec-draft-n-max " + n });
         }
     }
+    if (cand.spec_mtp && params.speculative.has_dft()) {
+        // a separate MTP model, pinned where the plan put it so the main model's -ts and -old do not move it
+        const std::string & md = params.speculative.draft.mparams.path;
+        ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_MODEL", md, "-md " + md });
+        if (!cand.draft_device.empty()) {
+            std::string dev = "none";
+            for (size_t i = 0; i < ggml_backend_dev_count() && cand.draft_device != "CPU"; i++) {
+                ggml_backend_buffer_type_t b = ggml_backend_dev_buffer_type(ggml_backend_dev_get(i));
+                if (b && cand.draft_device == ggml_backend_buft_name(b)) {
+                    dev = ggml_backend_dev_name(ggml_backend_dev_get(i));
+                    break;
+                }
+            }
+            ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_DEVICE", dev, "-devd " + dev });
+        }
+        if (!cand.draft_overrides.empty()) {
+            const std::string otd = cand.draft_overrides_str();
+            ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_OVERRIDE_TENSOR", otd, "-otd " + otd });
+        }
+    }
     return ret;
 }
 

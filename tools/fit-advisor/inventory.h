@@ -143,5 +143,9 @@ struct fit_advisor_inventory {
 // the model's main file and its extra --shard files (e.g. an MTP-only GGUF); throws std::runtime_error on failure
 fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> & paths);
 
+// add a separate MTP draft model (an MTP-only GGUF of the same architecture, given with -md) as a component.
+// false with reason set when the file is not one: another architecture, trunk weights, or no MTP layer
+bool fit_advisor_inventory_add_draft(fit_advisor_inventory & inv, const std::vector<std::string> & paths, std::string & reason);
+
 // log a summary at info level
 void fit_advisor_inventory_print(const fit_advisor_inventory & inv);

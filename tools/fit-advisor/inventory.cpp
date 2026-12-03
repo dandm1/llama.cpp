@@ -241,6 +241,51 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
     return inv;
 }
 
+bool fit_advisor_inventory_add_draft(fit_advisor_inventory & inv, const std::vector<std::string> & paths, std::string & reason) {
+    fit_advisor_inventory d;
+    try {
+        d = fit_advisor_inventory_load(paths);
+    } catch (const std::exception & e) {
+        reason = e.what();
+        return false;
+    }
+    if (d.arch != inv.arch) {
+        reason = "architecture " + d.arch + " is not the model's " + inv.arch;
+        return false;
+    }
+    int32_t il_max = -1;
+    for (const auto & t : d.tensors) {
+        if (t.layer >= 0 && t.layer < (int32_t) inv.n_layer) {
+            reason = "it has trunk weights (" + t.name + "), so it is a whole model rather than an MTP head";
+            return false;
+        }
+        il_max = std::max(il_max, t.layer);
+    }
+    if (il_max < (int32_t) inv.n_layer) {
+        reason = "it has no MTP layer";
+        return false;
+    }
+
+    const uint32_t c = (uint32_t) inv.components.size();
+    inv.components.push_back({ FIT_ADVISOR_COMPONENT_DRAFT_MTP, paths, d.arch });
+    inv.n_layer_nextn = std::max(inv.n_layer_nextn, (uint32_t) il_max + 1 - inv.n_layer);
+    inv.layers.resize(inv.n_layer + inv.n_layer_nextn);
+    for (auto t : d.tensors) {
+        t.component = c;
+        inv.total += t.nbytes;
+        inv.bytes_by_type[t.type] += t.nbytes;
+        switch (t.kind) {
+            case FIT_ADVISOR_TENSOR_ATTN:        inv.layers[t.layer].attn     += t.nbytes; break;
+            case FIT_ADVISOR_TENSOR_FFN:         inv.layers[t.layer].ffn      += t.nbytes; break;
+            case FIT_ADVISOR_TENSOR_FFN_EXPS:    inv.layers[t.layer].ffn_exps += t.nbytes; break;
+            case FIT_ADVISOR_TENSOR_LAYER_OTHER: inv.layers[t.layer].other    += t.nbytes; break;
+            default: break; // the draft's own embedding, head and norms are not the main model's
+        }
+        inv.tensors.push_back(std::move(t));
+    }
+    return true;
+}
+
 size_t fit_advisor_inventory::layer_bytes(uint32_t il_begin, uint32_t il_end, fit_advisor_tensor_kind kind) const {
     size_t ret = 0;
     for (uint32_t il = il_begin; il < il_end && il < layers.size(); il++) {
@@ -293,6 +338,17 @@ void fit_advisor_inventory_print(const fit_advisor_inventory & inv) {
         __func__, inv.arch.c_str(), inv.n_layer, inv.n_layer_nextn, inv.n_expert, inv.n_ctx_train, inv.n_split);
     LOG_INF("%s: %zu tensors, %.1f MiB total: token_embd %.1f, output %.1f, global %.1f\n",
         __func__, inv.tensors.size(), inv.total / MiB, inv.token_embd / MiB, inv.output / MiB, inv.global / MiB);
+    for (size_t c = 1; c < inv.components.size(); c++) {
+        size_t n = 0, bytes = 0;
+        for (const auto & t : inv.tensors) {
+            if (t.component == c) {
+                n++;
+                bytes += t.nbytes;
+            }
+        }
+        LOG_INF("%s: + MTP draft model %s: %zu tensors, %.1f MiB (included above)\n", __func__,
+            inv.components[c].paths.empty() ? "" : inv.components[c].paths[0].c_str(), n, bytes / MiB);
+    }
     LOG_INF("%s: n_embd = %" PRIu32 ", n_head = %" PRIu32 ", n_head_kv = %" PRIu32 ", head_size k/v = %" PRIu32 "/%" PRIu32 "%s, experts used/total = %" PRIu32 "/%" PRIu32 "\n",
         __func__, inv.n_embd, inv.n_head, inv.n_head_kv, inv.head_size, inv.head_size_v, inv.is_mla ? " (MLA)" : "", inv.n_expert_used, inv.n_expert);
     {

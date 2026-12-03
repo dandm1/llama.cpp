@@ -236,10 +236,13 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
                 LOG_WRN("%s: could not measure the MTP draft context, projecting without it: %s\n", __func__, e.what());
             }
 
-            // the target's hidden rows for the draft, see llama_set_embeddings_nextn_dev(); not in the breakdown above
+            // the target's hidden rows for the draft, see llama_set_embeddings_nextn_dev(); not in the breakdown above.
+            // a separate draft model reads them in place only from its own device, else the server keeps them on the host
             if (mtp_state_n_embd > 0) {
                 const int od = output_device(cand, devs);
-                if (od >= 0) {
+                ggml_backend_buffer_type_t od_buft = od >= 0 ? ggml_backend_dev_buffer_type(devs[od]) : nullptr;
+                const bool readable = !has_dft || (od_buft && cand.draft_device == ggml_backend_buft_name(od_buft));
+                if (od >= 0 && readable) {
                     dmds[od].context += (size_t) mtp_state_n_embd * ((size_t) cparams.n_batch + cparams.n_seq_max) * sizeof(float);
                 }
             }
@@ -351,8 +354,7 @@ bool fit_advisor_apply_candidate(common_params & p, const fit_advisor_candidate 
             return false;
         }
         if (cand.draft_device == "CPU") {
-            p.speculative.draft.n_gpu_layers = 0;
-            p.speculative.draft.devices.clear();
+            p.speculative.draft.devices = { nullptr }; // -devd none, as emitted
         } else if (!cand.draft_device.empty()) {
             ggml_backend_dev_t dev = nullptr;
             for (size_t i = 0; i < ggml_backend_dev_count() && !dev; i++) {
@@ -502,19 +504,34 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inv
     }
     llama_free(ctx);
 
-    // with MTP drafting the NextN layer(s) run in their own context and graph; profile that graph too, attributing
-    // every node to the MTP layers (its embedding and head ops are part of the draft run), and record what it reads
-    const uint32_t n_layer_nextn = (uint32_t) llama_model_n_layer_nextn(model);
+    // with MTP drafting the NextN layer(s) run in their own context and graph, on the main model's weights or on a
+    // separate draft model's; profile that graph too, attributing every node to the MTP layers (its embedding and head
+    // ops are part of the draft run), and record what it reads
+    const uint32_t n_layer_nextn = inv.n_layer_nextn;
     const bool spec_mtp = std::find(p.speculative.types.begin(), p.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end();
-    if (spec_mtp && n_layer_nextn > 0 && n_layer_all > n_layer_nextn) {
+    const int dc = inv.draft_component();
+    llama_model * model_dft = nullptr;
+    if (spec_mtp && n_layer_nextn > 0 && dc >= 0) {
+        common_params p_dft = common_base_params_to_speculative(p);
+        llama_model_params mparams_dft = common_model_params_to_llama(p_dft);
+        mparams_dft.no_alloc  = true;
+        mparams_dft.load_mode = LLAMA_LOAD_MODE_NONE;
+        model_dft = common_model_load(p_dft.model.get_paths(), mparams_dft);
+        if (!model_dft) {
+            LOG_WRN("%s: could not load the MTP draft model, the draft layers are priced as unused\n", __func__);
+        }
+    }
+    llama_model * model_mtp = dc >= 0 ? model_dft : model;
+    const std::map<std::string, size_t> index_mtp = dc >= 0 ? index_of((uint32_t) dc) : index_by_name;
+    if (spec_mtp && model_mtp && n_layer_nextn > 0 && n_layer_all > n_layer_nextn) {
         const uint32_t n_layer = n_layer_all - n_layer_nextn;
         common_params p_dft = common_base_params_to_speculative(p);
         llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         cparams_dft.n_rs_seq = 0;
         cparams_dft.n_ctx    = cparams.n_ctx;
-        if (llama_context * ctx_mtp = llama_init_from_model(model, cparams_dft)) {
+        if (llama_context * ctx_mtp = llama_init_from_model(model_mtp, cparams_dft)) {
             auto profile_mtp = [&](ggml_cgraph * gf, std::vector<uint32_t> & per_layer, std::vector<fit_advisor_tensor_use> & uses) {
                 std::vector<uint32_t> ops;
                 uint32_t global = 0, n_nodes = 0;
@@ -525,7 +542,7 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inv
                 }
                 per_layer[n_layer] += global; // the draft graph's own embedding, norm and head ops
                 std::vector<fit_advisor_tensor_use> mtp_uses(uses.size());
-                record_uses(gf, index_by_name, mtp_uses);
+                record_uses(gf, index_mtp, mtp_uses);
                 for (size_t i = 0; i < uses.size(); i++) {
                     if (uses[i].op == 0 && mtp_uses[i].op != 0) {
                         uses[i] = mtp_uses[i]; // tensors only the draft graph reads: the MTP layers' own
@@ -542,6 +559,9 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inv
         } else {
             LOG_WRN("%s: could not create the MTP draft context, the MTP layers are priced as unused\n", __func__);
         }
+    }
+    if (model_dft) {
+        llama_model_free(model_dft);
     }
     llama_model_free(model);
     gp.ok = gp.n_nodes_tg > 0;

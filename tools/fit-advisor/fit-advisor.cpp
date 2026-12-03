@@ -576,6 +576,24 @@ int llama_fit_advisor(int argc, char ** argv) {
         LOG_ERR("%s: %s\n", __func__, e.what());
         return 1;
     }
+    // a separate MTP model (-md mtp-*.gguf): a component of the plan, placed and priced with the main model. when the
+    // main file has MTP layers of its own the server would load both, so the advisor plans the in-file ones
+    if (params.speculative.has_dft()) {
+        const std::vector<std::string> paths_dft = params.speculative.draft.mparams.get_paths();
+        std::string reason;
+        if (inv.has_nextn_weights()) {
+            fit_advisor_inventory probe_inv = inv;
+            if (fit_advisor_inventory_add_draft(probe_inv, paths_dft, reason)) {
+                LOG_WRN("%s: the model file has its own MTP layers, so the MTP model -md %s is not planned; drop one of them, the server would load both\n",
+                    __func__, paths_dft[0].c_str());
+                params.speculative.draft.mparams = {};
+            }
+        } else if (fit_advisor_inventory_add_draft(inv, paths_dft, reason)) {
+            LOG_INF("%s: MTP draft model %s: its weights, context and head are placed with the main model's\n", __func__, paths_dft[0].c_str());
+        } else {
+            LOG_WRN("%s: -md %s is not planned: %s (only an MTP-only GGUF of this model is)\n", __func__, paths_dft[0].c_str(), reason.c_str());
+        }
+    }
     fit_advisor_inventory_print(inv);
 
     // MTP drafting: considered whenever the model has MTP layers and --no-mtp was not given. downstream (probe, cost,
@@ -585,9 +603,8 @@ int llama_fit_advisor(int argc, char ** argv) {
     if (inv.n_layer_nextn == 0) {
         LOG_INF("%s: the model has no MTP layers, drafting is not considered\n", __func__);
     } else if (!inv.has_nextn_weights()) {
-        // a trunk-only GGUF: the server can draft from a separate MTP-only file (-md), but the search only places
-        // MTP layers that load with the trunk
-        LOG_WRN("%s: the model declares %u MTP layer(s) but this file has no weights for them; pass the MTP-only GGUF with --shard so the search can place and price them, drafting is not considered\n",
+        // a trunk-only GGUF: the MTP weights ship in their own file, which the server loads as the draft model
+        LOG_WRN("%s: the model declares %u MTP layer(s) but this file has no weights for them; pass the MTP-only GGUF with -md to plan drafting, it is not considered\n",
             __func__, inv.n_layer_nextn);
     } else if (!g_opts.mtp) {
         LOG_INF("%s: --no-mtp: the model's %u MTP layer(s) are not loaded and drafting is not considered\n", __func__, inv.n_layer_nextn);
