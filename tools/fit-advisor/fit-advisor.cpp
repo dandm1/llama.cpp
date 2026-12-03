@@ -472,7 +472,7 @@ static fit_advisor_search_result search_and_report(const common_params & params,
         size_t bytes_on = 0;
         for (size_t i = 0; i < inv.tensors.size(); i++) {
             if (sr.alloc.tensor_device[i] != (int) d) continue;
-            if (inv.tensors[i].layer >= (int32_t) inv.n_layer && !sr.alloc.draft_mtp) continue; // MTP layer not loaded
+            if (inv.is_draft(i) && !sr.alloc.draft_mtp) continue; // MTP weights not loaded
             bytes_on += inv.tensors[i].nbytes;
             if (inv.tensors[i].layer >= 0) layers_by_kind[inv.tensors[i].kind].push_back((uint32_t) inv.tensors[i].layer);
         }
@@ -736,11 +736,7 @@ int llama_fit_advisor(int argc, char ** argv) {
     // transfers between every pair of devices, and the model's op counts per layer
     cache.ensure_pairs(devs, mopts.n_threads, g_opts.remeasure);
 
-    std::vector<std::string> tensor_names;
-    for (const auto & t : inv.tensors) {
-        tensor_names.push_back(t.name);
-    }
-    const fit_advisor_graph_profile gp = probe.graph_profile(inv.n_layer + inv.n_layer_nextn, tensor_names);
+    const fit_advisor_graph_profile gp = probe.graph_profile(inv);
     if (gp.ok) {
         uint32_t sum_tg = 0, sum_pp = 0;
         for (uint32_t x : gp.ops_per_layer_tg) sum_tg += x;

@@ -30,10 +30,7 @@ fit_advisor_allocation fit_advisor_allocation::with_layer_home(const fit_advisor
         a.layer_home[il] = dev;
     }
     for (size_t i = 0; i < inv.tensors.size() && i < a.tensor_device.size(); i++) {
-        const auto & t = inv.tensors[i];
-        const bool of_layer = il == n_layer_all
-            ? (t.kind == FIT_ADVISOR_TENSOR_OUTPUT || t.kind == FIT_ADVISOR_TENSOR_GLOBAL)
-            : t.layer == (int32_t) il;
+        const bool of_layer = inv.tensors[i].kind != FIT_ADVISOR_TENSOR_TOKEN_EMBD && inv.home_layer(i) == il;
         if (of_layer && a.tensor_device[i] == old_home) {
             a.tensor_device[i] = dev;
         }
@@ -77,18 +74,18 @@ fit_advisor_allocation fit_advisor_allocation::from_layer_split(const fit_adviso
     a.layer_home = layer_home;
     a.cpu_buft   = default_cpu_buft;
 
-    const uint32_t n_layer_all = inv.n_layer + inv.n_layer_nextn;
     a.tensor_device.resize(inv.tensors.size());
     for (size_t i = 0; i < inv.tensors.size(); i++) {
-        const auto & t = inv.tensors[i];
-        switch (t.kind) {
-            case FIT_ADVISOR_TENSOR_TOKEN_EMBD: a.tensor_device[i] = DEV_CPU; break;                            // input layer is always on the CPU
-            case FIT_ADVISOR_TENSOR_OUTPUT:
-            case FIT_ADVISOR_TENSOR_GLOBAL:     a.tensor_device[i] = a.layer_device(n_layer_all, n_layer_all); break; // output layer
-            default:                            a.tensor_device[i] = a.layer_device((uint32_t) t.layer, n_layer_all); break;
-        }
+        a.tensor_device[i] = a.default_device(inv, i);
     }
     return a;
+}
+
+int fit_advisor_allocation::default_device(const fit_advisor_inventory & inv, size_t i) const {
+    if (inv.tensors[i].kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+        return DEV_CPU; // the loader keeps every model's input layer on the CPU
+    }
+    return layer_device(inv.home_layer(i), inv.n_layer + inv.n_layer_nextn);
 }
 
 fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inventory & inv, const std::vector<std::string> & device_bufts, const std::string & name) const {
@@ -115,26 +112,24 @@ fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inv
     const uint32_t n_layer_all = inv.n_layer + inv.n_layer_nextn;
     static const std::regex re_layer(R"(^blk\.(\d+)\.(.+)$)");
 
-    std::map<std::pair<int, std::string>, std::set<uint32_t>> groups; // (device, suffix) -> layers
-    std::map<int, std::vector<std::string>> singles;                  // device -> exact names outside the layers
+    // per component: each model takes its own overrides (-ot for the main model, -otd for a separate draft)
+    struct component_overrides {
+        std::map<std::pair<int, std::string>, std::set<uint32_t>> groups; // (device, suffix) -> layers
+        std::map<int, std::vector<std::string>> singles;                  // device -> exact names outside the layers
+    };
+    std::vector<component_overrides> per_comp(std::max<size_t>(1, inv.components.size()));
 
     for (size_t i = 0; i < inv.tensors.size() && i < tensor_device.size(); i++) {
         const auto & t = inv.tensors[i];
-        int dev_default;
-        switch (t.kind) {
-            case FIT_ADVISOR_TENSOR_TOKEN_EMBD: dev_default = DEV_CPU; break;
-            case FIT_ADVISOR_TENSOR_OUTPUT:
-            case FIT_ADVISOR_TENSOR_GLOBAL:     dev_default = layer_device(n_layer_all, n_layer_all); break;
-            default:                            dev_default = layer_device((uint32_t) t.layer, n_layer_all); break;
-        }
-        if (tensor_device[i] == dev_default) {
+        if (tensor_device[i] == default_device(inv, i)) {
             continue;
         }
+        auto & co = per_comp[std::min<size_t>(t.component, per_comp.size() - 1)];
         std::smatch m;
         if (std::regex_match(t.name, m, re_layer)) {
-            groups[{ tensor_device[i], m[2] }].insert((uint32_t) std::stoul(m[1]));
+            co.groups[{ tensor_device[i], m[2] }].insert((uint32_t) std::stoul(m[1]));
         } else {
-            singles[tensor_device[i]].push_back(t.name);
+            co.singles[tensor_device[i]].push_back(t.name);
         }
     }
 
@@ -147,16 +142,19 @@ fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inv
         c.layer_devices += (c.layer_devices.empty() ? "" : ",") + (il == n_layer_all ? std::string("output") : std::to_string(il)) + "=" + (dev == DEV_CPU ? std::string("CPU") : device_bufts.at(dev));
     }
 
-    for (const auto & [key, layers] : groups) {
-        std::string alt;
-        for (const uint32_t il : layers) {
-            alt += (alt.empty() ? "" : "|") + std::to_string(il);
+    for (size_t ci = 0; ci < per_comp.size(); ci++) {
+        std::vector<fit_advisor_override> & out = ci == 0 ? c.overrides : c.draft_overrides;
+        for (const auto & [key, layers] : per_comp[ci].groups) {
+            std::string alt;
+            for (const uint32_t il : layers) {
+                alt += (alt.empty() ? "" : "|") + std::to_string(il);
+            }
+            out.push_back({ R"(^blk\.()" + alt + R"()\.)" + regex_escape(key.second) + "$", buft_name(key.first) });
         }
-        c.overrides.push_back({ R"(^blk\.()" + alt + R"()\.)" + regex_escape(key.second) + "$", buft_name(key.first) });
-    }
-    for (const auto & [dev, names] : singles) {
-        for (const auto & n : names) {
-            c.overrides.push_back({ "^" + regex_escape(n) + "$", buft_name(dev) });
+        for (const auto & [dev, names] : per_comp[ci].singles) {
+            for (const auto & n : names) {
+                out.push_back({ "^" + regex_escape(n) + "$", buft_name(dev) });
+            }
         }
     }
     return c;
@@ -237,7 +235,9 @@ int fit_advisor_verify_allocation(const common_params & params, const fit_adviso
     ud.alloc = &alloc;
     ud.device_bufts = &device_bufts;
     for (size_t i = 0; i < inv.tensors.size(); i++) {
-        ud.index_by_name[inv.tensors[i].name] = i;
+        if (inv.tensors[i].component == 0) {
+            ud.index_by_name[inv.tensors[i].name] = i; // the other components' names repeat the main model's
+        }
     }
 
     llama_model_for_each_tensor(model, [](const ggml_tensor * t, void * vud) -> bool {

@@ -55,6 +55,9 @@ struct fit_advisor_allocation {
 
     int32_t n_gpu_layers() const;
 
+    // where tensor i sits unless placed explicitly: its home layer's device, the CPU for an input embedding
+    int default_device(const fit_advisor_inventory & inv, size_t i) const;
+
     // an allocation with all layers on the devices in the given proportions and every tensor following its layer
     static fit_advisor_allocation from_layer_split(const fit_advisor_inventory & inv, const std::vector<std::string> & device_bufts,
                                                    const std::vector<uint32_t> & layers_per_device, uint32_t n_ctx, uint32_t n_slots,

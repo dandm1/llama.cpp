@@ -31,6 +31,12 @@ std::string fit_advisor_candidate::key() const {
     }
     if (spec_mtp) {
         ss << " mtp";
+        if (!draft_device.empty()) {
+            ss << " devd=" << draft_device;
+        }
+        if (!draft_overrides.empty()) {
+            ss << " otd=" << draft_overrides_str();
+        }
     }
     if (flash_attn >= 0) {
         ss << " fa=" << (flash_attn ? "on" : "off");
@@ -78,7 +84,7 @@ std::string fit_advisor_candidate::layer_devices_cli() const {
     return ret;
 }
 
-std::string fit_advisor_candidate::overrides_str() const {
+static std::string overrides_to_str(const std::vector<fit_advisor_override> & overrides) {
     std::string ret;
     for (const auto & o : overrides) {
         if (!ret.empty()) {
@@ -87,6 +93,14 @@ std::string fit_advisor_candidate::overrides_str() const {
         ret += o.pattern + "=" + o.buft;
     }
     return ret;
+}
+
+std::string fit_advisor_candidate::overrides_str() const {
+    return overrides_to_str(overrides);
+}
+
+std::string fit_advisor_candidate::draft_overrides_str() const {
+    return overrides_to_str(draft_overrides);
 }
 
 bool fit_advisor_projection::fits_all() const {
@@ -308,20 +322,53 @@ bool fit_advisor_apply_candidate(common_params & p, const fit_advisor_candidate 
         p.tensor_split[i] = cand.tensor_split[i];
     }
 
+    // the override arrays point into patterns, which must not reallocate
     patterns.clear();
-    patterns.reserve(cand.overrides.size());
-    p.tensor_buft_overrides.clear();
+    patterns.reserve(cand.overrides.size() + cand.draft_overrides.size());
     const auto bufts = get_buft_by_name();
-    for (const auto & o : cand.overrides) {
-        auto b = bufts.find(o.buft);
-        if (b == bufts.end()) {
-            error = "unknown buffer type '" + o.buft + "' in override '" + o.pattern + "'";
+    auto set_overrides = [&](const std::vector<fit_advisor_override> & in, std::vector<llama_model_tensor_buft_override> & out) {
+        out.clear();
+        for (const auto & o : in) {
+            auto b = bufts.find(o.buft);
+            if (b == bufts.end()) {
+                error = "unknown buffer type '" + o.buft + "' in override '" + o.pattern + "'";
+                return false;
+            }
+            patterns.push_back(o.pattern);
+            out.push_back({ patterns.back().c_str(), b->second });
+        }
+        out.push_back({ nullptr, nullptr });
+        return true;
+    };
+    if (!set_overrides(cand.overrides, p.tensor_buft_overrides)) {
+        return false;
+    }
+
+    // a separate draft model is pinned to one device so that the main model's -ts and -old, which it inherits, do not
+    // spread it; "CPU" keeps it in host memory
+    if (cand.spec_mtp && p.speculative.has_dft()) {
+        if (!cand.draft_overrides.empty() && !set_overrides(cand.draft_overrides, p.speculative.draft.tensor_buft_overrides)) {
             return false;
         }
-        patterns.push_back(o.pattern);
-        p.tensor_buft_overrides.push_back({ patterns.back().c_str(), b->second });
+        if (cand.draft_device == "CPU") {
+            p.speculative.draft.n_gpu_layers = 0;
+            p.speculative.draft.devices.clear();
+        } else if (!cand.draft_device.empty()) {
+            ggml_backend_dev_t dev = nullptr;
+            for (size_t i = 0; i < ggml_backend_dev_count() && !dev; i++) {
+                ggml_backend_buffer_type_t b = ggml_backend_dev_buffer_type(ggml_backend_dev_get(i));
+                if (b && cand.draft_device == ggml_backend_buft_name(b)) {
+                    dev = ggml_backend_dev_get(i);
+                }
+            }
+            if (!dev) {
+                error = "unknown draft device '" + cand.draft_device + "'";
+                return false;
+            }
+            p.speculative.draft.devices = { dev, nullptr };
+            p.speculative.draft.n_gpu_layers = -1;
+        }
     }
-    p.tensor_buft_overrides.push_back({ nullptr, nullptr });
 
     // the offload threshold is device-wide; always set every device explicitly so probes do not inherit each other's value
     p.op_offload_min_batch = g_default_op_offload;
@@ -410,15 +457,23 @@ static void record_uses(ggml_cgraph * gf, const std::map<std::string, size_t> & 
     }
 }
 
-fit_advisor_graph_profile fit_advisor_probe::graph_profile(uint32_t n_layer_all, const std::vector<std::string> & tensor_names) {
+fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inventory & inv) {
     fit_advisor_graph_profile gp;
     gp.n_batch_pp = (uint32_t) base.n_ubatch;
-    std::map<std::string, size_t> index_by_name;
-    for (size_t i = 0; i < tensor_names.size(); i++) {
-        index_by_name[tensor_names[i]] = i;
-    }
-    gp.use_tg.assign(tensor_names.size(), {});
-    gp.use_pp.assign(tensor_names.size(), {});
+    const uint32_t n_layer_all = inv.n_layer + inv.n_layer_nextn;
+    // a graph reads the weights of the model it was built on: names are only unique within a component
+    auto index_of = [&](uint32_t component) {
+        std::map<std::string, size_t> ret;
+        for (size_t i = 0; i < inv.tensors.size(); i++) {
+            if (inv.tensors[i].component == component) {
+                ret[inv.tensors[i].name] = i;
+            }
+        }
+        return ret;
+    };
+    const std::map<std::string, size_t> index_by_name = index_of(0);
+    gp.use_tg.assign(inv.tensors.size(), {});
+    gp.use_pp.assign(inv.tensors.size(), {});
 
     common_params p = base;
     llama_model_params   mparams = common_model_params_to_llama(p);

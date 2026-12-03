@@ -5,6 +5,7 @@
 
 #include "common.h"
 #include "fit.h"
+#include "inventory.h"
 
 #include <cstdint>
 #include <map>
@@ -31,6 +32,9 @@ struct fit_advisor_candidate {
     int8_t      flash_attn = -1;            // -1 auto, 0 off, 1 on
     bool        no_kv_offload = false;      // KV cache in host memory
     std::vector<int32_t> op_offload_min_batch_dev; // per device, 0 = the device's default (see fit_advisor_set_default_op_offload)
+    // a separate draft model (-md): its device (-devd, a buffer type name; "CPU" = -ngld 0) and its -otd overrides
+    std::string draft_device;
+    std::vector<fit_advisor_override> draft_overrides;
 
     // the value of an equivalent --op-offload-min-batch argument, empty when everything is at the default
     std::string op_offload_str() const;
@@ -38,8 +42,9 @@ struct fit_advisor_candidate {
     // canonical description used for memoization and display
     std::string key() const;
 
-    // the value of an equivalent -ot argument, empty if there are no overrides
+    // the value of an equivalent -ot (or -otd) argument, empty if there are no overrides
     std::string overrides_str() const;
+    std::string draft_overrides_str() const;
 
     // the value of an equivalent -old argument: layer_devices with device names instead of buffer type names
     std::string layer_devices_cli() const;
@@ -137,7 +142,7 @@ struct fit_advisor_probe {
     void set_mtp_state_rows(uint32_t n_embd_out) { mtp_state_n_embd = n_embd_out; }
 
     // op counts per layer and per-weight op usage for the base parameters (independent of placement)
-    fit_advisor_graph_profile graph_profile(uint32_t n_layer_all, const std::vector<std::string> & tensor_names);
+    fit_advisor_graph_profile graph_profile(const fit_advisor_inventory & inv);
 
     // what the built-in fitter would choose for the same base parameters, as a candidate
     // returns the fitter status; the candidate is filled in on success and failure alike

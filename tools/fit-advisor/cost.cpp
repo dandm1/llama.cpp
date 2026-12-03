@@ -322,7 +322,7 @@ double fit_advisor_tensor_request_us(const fit_advisor_inventory & inv, const fi
     const fit_advisor_tensor_use & u_pp = tensor_idx < gp.use_pp.size() ? gp.use_pp[tensor_idx] : fit_advisor_tensor_use{};
     const double pp_us = n_pp_steps * fit_advisor_tensor_cost_us(inv, t, u_pp, dev_idx, devices, n_ub, home_idx, &wl);
 
-    const bool is_mtp = t.layer >= (int32_t) inv.n_layer;
+    const bool is_mtp = inv.is_draft(tensor_idx);
     if (is_mtp && !wl.use_mtp) {
         return pp_us;
     }
@@ -364,6 +364,18 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         }
         return sel == SEL_ALL || (sel == SEL_MTP) == is_mtp;
     };
+    // the main model's tensors outside the layers belong to the trunk graph, a separate draft model's to the draft graph
+    auto tensor_selected = [&](size_t i, int sel) {
+        const auto & t = inv.tensors[i];
+        if (t.layer >= 0 || inv.is_draft(i)) {
+            const bool is_mtp = inv.is_draft(i);
+            if (is_mtp && !wl.use_mtp) {
+                return false;
+            }
+            return sel == SEL_ALL || (sel == SEL_MTP) == is_mtp;
+        }
+        return sel != SEL_MTP;
+    };
     uint32_t n_splits_last = 0; // of the last step_us call
     auto step_us = [&](uint32_t batch, int sel, double & weights, double & attn, double & overhead, double & boundary) {
         weights = attn = overhead = boundary = 0;
@@ -374,14 +386,14 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         }
         for (size_t i = 0; i < inv.tensors.size(); i++) {
             const auto & t = inv.tensors[i];
-            if (t.layer >= 0 ? !layer_selected(t.layer, sel) : sel == SEL_MTP) {
-                continue; // global tensors (embeddings, output) belong to the trunk graph
+            if (!tensor_selected(i, sel)) {
+                continue;
             }
             if (t.kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
                 continue; // a row lookup, not a matmul
             }
             const fit_advisor_tensor_use & use = uses[i];
-            const int home = t.layer >= 0 ? alloc.layer_device((uint32_t) t.layer, n_layer_all) : alloc.layer_device(n_layer_all, n_layer_all);
+            const int home = alloc.layer_device(inv.home_layer(i), n_layer_all);
             weights += tensor_us(inv, t, use, alloc.tensor_device[i], devices, batch, c.error, home, &wl);
         }
 
@@ -466,10 +478,10 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         std::vector<away_op> aways;
         for (size_t i = 0; i < inv.tensors.size() && i < uses.size(); i++) {
             const auto & t = inv.tensors[i];
-            if (t.layer < 0 || uses[i].op == 0 || !layer_selected(t.layer, sel)) {
+            if (t.layer < 0 || uses[i].op == 0 || !tensor_selected(i, sel)) {
                 continue;
             }
-            const int home = alloc.layer_device((uint32_t) t.layer, n_layer_all);
+            const int home = alloc.layer_device(inv.home_layer(i), n_layer_all);
             const int dev  = alloc.tensor_device[i];
             if (dev == home) {
                 continue;

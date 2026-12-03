@@ -1,7 +1,11 @@
 #pragma once
 
-// model inventory: what tensors a GGUF contains and how they group into layers
+// model inventory: what tensors the loaded models contain and how they group into layers
 // read from the GGUF metadata only, no llama_model is constructed
+//
+// a deployment can load more than one model on the same devices (the main model, a separate MTP draft model, ...):
+// each is a component, and the inventory holds the tensors of all of them so that one placement covers them all.
+// layer indices are shared: a separate MTP model's block sits at the index it has in the main model (blk.n_layer)
 
 #include "ggml.h"
 
@@ -22,12 +26,24 @@ enum fit_advisor_tensor_kind {
 
 const char * fit_advisor_tensor_kind_name(fit_advisor_tensor_kind kind);
 
+enum fit_advisor_component_role {
+    FIT_ADVISOR_COMPONENT_MODEL,     // the main model (always component 0)
+    FIT_ADVISOR_COMPONENT_DRAFT_MTP, // an MTP-only GGUF loaded as the draft model (-md): its own weights, head included
+};
+
+struct fit_advisor_component {
+    fit_advisor_component_role role = FIT_ADVISOR_COMPONENT_MODEL;
+    std::vector<std::string>   paths; // the files it loads from
+    std::string                arch;
+};
+
 struct fit_advisor_tensor {
     std::string             name;
     ggml_type               type;
     size_t                  nbytes;
     int32_t                 layer; // -1 when the tensor is not part of a layer
     fit_advisor_tensor_kind kind;
+    uint32_t                component = 0; // index into fit_advisor_inventory::components
 };
 
 struct fit_advisor_layer {
@@ -63,7 +79,8 @@ struct fit_advisor_inventory {
 
     std::map<ggml_type, size_t> bytes_by_type; // over all tensors
 
-    std::vector<fit_advisor_tensor> tensors;
+    std::vector<fit_advisor_component> components; // [0] is the main model
+    std::vector<fit_advisor_tensor>    tensors;    // of every component
     std::vector<fit_advisor_layer>  layers; // n_layer + n_layer_nextn entries
 
     size_t token_embd = 0;
@@ -72,6 +89,32 @@ struct fit_advisor_inventory {
     size_t total      = 0;
 
     bool is_moe() const { return n_expert > 0; }
+
+    // the component that holds the MTP draft weights when they ship in their own file, -1 when there is none
+    int draft_component() const {
+        for (size_t c = 0; c < components.size(); c++) {
+            if (components[c].role == FIT_ADVISOR_COMPONENT_DRAFT_MTP) {
+                return (int) c;
+            }
+        }
+        return -1;
+    }
+
+    // the tensor runs in the MTP draft graph: an MTP layer of the main model, or any tensor of a separate draft model
+    bool is_draft(size_t i) const {
+        const auto & t = tensors[i];
+        return t.layer >= (int32_t) n_layer || (t.component < components.size() && components[t.component].role == FIT_ADVISOR_COMPONENT_DRAFT_MTP);
+    }
+
+    // the layer whose device a tensor follows unless placed explicitly: its own layer; the output layer (n_layer_all)
+    // for the main model's tensors outside the layers; the first MTP layer for a separate draft model's head and norm
+    uint32_t home_layer(size_t i) const {
+        const auto & t = tensors[i];
+        if (t.layer >= 0) {
+            return (uint32_t) t.layer;
+        }
+        return is_draft(i) ? n_layer : n_layer + n_layer_nextn;
+    }
 
     // the metadata may declare MTP layers whose weights ship in a separate MTP-only GGUF (a trunk-only file)
     bool has_nextn_weights() const {

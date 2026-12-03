@@ -180,6 +180,7 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
     const std::string & path = paths[0];
     fit_advisor_inventory inv;
     inv.path = path;
+    inv.components.push_back({ FIT_ADVISOR_COMPONENT_MODEL, paths, "" });
 
     add_shard(inv, path, true);
 
@@ -203,6 +204,8 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
             add_shard(inv, shard, false);
         }
     }
+
+    inv.components[0].arch = inv.arch;
 
     // --shard files add their tensors to the model, as llama_model_load_from_splits does
     for (size_t i = 1; i < paths.size(); i++) {

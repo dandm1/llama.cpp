@@ -36,14 +36,19 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
 
     const int64_t t0 = ggml_time_us();
 
-    // ---- the groups come from the search; here the draft block (MTP layers and the output head) is gathered as a
-    // unit with its own home, and everything else that stays where the base puts it is counted per card
+    // ---- the groups come from the search; here the draft block is gathered as a unit with its own home: the MTP
+    // layers with the main model's output head they share, or a separate draft model with its own head. everything
+    // else that stays where the base puts it is counted per card
+    const bool separate_draft = inv.draft_component() >= 0;
     auto counts = [&](size_t i) {
-        return !(inv.tensors[i].layer >= (int32_t) inv.n_layer && !wl.use_mtp);
+        return !(inv.is_draft(i) && !wl.use_mtp);
     };
     auto of_draft_block = [&](size_t i) {
         const auto & t = inv.tensors[i];
-        return t.layer >= (int32_t) inv.n_layer || t.kind == FIT_ADVISOR_TENSOR_OUTPUT || t.kind == FIT_ADVISOR_TENSOR_GLOBAL;
+        if (t.kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+            return false; // the input layer stays on the CPU
+        }
+        return inv.is_draft(i) || (!separate_draft && (t.kind == FIT_ADVISOR_TENSOR_OUTPUT || t.kind == FIT_ADVISOR_TENSOR_GLOBAL));
     };
     const std::vector<fit_advisor_group> & groups = in.groups;
     std::vector<bool> in_group(inv.tensors.size(), false);
@@ -258,7 +263,9 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
                 best = k;
             }
         }
-        for (uint32_t il = inv.n_layer; il <= n_layer_all; il++) {
+        // a separate draft model leaves the main model's output layer where it is
+        const uint32_t il_end = separate_draft ? n_layer_all - 1 : n_layer_all;
+        for (uint32_t il = inv.n_layer; il <= il_end; il++) {
             r.alloc = r.alloc.with_layer_home(inv, il, (int) best);
         }
     }

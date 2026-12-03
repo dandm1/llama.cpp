@@ -88,7 +88,7 @@ struct searcher {
     }
 
     bool tensor_counts(size_t i, const fit_advisor_workload & wl) const {
-        return !(inv.tensors[i].layer >= (int32_t) inv.n_layer && !wl.use_mtp);
+        return !(inv.is_draft(i) && !wl.use_mtp);
     }
 
     // probe an allocation through the loader's own projection, count it
@@ -144,7 +144,7 @@ struct searcher {
             if (!tensor_counts(i, wl) || t.layer < 0 || !tensor_used(i) || !tensor_large(i)) {
                 continue;
             }
-            const int home = base.layer_device((uint32_t) t.layer, n_layer_all);
+            const int home = base.layer_device(inv.home_layer(i), n_layer_all);
             if (home < 0 || !tensor_decidable(i, home)) {
                 continue;
             }
@@ -174,10 +174,10 @@ struct searcher {
         std::vector<bool> exps_away(n_layer_all + 1, false);
         for (size_t i = 0; i < inv.tensors.size(); i++) {
             const auto & t = inv.tensors[i];
-            if (t.layer < 0 || (uint32_t) t.layer > n_layer_all || (t.layer >= (int32_t) inv.n_layer && !a.draft_mtp)) {
+            if (t.layer < 0 || (uint32_t) t.layer > n_layer_all || (inv.is_draft(i) && !a.draft_mtp)) {
                 continue;
             }
-            if (a.tensor_device[i] == a.layer_device((uint32_t) t.layer, n_layer_all)) {
+            if (a.tensor_device[i] == a.layer_device(inv.home_layer(i), n_layer_all)) {
                 continue;
             }
             if (t.kind == FIT_ADVISOR_TENSOR_FFN_EXPS) {
@@ -467,12 +467,12 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             std::vector<int64_t> copied(nd, 0); // per card: the largest CPU-resident weight of a layer it runs
             for (size_t i = 0; i < inv.tensors.size() && i < a.tensor_device.size(); i++) {
                 const auto & t = inv.tensors[i];
-                if (t.layer >= (int32_t) inv.n_layer && !a.draft_mtp) continue;
+                if (inv.is_draft(i) && !a.draft_mtp) continue;
                 const int d = a.tensor_device[i];
                 if (d >= 0 && (size_t) d < nd) {
                     weights[d] += t.nbytes;
                 } else if (t.layer >= 0) {
-                    const int home = a.layer_device((uint32_t) t.layer, n_layer_all);
+                    const int home = a.layer_device(inv.home_layer(i), n_layer_all);
                     if (home >= 0 && (size_t) home < nd) copied[home] = std::max<int64_t>(copied[home], (int64_t) t.nbytes);
                 }
             }
