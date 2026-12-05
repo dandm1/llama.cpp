@@ -4722,10 +4722,16 @@ static size_t ggml_cuda_scratch_q8_1(const ggml_tensor * src1, int64_t n_rows_ov
     return (size_t) n_rows * ne10_padded * sizeof(block_q8_1) / QK8_1;
 }
 
-static size_t ggml_cuda_scratch_cublas(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+static size_t ggml_cuda_scratch_cublas(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    // same compute type choice as ggml_cuda_mul_mat_cublas (without the GGML_CUDA_CUBLAS_COMPUTE_TYPE override)
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
-    if (ggml_is_quantized(compute_type)) {
+    if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
+            compute_type = GGML_TYPE_BF16;
+        }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
@@ -4736,7 +4742,9 @@ static size_t ggml_cuda_scratch_cublas(int cc, const ggml_tensor * src0, const g
             compute_type = GGML_TYPE_F32;
         }
     }
-    if (dst->op_params[0] == GGML_PREC_F32) {
+    if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
+        compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    } else if (prec == GGML_PREC_F32) {
         compute_type = GGML_TYPE_F32;
     }
     // same rule as ggml_cuda_mul_mat_cublas_impl: some architectures write f32 output directly, the rest compute the
@@ -4745,12 +4753,17 @@ static size_t ggml_cuda_scratch_cublas(int cc, const ggml_tensor * src0, const g
     if (compute_type == GGML_TYPE_F16) {
         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
     } else if (compute_type == GGML_TYPE_BF16) {
-        prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+        prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
     const size_t ts = ggml_type_size(compute_type);
     size_t ret = 0;
     if (src0->type != compute_type) {
-        ret += (size_t) ggml_nelements(src0) * ts; // whole weight converted
+        size_t src0_conv = (size_t) ggml_nelements(src0) * ts; // whole weight converted
+        // a large f16/bf16 weight computed in f32 is converted in chunks of at most 512 MiB
+        if (compute_type == GGML_TYPE_F32 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)) {
+            src0_conv = std::min<size_t>(src0_conv, std::max<size_t>(512ull*1024*1024, src0_conv / src0->ne[1]));
+        }
+        ret += src0_conv;
     }
     if (src1->type != compute_type) {
         ret += (size_t) ggml_nelements(src1) * ts;
@@ -4761,6 +4774,27 @@ static size_t ggml_cuda_scratch_cublas(int cc, const ggml_tensor * src0, const g
     return ret;
 }
 
+// few-row MMQ: src1 quantized per group of MMQ_FEW_NCOLS columns (and, for MUL_MAT_ID, per expert)
+static size_t ggml_cuda_scratch_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
+    const int64_t nunits = src0->ne[0] / QK_K;
+    if (ids) {
+        const int64_t n_expert_used = ids->ne[0];
+        const int64_t n_tokens      = ids->ne[1];
+        const int64_t nentries      = n_tokens * n_expert_used;
+        const int64_t nused         = std::min(src0->ne[2], nentries);
+        const int64_t npairs_max    = std::min(nused + (nentries - nused)/MMQ_FEW_NCOLS,
+                                               src0->ne[2]*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
+        return (size_t) npairs_max * (MMQ_FEW_PAIR_INTS*sizeof(int) + nunits*MMQ_FEW_Q8_1_INT4*sizeof(int4));
+    }
+    const int64_t nch = src1->ne[2] * src1->ne[3];
+    const int64_t ncg = (src1->ne[1] + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+    // the largest of the q8_1, nvfp4 (+ scales) and wmma layouts
+    const size_t q8  = (size_t) nch * nunits * ncg * MMQ_FEW_Q8_1_INT4 * sizeof(int4);
+    const size_t fp4 = (size_t) nch * ncg * (nunits * MMQ_FEW_FP4_INT4 * sizeof(int4) + MMQ_FEW_NCOLS * sizeof(float));
+    const size_t mma = (size_t) nch * nunits * MMQ_FEW_WMMA_Q8_1_INT4 * sizeof(int4);
+    return std::max({ q8, fp4, mma });
+}
+
 static size_t ggml_cuda_scratch_mul_mat(int device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -4768,59 +4802,74 @@ static size_t ggml_cuda_scratch_mul_mat(int device, const ggml_tensor * dst) {
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     const int64_t ne11  = src1->ne[1];
 
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return ggml_cuda_scratch_cublas(cc, src0, src1, dst);
+    // mirrors ggml_cuda_mul_mat_dispatch; a compute-buffer src0 view with padding (cuBLAS) is not known before allocation
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+        return ggml_cuda_scratch_cublas(device, src0, src1, dst);
     }
-    if (ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         return 0;
     }
-    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1 && src0->type == GGML_TYPE_F32) {
+    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1 && src0->type == GGML_TYPE_F32
+            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
         return 0;
     }
-    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         return 0;
     }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    // ggml_cuda_should_use_mmq_few reads the current device's shared memory size
+    ggml_cuda_set_device(device);
+    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         return ggml_cuda_scratch_q8_1(src1);
+    }
+    if (use_mmq_few) {
+        return ggml_cuda_scratch_mmq_few(src0, src1, nullptr);
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         return ggml_cuda_scratch_q8_1(src1) + 8u*1024*1024; // plus the J_max tail block and scales
     }
-    return ggml_cuda_scratch_cublas(cc, src0, src1, dst);
+    return ggml_cuda_scratch_cublas(device, src0, src1, dst);
 }
 
 static size_t ggml_cuda_scratch_mul_mat_id(int device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
-    const int cc = ggml_cuda_info().devices[device].cc;
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
 
     const int64_t n_tokens      = dst->ne[2];
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows   = src1->ne[2] * n_expert_used;
 
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-        if (n_tokens <= MMVQ_MAX_BATCH_SIZE) {
+    // mirrors ggml_cuda_mul_mat_id
+    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+        ggml_cuda_set_device(device);
+        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+        if (!use_mmq_few && n_tokens <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
                 if (n_tokens <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                     return ggml_cuda_scratch_q8_1(src1);
                 }
-            } else if (GGML_CUDA_CC_IS_AMD(cc)) {
+            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, n_tokens, /*mul_mat_id =*/ true)) {
                 return 0;
             }
+        }
+        if (use_mmq_few) {
+            return ggml_cuda_scratch_mmq_few(src0, src1, ids);
         }
         if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/ src0->ne[2])) {
             return (size_t) ne_get_rows * 2 * sizeof(int32_t) + (src0->ne[2] + 1) * sizeof(int32_t)
                  + ggml_cuda_scratch_q8_1(src1, ne_get_rows) + 8u*1024*1024;
         }
-        if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/ true)) {
+        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/ true)) {
             return (size_t) ne_get_rows * 2 * sizeof(int32_t) + (src0->ne[2] + 1) * sizeof(int32_t);
         }
     }
 
     // generic path: gather the rows per expert, run one matmul per expert, scatter back
     const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
-        || ggml_is_quantized(src0->type) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
     size_t ret = (size_t) 2 * ne_get_rows * sizeof(int32_t);
     ret += (size_t) ne_get_rows * src1->ne[0] * ggml_type_size(type_src1_sorted);
     ret += (size_t) n_tokens * n_expert_used * dst->ne[0] * sizeof(float);
@@ -4834,11 +4883,21 @@ static size_t ggml_backend_cuda_device_get_op_scratch_size(ggml_backend_dev_t de
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const int device = dev_ctx->device;
 
+    // some dispatch checks read the current device; leave the caller's current device as it was
+    struct device_restore {
+        int prev = ggml_cuda_get_device();
+        ~device_restore() { ggml_cuda_set_device(prev); }
+    };
+
     switch (op->op) {
-        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT: {
+            device_restore restore;
             return ggml_cuda_scratch_mul_mat(device, op);
-        case GGML_OP_MUL_MAT_ID:
+        }
+        case GGML_OP_MUL_MAT_ID: {
+            device_restore restore;
             return ggml_cuda_scratch_mul_mat_id(device, op);
+        }
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_scratch_size(device, op);
         case GGML_OP_ARGSORT:
