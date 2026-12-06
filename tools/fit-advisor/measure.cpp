@@ -88,7 +88,8 @@ void fill_random(ggml_tensor * t, std::mt19937 & rng) {
         ggml_fp32_to_fp16_row(data.data(), (ggml_fp16_t *) blk.data(), data.size());
     } else if (t->type == GGML_TYPE_BF16) {
         ggml_fp32_to_bf16_row(data.data(), (ggml_bf16_t *) blk.data(), data.size());
-    } else if (ggml_is_quantized(t->type)) {
+    } else if (ggml_is_quantized(t->type) || ggml_needs_scale(t->type)) {
+        // (the FP8 types are not flagged as quantized, but convert through the same call)
         // types that need an importance matrix get a flat one: it only steers codebook choice, not kernel speed
         std::vector<float> imatrix;
         const float * im = nullptr;
@@ -212,6 +213,12 @@ bench_result bench_matmul(ggml_backend_t backend, ggml_type type, int64_t k, int
         ggml_set_name(w, "w");
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
+        if (ggml_needs_scale(type)) {
+            // FP8 and NVFP4 weights carry a scale, and the op that applies it is the one the model's graph issues
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_set_name(s, "s");
+            return ggml_mul_mat_ext(ctx, w, x, s, nullptr);
+        }
         return ggml_mul_mat(ctx, w, x);
     }, {});
 }
@@ -244,6 +251,11 @@ bench_result bench_mul_mat_id(ggml_backend_t backend, ggml_type type, int64_t k,
         ggml_set_name(x, "x");
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
         ggml_set_name(ids, "ids");
+        if (ggml_needs_scale(type)) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_set_name(s, "s");
+            return ggml_mul_mat_id_ext(ctx, w, x, ids, s, nullptr);
+        }
         return ggml_mul_mat_id(ctx, w, x, ids);
     }, {}, 150.0, 3, [&](ggml_tensor * t, std::mt19937 &) {
         if (t->type != GGML_TYPE_I32) {

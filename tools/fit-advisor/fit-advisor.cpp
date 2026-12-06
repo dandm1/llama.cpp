@@ -19,7 +19,9 @@
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
+#include "speculative.h"
 
+#include <set>
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -138,8 +140,7 @@ static std::vector<named_allocation> build_allocations(const common_params & par
         return per;
     };
 
-    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_mtp = fit_advisor_draft_type(params.speculative) != COMMON_SPECULATIVE_TYPE_NONE;
     auto add = [&](const std::string & name, uint32_t ngl, uint32_t n_ctx) {
         fit_advisor_allocation a = fit_advisor_allocation::from_layer_split(inv, device_bufts, split(ngl), n_ctx, n_slots);
         a.draft_mtp = spec_mtp;
@@ -202,8 +203,7 @@ static fit_advisor_candidate user_candidate(const common_params & params) {
             c.overrides.push_back({ o.pattern, ggml_backend_buft_name(o.buft) });
         }
     }
-    c.spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                           COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    c.spec_mtp = fit_advisor_draft_type(params.speculative) != COMMON_SPECULATIVE_TYPE_NONE;
     c.op_offload_min_batch_dev = user_offload_dev(params);
     c.flash_attn    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO ? -1 : params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? 1 : 0;
     c.no_kv_offload = params.no_kv_offload;
@@ -328,7 +328,7 @@ static void print_layer_costs(const fit_advisor_inventory & inv, const std::vect
     constexpr double MiB = 1024.0 * 1024.0;
 
     printf("\nper-layer generation cost preview [us per token, weights only, no attention over the KV cache]\n");
-    printf("%-6s %8s  %-40s", "layer", "MiB", "type mix");
+    printf("%-7s %7s  %-40s", "layer", "MiB", "type mix");
     for (const auto & dev : devs) {
         printf(" %12.12s", ggml_backend_dev_name(dev));
     }
@@ -338,6 +338,9 @@ static void print_layer_costs(const fit_advisor_inventory & inv, const std::vect
 
     const uint32_t n_all = (uint32_t) inv.layers.size();
     for (uint32_t il = 0; il < n_all; il++) {
+        if (il == inv.n_layer + inv.n_layer_nextn) {
+            continue; // the output layer's slot, before a draft model's own layers
+        }
         // effective bytes per type in this layer, experts scaled by the active fraction
         std::map<ggml_type, double> bytes_by_type;
         double bytes_total = 0;
@@ -362,7 +365,7 @@ static void print_layer_costs(const fit_advisor_inventory & inv, const std::vect
             mix_str += buf;
         }
 
-        printf("%-6" PRIu32 " %8.0f  %-40.40s", il, bytes_total / MiB, mix_str.c_str());
+        printf("%-7s %7.0f  %-40.40s", inv.layer_label(il).c_str(), bytes_total / MiB, mix_str.c_str());
         for (size_t d = 0; d < devs.size(); d++) {
             double us = 0;
             bool complete = true;
@@ -380,7 +383,7 @@ static void print_layer_costs(const fit_advisor_inventory & inv, const std::vect
             }
             printf(" %11.0f%s", us, complete ? " " : "?");
         }
-        printf("%s\n", il >= inv.n_layer ? "  (MTP)" : "");
+        printf("%s\n", inv.is_draft_layer(il) && inv.layer_label(il) == std::to_string(il) ? "  (MTP)" : "");
     }
 
     if (!unmeasured.empty()) {
@@ -466,11 +469,16 @@ static fit_advisor_search_result search_and_report(const common_params & params,
         printf("  (the scan stops at the first depth that is worse)\n");
     };
     if (sr.wl.use_mtp) {
-        printf("  drafting ON at depth %u: verification batch of %u, MTP draft run %.0f us x %u, %.2f tokens per step\n",
-            sr.cost.mtp_draft_n, 1 + sr.cost.mtp_draft_n, sr.cost.t_mtp_draft_us, sr.cost.mtp_draft_n, sr.cost.tokens_per_step);
+        if (inv.draft_is_block()) {
+            printf("  drafting ON at depth %u: verification batch of %u, one draft run of %.0f us over the block, %.2f tokens per step\n",
+                sr.cost.mtp_draft_n, 1 + sr.cost.mtp_draft_n, sr.cost.t_mtp_draft_us, sr.cost.tokens_per_step);
+        } else {
+            printf("  drafting ON at depth %u: verification batch of %u, draft run %.0f us x %u, %.2f tokens per step\n",
+                sr.cost.mtp_draft_n, 1 + sr.cost.mtp_draft_n, sr.cost.t_mtp_draft_us, sr.cost.mtp_draft_n, sr.cost.tokens_per_step);
+        }
         print_by_depth();
-    } else if (inv.n_layer_nextn > 0 && g_opts.mtp) {
-        printf("  drafting OFF: the MTP layers are not loaded; drafting was priced on every allocation and did not pay\n");
+    } else if (inv.n_layer_draft() > 0 && g_opts.mtp) {
+        printf("  drafting OFF: the draft layers are not loaded; drafting was priced on every allocation and did not pay\n");
         if (!sr.cost.mtp_depth_tok_s.empty()) {
             print_by_depth();
         }
@@ -490,6 +498,7 @@ static fit_advisor_search_result search_and_report(const common_params & params,
             if (sr.alloc.tensor_device[i] != (int) d) continue;
             if (inv.is_draft(i) && !sr.alloc.draft_mtp) continue; // MTP weights not loaded
             bytes_on += inv.tensors[i].nbytes;
+            if ((uint32_t) inv.tensors[i].layer > n_layer_all) continue; // a draft model's own blocks, reported below
             if (inv.tensors[i].layer >= 0) layers_by_kind[inv.tensors[i].kind].push_back((uint32_t) inv.tensors[i].layer);
         }
         printf("  %s holds %.0f MiB of weights, layers %s\n", device_bufts[d].c_str(), bytes_on / (1024.0 * 1024),
@@ -516,8 +525,22 @@ static fit_advisor_search_result search_and_report(const common_params & params,
         }
     }
     for (const auto & [il, dev] : sr.alloc.layer_home) {
+        if (il > n_layer_all) {
+            continue; // a draft model's block follows -devd
+        }
         printf("  layer %s re-homed to %s (-old): its KV cache and state go with it\n",
             il == n_layer_all ? "output" : std::to_string(il).c_str(), dev < 0 ? "CPU" : device_bufts[dev].c_str());
+    }
+    if (const int dc = inv.draft_component(); dc >= 0 && sr.alloc.draft_mtp) {
+        // what the draft's device holds of it: the weights placed there and the head's copy of a tied embedding
+        const int dev = sr.alloc.layer_device(inv.draft_layer_begin(), n_layer_all);
+        size_t bytes = dev < 0 ? 0 : inv.tied_head_bytes((uint32_t) dc);
+        for (size_t i = 0; i < inv.tensors.size(); i++) {
+            bytes += inv.tensors[i].component == (uint32_t) dc && sr.alloc.tensor_device[i] == dev ? inv.tensors[i].nbytes : 0;
+        }
+        printf("  draft model (%s, %u layers) on %s (-devd), %.0f MiB of weights there%s\n", inv.components[dc].arch.c_str(),
+            inv.components[dc].n_layer, sr.cand.draft_device.c_str(), bytes / (1024.0 * 1024),
+            inv.draft_shares_kv() ? "; it attends over the model's KV cache" : "");
     }
     {
         const fit_advisor_candidate & c = sr.cand;
@@ -571,6 +594,10 @@ int llama_fit_advisor(int argc, char ** argv) {
         return 1;
     }
     if (params.model.path.empty()) {
+        if (!params.model.hf_repo.empty() || !params.model.url.empty()) {
+            // a model was named and did not resolve: the reason is in the error above
+            return 1;
+        }
         LOG_ERR("%s: --model or -hf is required\n", __func__);
         return 1;
     }
@@ -613,46 +640,91 @@ int llama_fit_advisor(int argc, char ** argv) {
         LOG_ERR("%s: %s\n", __func__, e.what());
         return 1;
     }
-    // a separate MTP model (-md mtp-*.gguf): a component of the plan, placed and priced with the main model. when the
-    // main file has MTP layers of its own the server would load both, so the advisor plans the in-file ones
+    // a separate draft model (-md, or a draft sidecar of an -hf repo): a component of the plan, placed and priced with
+    // the main model. MTP layers the main file has of its own are planned instead of an MTP-only GGUF, and left
+    // unloaded with a draft of any other kind, as the server does
     if (params.speculative.has_dft()) {
         const std::vector<std::string> paths_dft = params.speculative.draft.mparams.get_paths();
+        const bool own_mtp = inv.has_nextn_weights();
         std::string reason;
-        if (inv.has_nextn_weights()) {
-            fit_advisor_inventory probe_inv = inv;
-            if (fit_advisor_inventory_add_draft(probe_inv, paths_dft, reason)) {
-                LOG_WRN("%s: the model file has its own MTP layers, so the MTP model -md %s is not planned; drop one of them, the server would load both\n",
-                    __func__, paths_dft[0].c_str());
-                params.speculative.draft.mparams = {};
+        if (fit_advisor_inventory_add_draft(inv, paths_dft, reason)) {
+            if (own_mtp) {
+                LOG_INF("%s: the model's own MTP layers are not loaded with --spec-type %s; drop -md to plan drafting with them instead\n", __func__,
+                    inv.components.back().spec_type.c_str());
             }
-        } else if (fit_advisor_inventory_add_draft(inv, paths_dft, reason)) {
-            LOG_INF("%s: MTP draft model %s: its weights, context and head are placed with the main model's\n", __func__, paths_dft[0].c_str());
+            LOG_INF("%s: draft model %s (%s, for --spec-type %s): its weights, context and head are placed with the main model's\n", __func__,
+                paths_dft[0].c_str(), inv.components.back().arch.c_str(), inv.components.back().spec_type.c_str());
         } else {
-            LOG_WRN("%s: -md %s is not planned: %s (only an MTP-only GGUF of this model is)\n", __func__, paths_dft[0].c_str(), reason.c_str());
+            // a draft the plan does not count must not be probed or emitted either: its memory would be missing from
+            // every projection
+            LOG_WRN("%s: -md %s is left out of the plan and of the emitted arguments: %s\n", __func__, paths_dft[0].c_str(), reason.c_str());
+            params.speculative.draft.mparams = {};
         }
     }
     fit_advisor_inventory_print(inv);
 
-    // MTP drafting: considered whenever the model has MTP layers and --no-mtp was not given. downstream (probe, cost,
-    // search, emit) the presence of draft-mtp in the speculative types means "drafting may be chosen"
-    params.speculative.types.erase(std::remove(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP),
+    // drafting: considered whenever there are draft layers (the model's own MTP layers, or a draft model) and --no-mtp
+    // was not given, with the speculative type that runs that draft. downstream (probe, cost, search, emit) the
+    // presence of that type in the speculative types means "drafting may be chosen"
+    common_speculative_type draft_type = common_speculative_type_from_name(inv.draft_spec_type());
+    if (draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+        // draft-dflash runs every head of the family; a narrower type the user asked for is kept
+        for (const common_speculative_type t : params.speculative.types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                draft_type = t;
+            }
+        }
+    }
+    params.speculative.types.erase(std::remove_if(params.speculative.types.begin(), params.speculative.types.end(), fit_advisor_is_draft_type),
                                    params.speculative.types.end());
-    if (inv.n_layer_nextn == 0) {
-        LOG_INF("%s: the model has no MTP layers, drafting is not considered\n", __func__);
-    } else if (!inv.has_nextn_weights()) {
+    if (inv.n_layer_draft() == 0) {
+        LOG_INF("%s: the model has no MTP layers and no draft model is planned, drafting is not considered\n", __func__);
+    } else if (inv.draft_component() < 0 && !inv.has_nextn_weights()) {
         // a trunk-only GGUF: the MTP weights ship in their own file, which the server loads as the draft model
         LOG_WRN("%s: the model declares %u MTP layer(s) but this file has no weights for them; pass the MTP-only GGUF with -md to plan drafting, it is not considered\n",
             __func__, inv.n_layer_nextn);
     } else if (!g_opts.mtp) {
-        LOG_INF("%s: --no-mtp: the model's %u MTP layer(s) are not loaded and drafting is not considered\n", __func__, inv.n_layer_nextn);
+        LOG_INF("%s: --no-mtp: the %u draft layer(s) are not loaded and drafting is not considered\n", __func__, inv.n_layer_draft());
+        params.speculative.draft.mparams = {};
     } else {
-        params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        params.speculative.types.push_back(draft_type);
+        if (inv.draft_depth_max() > 0 && params.speculative.draft.n_max > (int32_t) inv.draft_depth_max()) {
+            params.speculative.draft.n_max = (int32_t) inv.draft_depth_max(); // as the server clamps it
+        }
     }
 
     fit_advisor_probe probe(params);
-    if (inv.n_layer_nextn == 1) {
+    // a draft model of another architecture may build on the target's context (its KV cache, embedding or head)
+    probe.set_draft_needs_target(inv.draft_component() >= 0 && inv.draft_role() != FIT_ADVISOR_COMPONENT_DRAFT_MTP_TAIL);
+    // only MTP layers with a cache of their own read the target's hidden rows from the device
+    if (inv.n_layer_draft() == 1 && inv.draft_role() == FIT_ADVISOR_COMPONENT_DRAFT_MTP_TAIL) {
         // several heads are chained through host rows, a single head reads the target's rows from the device
-        probe.set_mtp_state_rows(inv.n_embd_out);
+        // the model may derive the width instead of writing it to the file (several residual streams): ask it
+        uint32_t n_embd_out = inv.n_embd_out;
+        llama_model_params mparams_v = common_model_params_to_llama(params);
+        mparams_v.no_alloc  = true;
+        mparams_v.load_mode = LLAMA_LOAD_MODE_NONE;
+        if (llama_model * model_v = common_model_load(params.model.get_paths(), mparams_v)) {
+            if (llama_model_n_embd_out(model_v) > 0) {
+                n_embd_out = (uint32_t) llama_model_n_embd_out(model_v);
+            }
+            llama_model_free(model_v);
+        }
+        probe.set_mtp_state_rows(n_embd_out);
+    }
+
+    // a file this build cannot load (a tensor type or layout the architecture does not take) fails every probe the
+    // same way, and nothing measured after that would describe a model that runs: say so and stop
+    {
+        llama_model_params mparams_c = common_model_params_to_llama(params);
+        mparams_c.no_alloc  = true;
+        mparams_c.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model * model_c = common_model_load(params.model.get_paths(), mparams_c);
+        if (!model_c) {
+            LOG_ERR("%s: this build of llama.cpp cannot load the model (see the loader's error above); llama-server would fail the same way, so there is nothing to plan\n", __func__);
+            return 1;
+        }
+        llama_model_free(model_c);
     }
 
     // the user's own arguments come first; their probe also reveals the model's devices for the allocations
@@ -775,15 +847,16 @@ int llama_fit_advisor(int argc, char ** argv) {
     fit_advisor_workload wl = [&]() {
         fit_advisor_workload w = fit_advisor_workload::preset(g_opts.workload);
         w.n_ubatch = (uint32_t) params.n_ubatch;
-        w.use_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                               COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        w.use_mtp  = fit_advisor_draft_type(params.speculative) != COMMON_SPECULATIVE_TYPE_NONE;
         w.expert_coverage    = g_opts.expert_coverage;
         w.pinned_cpu_weights = g_opts.pin_cpu_weights;
         w.op_offload_min_batch     = params.op_offload_min_batch;
         w.op_offload_min_batch_dev = params.op_offload_min_batch_dev;
-        w.mtp_trained_depth = std::max<uint32_t>(1, inv.n_layer_nextn);
+        // chained MTP heads are trained one per draft position; the layers of a draft model all run for every token
+        w.mtp_trained_depth = inv.draft_role() == FIT_ADVISOR_COMPONENT_DRAFT_MTP_TAIL ? std::max<uint32_t>(1, inv.n_layer_draft()) : 1;
         w.mtp_accept  = g_opts.mtp_accept;
-        w.mtp_decay   = g_opts.mtp_decay;
+        // a draft that continues its own output as it was trained to does not lose accuracy with the position
+        w.mtp_decay   = inv.draft_keeps_accuracy() ? 1.0 : g_opts.mtp_decay;
         return w;
     }();
 
@@ -802,7 +875,10 @@ int llama_fit_advisor(int argc, char ** argv) {
             gp.n_nodes_tg, gp.ops_per_layer_tg.empty() ? 0.0 : (double) sum_tg / gp.ops_per_layer_tg.size(), gp.ops_global_tg,
             gp.n_nodes_pp, gp.n_batch_pp, gp.ops_per_layer_pp.empty() ? 0.0 : (double) sum_pp / gp.ops_per_layer_pp.size(), gp.ops_global_pp);
     } else {
-        LOG_WRN("%s: graph profile unavailable: %s\n", __func__, gp.error.c_str());
+        // without the profile no weight has a cost: every allocation would be priced at nothing and the search would
+        // choose among them blindly
+        LOG_ERR("%s: graph profile unavailable: %s; allocations cannot be priced, stopping\n", __func__, gp.error.c_str());
+        return 1;
     }
 
     std::vector<fit_advisor_cost_device> cost_devs;
@@ -851,9 +927,9 @@ int llama_fit_advisor(int argc, char ** argv) {
     printf("\nestimated cost per request, workload '%s': %u prompt + %u generated tokens, %u concurrent, ubatch %u\n",
         g_opts.workload.c_str(), wl.prompt_tokens, wl.gen_tokens, wl.concurrency, wl.n_ubatch);
     if (wl.use_mtp) {
-        printf("  MTP drafting allowed: %.0f%% acceptance per draft position up to the trained depth %u (--mtp-accept), decaying by %.2f "
+        printf("  drafting allowed (%s): %.0f%% acceptance per draft position up to the trained depth %u (--mtp-accept), decaying by %.2f "
                "per position beyond it (--mtp-decay); the search chooses drafting and its depth per allocation (--no-mtp disables)\n",
-            100.0 * wl.mtp_accept, wl.mtp_trained_depth, wl.mtp_decay);
+            inv.draft_spec_type().c_str(), 100.0 * wl.mtp_accept, wl.mtp_trained_depth, wl.mtp_decay);
     }
     for (const auto & cd : cost_devs) {
         if (!cd.is_cpu) {
@@ -935,9 +1011,18 @@ int llama_fit_advisor(int argc, char ** argv) {
         // the validation measures what the model missed on the allocation it validated; the search runs again with
         // that and the new allocation is validated in turn, for a few rounds, since a different allocation can
         // expose a cost the first one did not have (boundary crossings, a draft layer on another device)
+        auto plan_key = [](const fit_advisor_candidate & c) {
+            std::string k = std::to_string(c.n_ctx) + "|" + std::to_string(c.n_slots) + "|" + std::to_string(c.n_gpu_layers) + "|" + std::to_string(c.n_ubatch) + "|";
+            for (const auto & v : c.tensor_split) k += std::to_string((long long) std::llround(v)) + "/";
+            return k + "|" + c.overrides_str() + "|" + c.layer_devices_cli() + "|" + c.name;
+        };
+        std::set<std::string> validated = { plan_key(sr.cand) };
+        bool settled = false;
         for (int round = 1; round <= 3; round++) {
             bool changed = false;
-                GGML_UNUSED(round);
+            // timings repeat to within a few hundred microseconds: a difference below that is noise, whatever share
+            // of a fast model's step it is, and must not send the search around again
+            const double tol_us = std::max(0.02 * vr.t_step_plain_us, 500.0);
             if (vr.ok && vr.coverage_samples > 0 && g_opts.expert_coverage <= 0) {
                 // the copies were priced on an assumed share; the validation measured it on real text
                 const double assumed = wl.expert_coverage > 0 ? wl.expert_coverage : 0.6;
@@ -948,8 +1033,8 @@ int llama_fit_advisor(int argc, char ** argv) {
                 }
             }
             if (vr.ok && vr.t_prompt_us > 0 && vr.n_prompt_tokens > 0 && sr.cost.prompt_tokens_per_s > 0) {
-                // the prompt pass was timed: reported against the model's prompt rate at the workload's ubatch. the
-                // validation prompt is a first pass with graph capture in it, so a modest shortfall is expected
+                // the prompt was timed as a server runs it (a warm pass, logits for the last token): reported against
+                // the model's prompt rate at the workload's ubatch
                 const double measured = vr.n_prompt_tokens / (vr.t_prompt_us * 1e-6);
                 LOG_INF("%s: prompt timed at %.0f tok/s over %u tokens vs %.0f tok/s modelled (%+.0f%%)\n", __func__,
                     measured, vr.n_prompt_tokens, sr.cost.prompt_tokens_per_s, 100.0 * (measured / sr.cost.prompt_tokens_per_s - 1.0));
@@ -1008,21 +1093,21 @@ int llama_fit_advisor(int argc, char ** argv) {
                     LOG_INF("%s: drafting timed: draft decode %.2f ms vs %.2f modelled kernels, extra %.2f ms (was %.2f); verification rows growth "
                             "measured/modelled ms:%s; rollback %.2f ms\n", __func__, vr.t_draft_us * 1e-3, sr.cost.t_mtp_draft_us * 1e-3,
                             draft_extra * 1e-3, wl.mtp_draft_extra_us * 1e-3, table.c_str(), vr.t_rollback_us * 1e-3);
-                    const int    draft_dev = sr.alloc.layer_device(inv.n_layer, inv.n_layer + inv.n_layer_nextn);
+                    const int    draft_dev = sr.alloc.layer_device(inv.draft_layer_begin(), inv.n_layer + inv.n_layer_nextn);
                     const size_t draft_i   = draft_dev < 0 ? device_bufts.size() : (size_t) draft_dev;
                     const bool   dev_known = draft_i < wl.mtp_draft_extra_by_dev_us.size() && wl.mtp_draft_extra_by_dev_us[draft_i] >= 0;
                     bool differs = !dev_known ||
-                                   std::fabs(draft_extra - wl.mtp_draft_extra_by_dev_us[draft_i]) > 0.02 * vr.t_step_plain_us ||
-                                   std::fabs(vr.t_rollback_us - wl.mtp_rollback_us) > 0.02 * vr.t_step_plain_us;
+                                   std::fabs(draft_extra - wl.mtp_draft_extra_by_dev_us[draft_i]) > tol_us ||
+                                   std::fabs(vr.t_rollback_us - wl.mtp_rollback_us) > tol_us;
                     for (size_t d = 1; d < by_depth.size(); d++) {
                         const double prev = d < wl.mtp_extra_by_depth_us.size() ? wl.mtp_extra_by_depth_us[d] : 0.0;
-                        differs = differs || std::fabs(by_depth[d] - prev) > 0.02 * vr.t_step_plain_us;
+                        differs = differs || std::fabs(by_depth[d] - prev) > tol_us;
                     }
                     if (differs) {
                         wl.mtp_draft_extra_us     = draft_extra;
                         {
                             // remembered for the device the draft layer ran on in this validation
-                            const int dev = sr.alloc.layer_device(inv.n_layer, inv.n_layer + inv.n_layer_nextn);
+                            const int dev = sr.alloc.layer_device(inv.draft_layer_begin(), inv.n_layer + inv.n_layer_nextn);
                             const size_t i = dev < 0 ? device_bufts.size() : (size_t) dev;
                             if (wl.mtp_draft_extra_by_dev_us.size() < device_bufts.size() + 1) {
                                 wl.mtp_draft_extra_by_dev_us.assign(device_bufts.size() + 1, -1.0);
@@ -1051,12 +1136,23 @@ int llama_fit_advisor(int argc, char ** argv) {
             }
             if (!changed) {
                 LOG_INF("%s: the validation matches the model, the allocation stands\n", __func__);
+                settled = true;
                 break;
             }
             LOG_INF("%s: searching again with the validated margins, coverage, split and drafting costs (round %d) ...\n", __func__, round);
             fit_advisor_search_result sr2 = search_and_report(params, inv, probe, device_bufts, gp, cost_devs, pair_table, wl, sopts);
             if (!sr2.ok) {
                 LOG_WRN("%s: no feasible allocation with the validated costs, keeping the previous one\n", __func__);
+                settled = true;
+                break;
+            }
+            if (!validated.insert(plan_key(sr2.cand)).second) {
+                // the same allocation again, or one of two near-tied ones the search alternates between: it was loaded
+                // and measured already, another load would say nothing new
+                LOG_INF("%s: the search with the validated costs returns to an allocation already validated (%s), it stands\n",
+                    __func__, sr2.cand.name.c_str());
+                sr = sr2;
+                settled = true;
                 break;
             }
             fit_advisor_validate_result vr2 = fit_advisor_validate(params, sr2.cand, sr2.proj, n_tokens, g_opts.validate_prompt);
@@ -1067,10 +1163,14 @@ int llama_fit_advisor(int argc, char ** argv) {
             }
             if (!within) {
                 LOG_WRN("%s: the allocation found with the validated costs did not validate, keeping the previous one\n", __func__);
+                settled = true;
                 break;
             }
             sr = sr2;
             vr = vr2;
+        }
+        if (!settled) {
+            LOG_INF("%s: stopping after 3 rounds of search and validation; the last validated allocation (%s) stands\n", __func__, sr.cand.name.c_str());
         }
     }
 

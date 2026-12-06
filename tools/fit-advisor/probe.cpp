@@ -132,6 +132,123 @@ static std::map<std::string, ggml_backend_buffer_type_t> get_buft_by_name() {
     return ret;
 }
 
+namespace {
+
+// send llama logs below min_level to the debug log while a probe builds its models and contexts
+struct log_scope {
+    explicit log_scope(ggml_log_level min_level) : min_level(min_level) {
+        llama_log_get(&callback, &user_data);
+        llama_log_set([](ggml_log_level level, const char * text, void * ud) {
+            const log_scope * self = (const log_scope *) ud;
+            self->callback(level >= self->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, self->user_data);
+        }, this);
+    }
+    ~log_scope() {
+        llama_log_set(callback, user_data);
+    }
+    log_scope(const log_scope &) = delete;
+    log_scope & operator=(const log_scope &) = delete;
+
+    ggml_log_callback callback  = nullptr;
+    void *            user_data = nullptr;
+    ggml_log_level    min_level;
+};
+
+// the memory of a draft context that only builds on the target's: both are created without allocating, as the server
+// creates them (common_speculative_init_result). one entry per device of devs, then the host.
+// with spec the server's driver for the draft is started on the two contexts: it switches on what the draft reads
+// from the target (the inputs of some layers, kept on the device for some drafts) and samplers in the draft's graph,
+// and what that adds to the compute buffers of either context is counted
+common_device_memory_data_vec draft_memory_on_target(const std::vector<std::string> & paths_tgt, llama_model_params mparams_tgt,
+                                                     const llama_context_params & cparams_tgt,
+                                                     const std::vector<std::string> & paths_dft, llama_model_params mparams_dft,
+                                                     llama_context_params cparams_dft,
+                                                     const std::vector<ggml_backend_dev_t> & devs, ggml_log_level log_level,
+                                                     const common_params_speculative * spec, uint32_t n_seq) {
+    log_scope quiet(log_level);
+    mparams_tgt.no_alloc  = true;
+    mparams_tgt.load_mode = LLAMA_LOAD_MODE_NONE;
+    mparams_dft.no_alloc  = true;
+    mparams_dft.load_mode = LLAMA_LOAD_MODE_NONE;
+
+    llama_model_ptr model_tgt(common_model_load(paths_tgt, mparams_tgt));
+    if (!model_tgt) {
+        throw std::runtime_error("failed to load the model");
+    }
+    llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), cparams_tgt));
+    if (!ctx_tgt) {
+        throw std::runtime_error("failed to create the model's context");
+    }
+    llama_model_ptr model_dft(common_model_load(paths_dft, mparams_dft));
+    if (!model_dft) {
+        throw std::runtime_error("failed to load the draft model");
+    }
+    cparams_dft.ctx_other = ctx_tgt.get();
+    llama_context_ptr ctx_dft(llama_init_from_model(model_dft.get(), cparams_dft));
+    if (!ctx_dft) {
+        throw std::runtime_error("failed to create the draft context");
+    }
+
+    auto device_of = [&](ggml_backend_buffer_type_t buft) {
+        size_t id = devs.size(); // the host
+        if (!ggml_backend_buft_is_host(buft)) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            id = std::find(devs.begin(), devs.end(), dev) - devs.begin();
+        }
+        return id;
+    };
+    auto compute_tgt = [&]() {
+        std::vector<size_t> c(devs.size() + 1, 0);
+        for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_tgt.get())) {
+            if (const size_t id = device_of(buft); id <= devs.size()) {
+                c[id] += mb.compute;
+            }
+        }
+        return c;
+    };
+
+    common_device_memory_data_vec ret(devs.size() + 1);
+    common_speculative_ptr driver; // freed before the contexts it works on
+    if (spec) {
+        const std::vector<size_t> before = compute_tgt();
+        common_params_speculative sp = *spec;
+        sp.types         = { fit_advisor_draft_type(*spec) };
+        sp.draft.ctx_tgt = ctx_tgt.get();
+        sp.draft.ctx_dft = ctx_dft.get();
+        const int thold = common_log_get_verbosity_thold();
+        common_log_set_verbosity_thold(std::min(thold, LOG_LEVEL_WARN)); // the driver announces itself on every start
+        try {
+            driver.reset(common_speculative_init(sp, std::max<uint32_t>(1, n_seq)));
+        } catch (const std::exception & e) {
+            common_log_set_verbosity_thold(thold);
+            throw std::runtime_error(std::string("the server would not start this draft: ") + e.what());
+        }
+        common_log_set_verbosity_thold(thold);
+        llama_sched_reserve(ctx_tgt.get());
+        llama_sched_reserve(ctx_dft.get());
+        const std::vector<size_t> after = compute_tgt();
+        for (size_t id = 0; id < after.size(); id++) {
+            if (after[id] > before[id]) {
+                ret[id].compute += after[id] - before[id];
+            }
+        }
+    }
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_dft.get())) {
+        const size_t id = device_of(buft);
+        if (id > devs.size()) {
+            throw std::runtime_error(std::string("the draft model uses ") + ggml_backend_buft_name(buft) + ", which the model does not");
+        }
+        ret[id].model   += mb.model;
+        ret[id].context += mb.context;
+        ret[id].compute += mb.compute;
+        ret[id].scratch  = std::max(ret[id].scratch, mb.scratch);
+        ret[id].scratch_unknown = ret[id].scratch_unknown || mb.scratch_unknown;
+    }
+    return ret;
+}
+
+} // namespace
+
 fit_advisor_probe::fit_advisor_probe(const common_params & params) :
     base(params),
     log_level(params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR) {
@@ -180,7 +297,9 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
     std::vector<std::string> patterns; // pattern strings must outlive the probe, the override array points into them
     try {
         std::string error;
-        if (!fit_advisor_apply_candidate(p, cand, patterns, error)) {
+        const bool applied = fit_advisor_apply_candidate(p, cand, patterns, error);
+        fit_advisor_apply_output_limits(p);
+        if (!applied) {
             throw std::runtime_error(error);
         }
 
@@ -195,24 +314,35 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
         common_device_memory_data_vec dmds = common_get_device_memory_data(
             p.model.get_paths(), &mparams, &cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
 
-        // with MTP drafting the server creates a second context for the MTP layer(s), on the main model's weights or on
-        // a separate MTP model given with -md; its KV cache and compute buffers (and a separate model's weights) compete
-        // for the same devices, so they are measured and added as common_fit_apply does
-        const bool spec_mtp = std::find(p.speculative.types.begin(), p.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end();
+        // with drafting the server creates a second context for the draft: for the MTP layer(s) on the main model's
+        // weights, or for a draft model given with -md; its KV cache and compute buffers (and a draft model's weights)
+        // compete for the same devices, so they are measured and added as common_fit_apply does
+        const common_speculative_type draft_type = fit_advisor_draft_type(p.speculative);
+        const bool spec_mtp = draft_type != COMMON_SPECULATIVE_TYPE_NONE;
         if (spec_mtp) {
             const bool has_dft = p.speculative.has_dft();
             common_params p_dft = common_base_params_to_speculative(p);
             llama_model_params   mparams_dft = common_model_params_to_llama(p_dft);
             llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
-            cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            if (draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
             cparams_dft.n_rs_seq = 0;
             cparams_dft.n_ctx    = cparams.n_ctx;
             std::vector<ggml_backend_dev_t> devs_dft;
             uint32_t ngl_dft = 0, nsk_dft = 0, nct_dft = 0, nex_dft = 0;
             try {
-                const common_device_memory_data_vec dmds_dft = common_get_device_memory_data(
-                    p_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nsk_dft, nct_dft, nex_dft, log_level);
+                common_device_memory_data_vec dmds_dft;
+                if (has_dft && draft_needs_target) {
+                    devs_dft = devs;
+                    // draft-mtp's driver is not started: what it switches on in the target is accounted below
+                    dmds_dft = draft_memory_on_target(p.model.get_paths(), mparams, cparams,
+                        p_dft.model.get_paths(), mparams_dft, cparams_dft, devs, log_level,
+                        draft_type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP ? &p.speculative : nullptr, (uint32_t) p.n_parallel);
+                } else {
+                    dmds_dft = common_get_device_memory_data(
+                        p_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nsk_dft, nct_dft, nex_dft, log_level);
+                }
                 for (size_t je = 0; je < devs_dft.size(); je++) {
                     for (size_t id = 0; id < devs.size(); id++) {
                         if (devs_dft[je] == devs[id]) {
@@ -232,8 +362,56 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
                 dmds.back().context += dmds_dft.back().context;
                 dmds.back().compute += dmds_dft.back().compute;
             } catch (const std::exception & e) {
-                // e.g. a draft that needs the target context to exist (gemma4-assistant); the built-in fitter skips it too
-                LOG_WRN("%s: could not measure the MTP draft context, projecting without it: %s\n", __func__, e.what());
+                LOG_WRN("%s: could not measure the draft context, projecting without it: %s\n", __func__, e.what());
+            }
+
+            // for the draft the server extracts the target's hidden rows for every token of a batch
+            // (llama_set_embeddings_nextn, unmasked), and the target reserves its graph again on the first decode after
+            // that: with a state wider than n_embd (several residual streams) its compute buffer on the output device
+            // grows by hundreds of MiB. the breakdown above is of the target before that, so measure the growth
+            // (a separate draft model leaves the target's buffers as they are, measured: nothing to add for it)
+            if (!has_dft && mtp_state_n_embd > 0) {
+                llama_model_params mparams_x = mparams;
+                mparams_x.no_alloc  = true;
+                mparams_x.load_mode = LLAMA_LOAD_MODE_NONE;
+                llama_model * model_x = common_model_load(p.model.get_paths(), mparams_x);
+                llama_context * ctx_x = model_x ? llama_init_from_model(model_x, cparams) : nullptr;
+                if (ctx_x) {
+                    auto compute_by_dev = [&]() {
+                        std::vector<size_t> ret(devs.size(), 0);
+                        for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_x)) {
+                            ggml_backend_dev_t dev = ggml_backend_buft_is_host(buft) ? nullptr : ggml_backend_buft_get_device(buft);
+                            for (size_t id = 0; dev && id < devs.size(); id++) {
+                                if (devs[id] == dev) {
+                                    ret[id] += mb.compute;
+                                }
+                            }
+                        }
+                        return ret;
+                    };
+                    const std::vector<size_t> before = compute_by_dev();
+                    llama_set_embeddings_nextn(ctx_x, true, /*masked*/ false);
+                    if (mtp_state_n_embd > 0) {
+                        // the rows kept on the output device for a draft that can read them there, as below: with
+                        // them the extraction covers the whole batch
+                        const int od_x = output_device(cand, devs);
+                        ggml_backend_buffer_type_t od_buft_x = od_x >= 0 ? ggml_backend_dev_buffer_type(devs[od_x]) : nullptr;
+                        if (od_x >= 0 && (!has_dft || (od_buft_x && cand.draft_device == ggml_backend_buft_name(od_buft_x)))) {
+                            llama_set_embeddings_nextn_dev(ctx_x, true);
+                        }
+                    }
+                    llama_sched_reserve(ctx_x);
+                    const std::vector<size_t> after = compute_by_dev();
+                    for (size_t id = 0; id < devs.size(); id++) {
+                        if (after[id] > before[id]) {
+                            dmds[id].compute += after[id] - before[id];
+                        }
+                    }
+                    llama_free(ctx_x);
+                }
+                if (model_x) {
+                    llama_model_free(model_x);
+                }
             }
 
             // the target's hidden rows for the draft, see llama_set_embeddings_nextn_dev(); not in the breakdown above.
@@ -311,6 +489,42 @@ void fit_advisor_probe::set_margin(size_t device, int64_t margin) {
     }
 }
 
+bool fit_advisor_is_draft_type(common_speculative_type type) {
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+common_speculative_type fit_advisor_draft_type(const common_params_speculative & spec) {
+    for (const common_speculative_type type : spec.types) {
+        if (fit_advisor_is_draft_type(type)) {
+            return type;
+        }
+    }
+    return COMMON_SPECULATIVE_TYPE_NONE;
+}
+
+void fit_advisor_apply_output_limits(common_params & p, int32_t min_per_seq) {
+    if (p.embedding || (p.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && p.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
+        p.n_outputs_max         = p.n_batch;
+        p.n_outputs_max_per_seq = 1;
+        return;
+    }
+    const int32_t n_draft = std::max(common_speculative_n_max(&p.speculative), min_per_seq - 1);
+    const common_speculative_output_limits lim = common_speculative_get_output_limits(p.n_batch, p.n_parallel, n_draft);
+    p.n_outputs_max         = std::max<int32_t>(1, lim.total);
+    p.n_outputs_max_per_seq = std::max<int32_t>(1, lim.per_seq);
+}
+
 bool fit_advisor_apply_candidate(common_params & p, const fit_advisor_candidate & cand, std::vector<std::string> & patterns, std::string & error) {
     p.n_gpu_layers = cand.n_gpu_layers;
     p.n_ctx        = cand.n_ctx;
@@ -383,11 +597,12 @@ bool fit_advisor_apply_candidate(common_params & p, const fit_advisor_candidate 
                       : cand.flash_attn == 0 ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_ENABLED;
     p.no_kv_offload   = cand.no_kv_offload;
 
-    // drafting is the candidate's decision: with it the MTP layers are loaded and priced, without it neither
-    p.speculative.types.erase(std::remove(p.speculative.types.begin(), p.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP),
+    // drafting is the candidate's decision: with it the draft layers are loaded and priced, without it neither
+    const common_speculative_type draft_type = fit_advisor_draft_type(p.speculative);
+    p.speculative.types.erase(std::remove_if(p.speculative.types.begin(), p.speculative.types.end(), fit_advisor_is_draft_type),
                               p.speculative.types.end());
     if (cand.spec_mtp) {
-        p.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        p.speculative.types.push_back(draft_type != COMMON_SPECULATIVE_TYPE_NONE ? draft_type : COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
         if (cand.spec_draft_n > 0) {
             p.speculative.draft.n_max = (int32_t) cand.spec_draft_n;
         }
@@ -477,11 +692,20 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inv
     gp.use_tg.assign(inv.tensors.size(), {});
     gp.use_pp.assign(inv.tensors.size(), {});
 
+    log_scope quiet(log_level);
     common_params p = base;
+    fit_advisor_apply_output_limits(p);
     llama_model_params   mparams = common_model_params_to_llama(p);
     llama_context_params cparams = common_context_params_to_llama(p);
     mparams.no_alloc  = true;
     mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    // the graph's ops and the weights they read do not depend on the context size, but reserving the graph allocates
+    // its compute buffers for real: at the model's default context (no -c) or a large -c they do not fit the user's
+    // placement, the reservation fails and nothing would be priced. profile at a small context
+    const uint32_t n_ctx_profile = std::max<uint32_t>(4096, gp.n_batch_pp);
+    if (cparams.n_ctx == 0 || cparams.n_ctx > n_ctx_profile) {
+        cparams.n_ctx = n_ctx_profile;
+    }
 
     llama_model * model = common_model_load(p.model.get_paths(), mparams);
     if (!model) {
@@ -498,49 +722,59 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inv
         count_ops(gf, n_layer_all, gp.ops_per_layer_tg, gp.ops_global_tg, gp.n_nodes_tg);
         record_uses(gf, index_by_name, gp.use_tg);
     }
-    if (ggml_cgraph * gf = llama_graph_reserve(ctx, gp.n_batch_pp, 1, gp.n_batch_pp)) {
+    // a prompt ubatch has one output row, the last token's
+    if (ggml_cgraph * gf = llama_graph_reserve(ctx, gp.n_batch_pp, 1, 1)) {
         count_ops(gf, n_layer_all, gp.ops_per_layer_pp, gp.ops_global_pp, gp.n_nodes_pp);
         record_uses(gf, index_by_name, gp.use_pp);
     }
-    llama_free(ctx);
+    gp.ops_per_layer_tg.resize(inv.layers.size(), 0);
+    gp.ops_per_layer_pp.resize(inv.layers.size(), 0);
 
-    // with MTP drafting the NextN layer(s) run in their own context and graph, on the main model's weights or on a
-    // separate draft model's; profile that graph too, attributing every node to the MTP layers (its embedding and head
-    // ops are part of the draft run), and record what it reads
-    const uint32_t n_layer_nextn = inv.n_layer_nextn;
-    const bool spec_mtp = std::find(p.speculative.types.begin(), p.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end();
+    // with drafting the draft layers run in their own context and graph, on the main model's weights or on a separate
+    // draft model's; profile that graph too, attributing every node to the draft layers (its embedding and head ops
+    // are part of the draft run), and record what it reads. the main context stays: a draft model may build on it
+    const uint32_t n_layer_draft = inv.n_layer_draft();
+    const common_speculative_type draft_type = fit_advisor_draft_type(p.speculative);
+    const bool spec_mtp = draft_type != COMMON_SPECULATIVE_TYPE_NONE;
     const int dc = inv.draft_component();
     llama_model * model_dft = nullptr;
-    if (spec_mtp && n_layer_nextn > 0 && dc >= 0) {
+    if (spec_mtp && n_layer_draft > 0 && dc >= 0) {
         common_params p_dft = common_base_params_to_speculative(p);
         llama_model_params mparams_dft = common_model_params_to_llama(p_dft);
         mparams_dft.no_alloc  = true;
         mparams_dft.load_mode = LLAMA_LOAD_MODE_NONE;
         model_dft = common_model_load(p_dft.model.get_paths(), mparams_dft);
         if (!model_dft) {
-            LOG_WRN("%s: could not load the MTP draft model, the draft layers are priced as unused\n", __func__);
+            LOG_WRN("%s: could not load the draft model, the draft layers are priced as unused\n", __func__);
         }
     }
     llama_model * model_mtp = dc >= 0 ? model_dft : model;
     const std::map<std::string, size_t> index_mtp = dc >= 0 ? index_of((uint32_t) dc) : index_by_name;
-    if (spec_mtp && model_mtp && n_layer_nextn > 0 && n_layer_all > n_layer_nextn) {
-        const uint32_t n_layer = n_layer_all - n_layer_nextn;
+    if (spec_mtp && model_mtp && n_layer_draft > 0 && inv.n_layer > 0) {
+        // the graph names its nodes with the block numbers of the draft model's own files
+        const int32_t  layer_offset = dc >= 0 ? inv.components[dc].layer_offset : 0;
+        const uint32_t il_begin     = inv.draft_layer_begin();
+        const uint32_t n_blocks     = (uint32_t) ((int32_t) (il_begin + n_layer_draft) - layer_offset);
         common_params p_dft = common_base_params_to_speculative(p);
         llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
-        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        if (draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        }
         cparams_dft.n_rs_seq = 0;
         cparams_dft.n_ctx    = cparams.n_ctx;
+        cparams_dft.ctx_other = ctx;
         if (llama_context * ctx_mtp = llama_init_from_model(model_mtp, cparams_dft)) {
             auto profile_mtp = [&](ggml_cgraph * gf, std::vector<uint32_t> & per_layer, std::vector<fit_advisor_tensor_use> & uses) {
                 std::vector<uint32_t> ops;
                 uint32_t global = 0, n_nodes = 0;
-                count_ops(gf, n_layer_all, ops, global, n_nodes);
-                per_layer.resize(n_layer_all, 0);
-                for (uint32_t il = n_layer; il < n_layer_all && il < ops.size(); il++) {
-                    per_layer[il] += ops[il];
+                count_ops(gf, n_blocks, ops, global, n_nodes);
+                for (uint32_t ib = 0; ib < ops.size(); ib++) {
+                    const int64_t il = (int64_t) ib + layer_offset;
+                    if (il >= 0 && inv.is_draft_layer((uint32_t) il)) {
+                        per_layer[il] += ops[ib];
+                    }
                 }
-                per_layer[n_layer] += global; // the draft graph's own embedding, norm and head ops
+                per_layer[il_begin] += global; // the draft graph's own embedding, norm and head ops
                 std::vector<fit_advisor_tensor_use> mtp_uses(uses.size());
                 record_uses(gf, index_mtp, mtp_uses);
                 for (size_t i = 0; i < uses.size(); i++) {
@@ -557,14 +791,19 @@ fit_advisor_graph_profile fit_advisor_probe::graph_profile(const fit_advisor_inv
             }
             llama_free(ctx_mtp);
         } else {
-            LOG_WRN("%s: could not create the MTP draft context, the MTP layers are priced as unused\n", __func__);
+            LOG_WRN("%s: could not create the draft context, the draft layers are priced as unused\n", __func__);
         }
     }
     if (model_dft) {
         llama_model_free(model_dft);
     }
+    llama_free(ctx);
     llama_model_free(model);
     gp.ok = gp.n_nodes_tg > 0;
+    if (!gp.ok) {
+        gp.error = "the model's graph could not be reserved at a context of " + std::to_string(cparams.n_ctx) +
+                   " (see the allocation errors above)";
+    }
     return gp;
 }
 
@@ -576,12 +815,12 @@ common_params_fit_status fit_advisor_probe::fitter_choice(fit_advisor_candidate 
 
     // the draft context is fitted alongside the main model, as common_fit_apply does for the server
     const bool has_draft = p.speculative.has_dft();
-    const bool spec_mtp  = std::find(p.speculative.types.begin(), p.speculative.types.end(),
-                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end();
+    const common_speculative_type draft_type = fit_advisor_draft_type(p.speculative);
+    const bool spec_mtp  = draft_type != COMMON_SPECULATIVE_TYPE_NONE;
     common_params p_dft = common_base_params_to_speculative(p);
     llama_model_params   mparams_dft = common_model_params_to_llama(p_dft);
     llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
-    if (spec_mtp) {
+    if (draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
     cparams_dft.n_rs_seq = 0;

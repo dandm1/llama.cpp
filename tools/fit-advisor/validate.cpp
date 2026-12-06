@@ -163,6 +163,9 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
     if (!fit_advisor_apply_candidate(p, cand, patterns, vr.error)) {
         return vr;
     }
+    // output rows as the server reserves them; the verification steps timed below go to 1 + 8 rows per slot, a few
+    // rows more than the draft depth the candidate carries
+    fit_advisor_apply_output_limits(p, 9);
 
     const llama_model_params   mparams = common_model_params_to_llama(p);
     llama_context_params cparams = common_context_params_to_llama(p);
@@ -188,11 +191,46 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         vr.error = "context creation failed (out of memory?)";
         return vr;
     }
-    // the MTP draft context as the server creates it (common_speculative_init_result): on the main model's weights, or
-    // on a separate MTP model (-md) loaded with the draft's own placement
+    // the draft context as the server creates it (common_speculative_init_result): on the main model's weights, or
+    // on a separate draft model (-md) loaded with the draft's own placement
     llama_context * ctx_mtp   = nullptr;
     llama_model   * model_dft = nullptr;
-    if (std::find(p.speculative.types.begin(), p.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != p.speculative.types.end()) {
+    bool mem_shared = false; // the draft attends over the target's KV cache
+    // any other draft type runs through the server's own driver, which feeds the draft context what its kind reads
+    // (the target's tokens, hidden rows or layer inputs) and switches the target's extraction of them on
+    const common_speculative_type draft_type = fit_advisor_draft_type(p.speculative);
+    common_params_speculative          sparams = p.speculative;
+    common_speculative_init_result_ptr spec_init;
+    common_speculative_ptr             spec;
+    llama_context * ctx_spec = nullptr; // the driver's draft context
+    if (draft_type != COMMON_SPECULATIVE_TYPE_NONE && draft_type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        common_params p_dft = common_base_params_to_speculative(p);
+        spec_init = common_speculative_init_from_params(p_dft, model, ctx);
+        if (spec_init->context() == nullptr) {
+            LOG_WRN("%s: draft context creation failed, validating without it\n", __func__);
+            spec_init.reset();
+        } else {
+            sparams.types         = { draft_type };
+            sparams.draft.ctx_tgt = ctx;
+            sparams.draft.ctx_dft = spec_init->context();
+            sparams.draft.p_min   = 0.0f; // every timed draft runs to its depth
+            sparams.draft.n_min   = 0;
+            try {
+                spec.reset(common_speculative_init(sparams, std::max<uint32_t>(1, cand.n_slots)));
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: %s could not start (%s), validating without it\n", __func__, common_speculative_type_to_str(draft_type).c_str(), e.what());
+            }
+            if (spec) {
+                ctx_spec = spec_init->context();
+            } else {
+                spec_init.reset();
+            }
+        }
+    }
+    // a memory that cannot drop the tail of a sequence goes back by restoring a checkpoint of it, as in the server
+    const bool ckpt_tgt = spec && common_context_can_seq_rm(ctx)      == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    const bool ckpt_dft = spec && common_context_can_seq_rm(ctx_spec) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    if (draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
         common_params p_dft = common_base_params_to_speculative(p);
         llama_context_params cparams_dft = common_context_params_to_llama(p_dft);
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
@@ -202,19 +240,21 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         if (p.speculative.has_dft()) {
             model_dft = common_model_load(p_dft.model.get_paths(), common_model_params_to_llama(p_dft));
             if (model_dft == nullptr) {
-                LOG_WRN("%s: MTP draft model load failed, validating without it\n", __func__);
+                LOG_WRN("%s: draft model load failed, validating without it\n", __func__);
             }
         }
         llama_model * model_mtp = p.speculative.has_dft() ? model_dft : model;
         ctx_mtp = model_mtp ? llama_init_from_model(model_mtp, cparams_dft) : nullptr;
         if (ctx_mtp == nullptr) {
-            LOG_WRN("%s: MTP draft context creation failed, validating without it\n", __func__);
+            LOG_WRN("%s: draft context creation failed, validating without it\n", __func__);
         } else {
             // the server's setup (common_speculative_impl_draft_mtp): the target extracts the hidden rows, a single
-            // head reads them from a device buffer on the output device, whose memory the measurement must include
-            llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
+            // head with its own cache reads them from a device buffer on the output device, whose memory the
+            // measurement must include
+            mem_shared = llama_get_ctx_other(ctx_mtp) == ctx;
+            llama_set_embeddings_nextn(ctx, true, /*masked*/ mem_shared);
             llama_set_embeddings_nextn(ctx_mtp, true, /*masked*/ true);
-            if (llama_model_n_layer_nextn(model_mtp) == 1 &&
+            if (!mem_shared && llama_model_n_layer_nextn(model_mtp) == 1 &&
                 !(llama_set_embeddings_nextn_dev(ctx, true) && llama_set_ctx_state_src(ctx_mtp, ctx))) {
                 llama_set_ctx_state_src(ctx_mtp, nullptr);
                 llama_set_embeddings_nextn_dev(ctx, false);
@@ -251,30 +291,54 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
     const int64_t t1 = ggml_time_us();
     common_batch batch(ctx); // entries may exceed n_batch, every decode below stays within it
     bool decode_ok = true;
+    // the draft context follows every batch the target decodes, as in the server
+    auto follow = [&](const common_batch & b) {
+        return !spec || common_speculative_process(spec.get(), b);
+    };
 
-    // every prompt token asks for logits: the reserve sizes the compute buffer and the scratch estimate for an
-    // output matmul over the whole ubatch, so the validation has to exercise that path too
-    LOG_INF("%s: prompt of %u tokens (%s) in batches of %u, logits for every token ...\n", __func__, n_prompt_tokens, prompt_source.c_str(), n_batch);
-    const int64_t t_prompt0 = ggml_time_us();
-    for (uint32_t pos = 0; pos < n_prompt_tokens && decode_ok; pos += n_batch) {
-        const uint32_t n = std::min(n_batch, n_prompt_tokens - pos);
-        batch.clear();
-        for (uint32_t i = 0; i < n; i++) {
-            batch.add(token_at(pos + i), (llama_pos) (pos + i), 0, true);
+    // the prompt as a server decodes it: logits for the last token only, which is all the context is reserved for
+    LOG_INF("%s: prompt of %u tokens (%s) in batches of %u ...\n", __func__, n_prompt_tokens, prompt_source.c_str(), n_batch);
+    auto decode_prompt = [&](bool logits_all) {
+        for (uint32_t pos = 0; pos < n_prompt_tokens && decode_ok; pos += n_batch) {
+            const uint32_t n = std::min(n_batch, n_prompt_tokens - pos);
+            batch.clear();
+            for (uint32_t i = 0; i < n; i++) {
+                batch.add(token_at(pos + i), (llama_pos) (pos + i), 0, logits_all || pos + i + 1 == n_prompt_tokens);
+            }
+            const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (ret != 0) {
+                vr.error = "prompt decode failed with " + std::to_string(ret) + " at position " + std::to_string(pos);
+                decode_ok = false;
+            } else if (!follow(batch)) {
+                vr.error = "the draft context failed on the prompt at position " + std::to_string(pos);
+                decode_ok = false;
+            }
+            if (decode_ok && ((pos / n_batch) % 8 == 7 || pos + n >= n_prompt_tokens)) {
+                LOG_INF("%s:   %u / %u tokens, %.1f s\n", __func__, pos + n, n_prompt_tokens, (ggml_time_us() - t1) * 1e-6);
+            }
         }
-        const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        if (ret != 0) {
-            vr.error = "prompt decode failed with " + std::to_string(ret) + " at position " + std::to_string(pos);
-            decode_ok = false;
-        }
-        if (decode_ok && ((pos / n_batch) % 8 == 7 || pos + n >= n_prompt_tokens)) {
-            LOG_INF("%s:   %u / %u tokens, %.1f s\n", __func__, pos + n, n_prompt_tokens, (ggml_time_us() - t1) * 1e-6);
-        }
-    }
+    };
+    decode_prompt(false);
 
     if (decode_ok) {
         llama_synchronize(ctx);
-        vr.t_prompt_us = (double) (ggml_time_us() - t_prompt0);
+        // the pass above is the first one, with graph capture and the kernels warming up in it: a server pays that
+        // once, on its first request. the prompt is timed on a second pass over the same positions
+        if (llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1) &&
+            (!ctx_spec || llama_memory_seq_rm(llama_get_memory(ctx_spec), 0, -1, -1))) {
+            LOG_INF("%s: prompt again, timed ...\n", __func__);
+            const int64_t t_prompt0 = ggml_time_us();
+            decode_prompt(false);
+            if (decode_ok) {
+                llama_synchronize(ctx);
+                if (ctx_spec) {
+                    llama_synchronize(ctx_spec);
+                }
+                vr.t_prompt_us = (double) (ggml_time_us() - t_prompt0);
+            }
+        } else {
+            LOG_WRN("%s: the memory could not clear the prompt for a second pass, the prompt is not timed\n", __func__);
+        }
     }
 
     for (uint32_t step = 0; step < vr.n_gen_steps && decode_ok; step++) {
@@ -286,6 +350,9 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             vr.error = "generation decode failed with " + std::to_string(ret) + " at step " + std::to_string(step);
+            decode_ok = false;
+        } else if (!follow(batch)) {
+            vr.error = "the draft context failed at generation step " + std::to_string(step);
             decode_ok = false;
         }
     }
@@ -328,9 +395,11 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
             return *std::min_element(ts.begin(), ts.end());
         };
         constexpr int reps = 5;
-        uint32_t d_max = ctx_mtp ? std::min<uint32_t>(8, std::max<uint32_t>(1, n_batch / n_slots) - 1) : 0;
+        const bool drafting = ctx_mtp || spec;
+        uint32_t d_max = drafting ? std::min<uint32_t>(8, std::max<uint32_t>(1, n_batch / n_slots) - 1) : 0;
         uint32_t token_seed = 3000;
-        // a step of 1 + d rows on every slot, at the slots' next positions
+        // a step of 1 + d rows on every slot, at the slots' next positions. a draft context that follows the target
+        // decodes the rows too: that is part of a verification step, not of a plain one
         auto step_rows = [&](uint32_t d) -> double {
             batch.clear();
             for (uint32_t s = 0; s < n_slots; s++) {
@@ -338,7 +407,17 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
                     batch.add(token_at(token_seed++), pos_next[s] + (llama_pos) k, (llama_seq_id) s, true);
                 }
             }
-            const double t = time_decode(ctx, batch);
+            double t = time_decode(ctx, batch);
+            if (t >= 0 && spec) {
+                const int64_t t_follow = ggml_time_us();
+                if (!follow(batch)) {
+                    return -1;
+                }
+                llama_synchronize(ctx_spec);
+                if (d > 0) {
+                    t += (double) (ggml_time_us() - t_follow);
+                }
+            }
             for (uint32_t s = 0; s < n_slots; s++) {
                 pos_next[s] += (llama_pos) (d + 1);
             }
@@ -363,44 +442,74 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
                 vr.t_verify_us[d] = t_med;
             }
         }
-        if (decode_ok && ctx_mtp) {
+        std::vector<common_prompt_checkpoint> ckpts(n_slots);
+        // the draft context back to where the target is, from a checkpoint taken there if it cannot drop a tail
+        auto restore_dft = [&](uint32_t s, llama_pos pos) {
+            return (!ckpt_dft || ckpts[s].load_dft(ctx_spec, (llama_seq_id) s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) &&
+                   llama_memory_seq_rm(llama_get_memory(ctx_spec), (llama_seq_id) s, pos, -1);
+        };
+        if (decode_ok && drafting) {
             // the rollback after a verification: the rejected tail leaves the memory. a recurrent model can only go back
-            // as far as it keeps snapshots (one per draft position, as the server configures it)
+            // as far as it keeps snapshots (one per draft position, as the server configures it), or to a checkpoint.
+            // with the server's driver the whole step is taken back, in both contexts
             const uint32_t n_rs = llama_n_rs_seq(ctx);
             const uint32_t d_rb = std::min<uint32_t>(d_max, n_rs > 0 ? n_rs : 4);
+            const llama_pos n_keep = spec ? 0 : 1;
             std::vector<double> ts;
             for (int r = 0; r < reps && d_rb > 0; r++) {
                 const std::vector<llama_pos> pos_before = pos_next;
+                double t_ckpt = 0;
+                if (ckpt_tgt || ckpt_dft) {
+                    const int64_t t = ggml_time_us();
+                    for (uint32_t s = 0; s < n_slots; s++) {
+                        if (ckpt_tgt) {
+                            ckpts[s].update_tgt(ctx, (llama_seq_id) s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        if (ckpt_dft) {
+                            ckpts[s].update_dft(ctx_spec, (llama_seq_id) s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                    }
+                    t_ckpt = (double) (ggml_time_us() - t);
+                }
                 if (step_rows(d_rb) < 0) {
                     break;
                 }
                 const int64_t t = ggml_time_us();
                 bool removed = true;
                 for (uint32_t s = 0; s < n_slots; s++) {
-                    removed = llama_memory_seq_rm(mem, (llama_seq_id) s, pos_before[s] + 1, -1) && removed; // keep the first row
-                }
-                ts.push_back((double) (ggml_time_us() - t));
-                for (uint32_t s = 0; s < n_slots; s++) {
-                    pos_next[s] = pos_before[s] + 1;
+                    if (ckpt_tgt) {
+                        removed = ckpts[s].load_tgt(ctx, (llama_seq_id) s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && removed;
+                    }
+                    removed = llama_memory_seq_rm(mem, (llama_seq_id) s, pos_before[s] + n_keep, -1) && removed;
+                    if (spec) {
+                        removed = restore_dft(s, pos_before[s]) && removed;
+                    }
                 }
                 if (!removed) {
                     LOG_WRN("%s: the memory could not roll back %u positions, the rollback is not timed\n", __func__, d_rb);
                     ts.clear();
                     break;
                 }
+                ts.push_back(t_ckpt + (double) (ggml_time_us() - t));
+                for (uint32_t s = 0; s < n_slots; s++) {
+                    pos_next[s] = pos_before[s] + n_keep;
+                }
             }
             vr.t_rollback_us = median_after_warmup(ts);
         }
         if (decode_ok && ctx_mtp) {
             // the draft context takes the token and the trunk's hidden row for it; the values do not matter to the kernels
-            const int32_t n_embd = llama_model_n_embd(model);
+            // the row is as wide as the draft context's state input, which is the model's output width: wider than
+            // n_embd where the trunk carries several residual streams (qwen4exp)
+            const int32_t n_embd = llama_model_n_embd_out(llama_get_model(ctx_mtp));
             const std::vector<float> h_state((size_t) n_embd, 0.01f);
             common_batch bd(ctx_mtp);
             std::vector<double> ts;
             for (int r = 0; r < reps + 1; r++) {
                 bd.clear();
                 for (uint32_t s = 0; s < n_slots; s++) {
-                    const int32_t idx = bd.add(token_at(4000 + r * n_slots + s), (llama_pos) r, (llama_seq_id) s, true);
+                    // with the target's cache the draft attends from the slot's next position, as every draft token does
+                    const int32_t idx = bd.add(token_at(4000 + r * n_slots + s), mem_shared ? pos_next[s] : (llama_pos) r, (llama_seq_id) s, true);
                     bd.set_embd_state(idx, { h_state.data(), 1, (size_t) n_embd });
                 }
                 const double t = time_decode(ctx_mtp, bd);
@@ -410,7 +519,61 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
             }
             vr.t_draft_us = median_after_warmup(ts);
         }
-        if (ctx_mtp) {
+        if (decode_ok && spec && step_rows(0) < 0) {
+            // a row both contexts hold, for the driver to draft from after the steps taken back above
+            decode_ok = false;
+            vr.error = "timed decode failed";
+        }
+        if (decode_ok && spec) {
+            // a draft round as the server runs it: every slot drafts from its next position to the candidate's depth,
+            // then the draft context goes back to where the target is
+            const int32_t n_draft = std::max<int32_t>(1, common_speculative_n_max(spec.get()));
+            const llama_tokens no_prompt;
+            std::vector<llama_tokens> drafts(n_slots);
+            std::vector<double> ts;
+            size_t n_drafted = 0;
+            for (int r = 0; r < reps + 1; r++) {
+                for (uint32_t s = 0; s < n_slots; s++) {
+                    drafts[s].clear();
+                    common_speculative_draft_params & dp = common_speculative_get_draft_params(spec.get(), (llama_seq_id) s);
+                    dp.drafting = true;
+                    dp.n_max    = n_draft;
+                    dp.pos0     = pos_next[s];
+                    dp.id_last  = token_at(4000 + r * n_slots + s);
+                    dp.prompt   = &no_prompt;
+                    dp.result   = &drafts[s];
+                    dp.result_q = nullptr;
+                }
+                const int64_t t = ggml_time_us();
+                for (uint32_t s = 0; s < n_slots && ckpt_dft; s++) {
+                    ckpts[s].update_dft(ctx_spec, (llama_seq_id) s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                common_speculative_draft(spec.get());
+                llama_synchronize(ctx_spec);
+                bool restored = true;
+                for (uint32_t s = 0; s < n_slots; s++) {
+                    n_drafted = std::max(n_drafted, drafts[s].size());
+                    restored  = restore_dft(s, pos_next[s]) && restored;
+                }
+                ts.push_back((double) (ggml_time_us() - t));
+                if (!restored) {
+                    LOG_WRN("%s: the draft context could not drop its draft, the draft run is timed once\n", __func__);
+                    break;
+                }
+            }
+            if (n_drafted == 0) {
+                LOG_WRN("%s: the draft context produced no draft, the draft run is not timed\n", __func__);
+            } else {
+                // one decode of the draft context: of a block of the candidate's depth, or of one token per slot
+                const bool block = n_drafted > 1 && llama_model_dflash_variant(llama_get_model(ctx_spec)) != LLAMA_DFLASH_VARIANT_NONE;
+                vr.t_draft_us  = median_after_warmup(ts) / (block ? 1.0 : (double) n_drafted);
+                vr.draft_block = block;
+                if (block && (uint32_t) n_drafted != cand.spec_draft_n) {
+                    LOG_WRN("%s: the draft block was timed at %zu tokens, the plan drafts %u\n", __func__, n_drafted, cand.spec_draft_n);
+                }
+            }
+        }
+        if (drafting) {
             std::string by_depth;
             for (uint32_t d = 1; d <= d_max; d++) {
                 by_depth += string_format(" d=%u %.0f", d, vr.t_verify_us[d]);
@@ -452,7 +615,12 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
     if (ctx_mtp) {
         add_breakdown(ctx_mtp, model_dft != nullptr); // on the main model it shares the weights
     }
+    if (ctx_spec) {
+        add_breakdown(ctx_spec, spec_init->model() != nullptr);
+    }
 
+    spec.reset();
+    spec_init.reset();
     if (ctx_mtp) {
         llama_free(ctx_mtp);
     }
@@ -477,15 +645,15 @@ void fit_advisor_validate_print(const fit_advisor_validate_result & vr) {
     printf("\nvalidation by a real load: %u prompt tokens + %u generation steps, load %.1f s, run %.1f s\n",
         vr.n_prompt_tokens, vr.n_gen_steps, vr.t_load_s, vr.t_run_s);
     if (vr.t_prompt_us > 0 && vr.n_prompt_tokens > 0) {
-        printf("prompt timed: %u tokens in %.2f s, %.0f tok/s (first pass, includes graph capture)\n",
+        printf("prompt timed: %u tokens in %.2f s, %.0f tok/s (second pass, after the warm-up one)\n",
             vr.n_prompt_tokens, vr.t_prompt_us * 1e-6, vr.n_prompt_tokens / (vr.t_prompt_us * 1e-6));
     }
     if (vr.t_step_plain_us > 0 && vr.t_draft_us <= 0) {
         printf("plain generation step timed: %.1f ms\n", vr.t_step_plain_us * 1e-3);
     }
     if (vr.t_draft_us > 0) {
-        printf("drafting timed: plain step %.1f ms, draft decode %.2f ms per token, rollback %.2f ms, verification step by draft depth:",
-            vr.t_step_plain_us * 1e-3, vr.t_draft_us * 1e-3, vr.t_rollback_us * 1e-3);
+        printf("drafting timed: plain step %.1f ms, draft decode %.2f ms per %s, rollback %.2f ms, verification step by draft depth:",
+            vr.t_step_plain_us * 1e-3, vr.t_draft_us * 1e-3, vr.draft_block ? "block" : "token", vr.t_rollback_us * 1e-3);
         for (size_t d = 1; d < vr.t_verify_us.size(); d++) {
             printf(" %zu: %.1f", d, vr.t_verify_us[d] * 1e-3);
         }
@@ -512,7 +680,7 @@ void fit_advisor_validate_print(const fit_advisor_validate_result & vr) {
     }
     printf("[MiB] projected: model+ctx+compute+scratch from the probe; actual: free before minus free after the run;\n");
     printf("buffers: model+context+compute really allocated; overhead: actual - buffers (pool scratch + runtime state);\n");
-    printf("unmodel.: overhead - projected scratch, what only the margin covered; suggest: unmodel. + %.0f MiB pad;\n",
+    printf("unmodel.: actual - projected, what only the margin covered; suggest: unmodel. + %.0f MiB pad;\n",
         FIT_ADVISOR_MARGIN_PAD / MiB);
     printf("leak: memory not returned after freeing the model (kernel modules stay loaded, that is expected)\n");
     fflush(stdout);

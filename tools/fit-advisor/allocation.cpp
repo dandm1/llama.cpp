@@ -40,6 +40,8 @@ fit_advisor_allocation fit_advisor_allocation::with_layer_home(const fit_advisor
 }
 
 int fit_advisor_allocation::layer_device_natural(uint32_t il, uint32_t n_layer_all) const {
+    // the layers of a draft model of another architecture sit after the output layer's slot and start on its device
+    il = std::min(il, n_layer_all);
     const int32_t ngl = n_gpu_layers();
     const int64_t i_gpu_start = (int64_t) n_layer_all + 1 - ngl;
     if ((int64_t) il < i_gpu_start) {
@@ -138,17 +140,17 @@ fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inv
         return dev == DEV_CPU ? cpu_buft : device_bufts.at(dev);
     };
 
-    // a separate draft model: pinned to its MTP layer's device (-devd), its own overrides (-otd); the main model has no
+    // a separate draft model: pinned to its first layer's device (-devd), its own overrides (-otd); the main model has no
     // weights in those layers, so its -old leaves them out
     const bool separate_draft = inv.draft_component() >= 0;
     if (separate_draft && draft_mtp) {
-        const int d = layer_device(inv.n_layer, n_layer_all);
+        const int d = layer_device(inv.draft_layer_begin(), n_layer_all);
         c.draft_device = d == DEV_CPU ? std::string("CPU") : device_bufts.at(d);
     }
 
     // -old for the layers with an explicit home
     for (const auto & [il, dev] : layer_home) {
-        if (separate_draft && il >= inv.n_layer && il < n_layer_all) {
+        if (separate_draft && inv.is_draft_layer(il)) {
             continue;
         }
         c.layer_devices += (c.layer_devices.empty() ? "" : ",") + (il == n_layer_all ? std::string("output") : std::to_string(il)) + "=" + (dev == DEV_CPU ? std::string("CPU") : device_bufts.at(dev));
@@ -286,7 +288,7 @@ int fit_advisor_verify_allocation(const common_params & params, const fit_adviso
     }
     const int dc = inv.draft_component();
     if (dc >= 0 && cand.spec_mtp && p.speculative.has_dft() && !check(common_base_params_to_speculative(p), (uint32_t) dc)) {
-        LOG_ERR("%s: no_alloc load of the MTP draft model failed for candidate %s\n", __func__, cand.name.c_str());
+        LOG_ERR("%s: no_alloc load of the draft model failed for candidate %s\n", __func__, cand.name.c_str());
         return -1;
     }
 

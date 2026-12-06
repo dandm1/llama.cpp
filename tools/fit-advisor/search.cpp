@@ -84,7 +84,7 @@ struct searcher {
     }
     // drafting is explored when the user allowed it (--spec-type draft-mtp) and the model has MTP layers
     bool mtp_searchable() const {
-        return wl_base.use_mtp && inv.n_layer_nextn > 0;
+        return wl_base.use_mtp && inv.n_layer_draft() > 0;
     }
 
     bool tensor_counts(size_t i, const fit_advisor_workload & wl) const {
@@ -171,10 +171,10 @@ struct searcher {
     // count once) and the layers re-homed away from the partition
     size_t complexity(const fit_advisor_allocation & a) const {
         size_t n = a.layer_home.size();
-        std::vector<bool> exps_away(n_layer_all + 1, false);
+        std::vector<bool> exps_away(inv.layers.size() + 1, false);
         for (size_t i = 0; i < inv.tensors.size(); i++) {
             const auto & t = inv.tensors[i];
-            if (t.layer < 0 || (uint32_t) t.layer > n_layer_all || (inv.is_draft(i) && !a.draft_mtp)) {
+            if (t.layer < 0 || (size_t) t.layer >= exps_away.size() || (inv.is_draft(i) && !a.draft_mtp)) {
                 continue;
             }
             if (a.tensor_device[i] == a.layer_device(inv.home_layer(i), n_layer_all)) {
@@ -224,7 +224,7 @@ static void finish_result(fit_advisor_search_result & best, const fit_advisor_al
         best.cost = fit_advisor_cost_estimate(inv, best.alloc, best.proj, gp, cost_devs, pairs, best.wl);
         best.cost.mtp_depth_tok_s = by_depth;
     }
-    if (!best.alloc.draft_mtp && wl_base.use_mtp && inv.n_layer_nextn > 0 && best.cost.mtp_depth_tok_s.empty()) {
+    if (!best.alloc.draft_mtp && wl_base.use_mtp && inv.n_layer_draft() > 0 && best.cost.mtp_depth_tok_s.empty()) {
         // drafting lost before the walk started: price it on the final allocation anyway so the report can show
         // the rate at each depth (the KV figures of the no-MTP projection stand in for the draft context's)
         fit_advisor_allocation a_mtp = best.alloc;
@@ -370,8 +370,11 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         auto layers_on = [&](const fit_advisor_allocation & a, std::vector<uint32_t> & per, uint32_t & on_cpu) {
             per.assign(nd, 0);
             on_cpu = 0;
-            for (uint32_t il = 0; il < n_layer_all; il++) {
-                if (il >= inv.n_layer && !a.draft_mtp) continue; // MTP layers not loaded
+            // the layers that hold a share of the context: not the output layer's slot, not a draft layer that is not
+            // loaded or that reads the target's cache
+            for (uint32_t il = 0; il < inv.layers.size(); il++) {
+                if (il == n_layer_all) continue;
+                if (inv.is_draft_layer(il) && (!a.draft_mtp || inv.draft_shares_kv())) continue;
                 const int d = a.layer_device(il, n_layer_all);
                 if (d >= 0 && (size_t) d < nd) per[d]++; else on_cpu++;
             }
@@ -475,6 +478,12 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                     const int home = a.layer_device(inv.home_layer(i), n_layer_all);
                     if (home >= 0 && (size_t) home < nd) copied[home] = std::max<int64_t>(copied[home], (int64_t) t.nbytes);
                 }
+            }
+            // a tied head's copy of the token embedding, on the output layer's device or a draft model's own
+            for (uint32_t c = 0; c < inv.components.size(); c++) {
+                if (c > 0 && !a.draft_mtp) continue;
+                const int d = a.layer_device(c > 0 ? inv.draft_layer_begin() : n_layer_all, n_layer_all);
+                if (d >= 0 && (size_t) d < nd) weights[d] += inv.tied_head_bytes(c);
             }
             pj.devices.resize(nd);
             for (size_t d = 0; d < nd; d++) {

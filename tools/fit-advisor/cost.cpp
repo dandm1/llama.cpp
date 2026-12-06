@@ -320,21 +320,35 @@ double fit_advisor_tensor_request_us(const fit_advisor_inventory & inv, const fi
     const double n_pp_steps  = std::ceil((double) wl.prompt_tokens / n_ub);
     const fit_advisor_tensor & t = inv.tensors[tensor_idx];
     const fit_advisor_tensor_use & u_pp = tensor_idx < gp.use_pp.size() ? gp.use_pp[tensor_idx] : fit_advisor_tensor_use{};
-    const double pp_us = n_pp_steps * fit_advisor_tensor_cost_us(inv, t, u_pp, dev_idx, devices, n_ub, home_idx, &wl);
-
     const bool is_mtp = inv.is_draft(tensor_idx);
+    // a draft that attends over the target's KV cache does not decode the prompt
+    const double pp_us = is_mtp && inv.draft_shares_kv() ? 0.0
+        : n_pp_steps * fit_advisor_tensor_cost_us(inv, t, u_pp, dev_idx, devices, n_ub, home_idx, &wl);
+
     if (is_mtp && !wl.use_mtp) {
         return pp_us;
     }
     // generation: without drafting one step per token; with drafting a step verifies 1 + draft tokens in one batch
     // through the trunk and runs the MTP layer once per draft token, yielding tokens_per_step() tokens. the depth is
     // the one the last cost estimate chose for this allocation, or a default near the trained depth
-    const uint32_t depth = wl.use_mtp ? wl.mtp_draft_n_default() : 0;
+    uint32_t depth = wl.use_mtp ? wl.mtp_draft_n_default() : 0;
+    if (inv.draft_depth_max() > 0) {
+        depth = std::min(depth, inv.draft_depth_max());
+    }
     const double n_steps = wl.gen_tokens / wl.tokens_per_step(depth);
-    const uint32_t batch_step = is_mtp ? batch_gen : batch_gen * (1 + depth);
-    const fit_advisor_tensor_use u_gen = use_at(gp, tensor_idx, batch_step);
-    const double runs_per_step = is_mtp ? (double) depth : 1.0;
-    return n_steps * runs_per_step * fit_advisor_tensor_cost_us(inv, t, u_gen, dev_idx, devices, batch_step, home_idx, &wl) + pp_us;
+    const uint32_t batch_rows = batch_gen * (1 + depth);
+    auto run_us = [&](uint32_t batch) {
+        return fit_advisor_tensor_cost_us(inv, t, use_at(gp, tensor_idx, batch), dev_idx, devices, batch, home_idx, &wl);
+    };
+    if (!is_mtp) {
+        return n_steps * run_us(batch_rows) + pp_us;
+    }
+    // the draft's tensors: a run per draft token, or one over the block; and the verification rows when it follows
+    double step_us = inv.draft_is_block() ? run_us(batch_rows) : depth * run_us(batch_gen);
+    if (inv.draft_follows_target()) {
+        step_us += run_us(batch_rows);
+    }
+    return n_steps * step_us + pp_us;
 }
 
 fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, const fit_advisor_allocation & alloc,
@@ -358,9 +372,9 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
     // sel: 0 = trunk layers only, 1 = MTP layers only (one draft run), 2 = everything loaded in one graph
     enum { SEL_TRUNK = 0, SEL_MTP = 1, SEL_ALL = 2 };
     auto layer_selected = [&](int32_t layer, int sel) {
-        const bool is_mtp = layer >= (int32_t) inv.n_layer;
+        const bool is_mtp = layer >= 0 && inv.is_draft_layer((uint32_t) layer);
         if (is_mtp && !wl.use_mtp) {
-            return false; // MTP layer, not loaded and not executed
+            return false; // draft layer, not loaded and not executed
         }
         return sel == SEL_ALL || (sel == SEL_MTP) == is_mtp;
     };
@@ -374,7 +388,8 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             }
             return sel == SEL_ALL || (sel == SEL_MTP) == is_mtp;
         }
-        return sel != SEL_MTP;
+        // a draft without a head of its own multiplies by the main model's
+        return sel != SEL_MTP || (t.kind == FIT_ADVISOR_TENSOR_OUTPUT && wl.use_mtp && inv.draft_borrows_head());
     };
     uint32_t n_splits_last = 0; // of the last step_us call
     auto step_us = [&](uint32_t batch, int sel, double & weights, double & attn, double & overhead, double & boundary) {
@@ -398,10 +413,15 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         }
 
         // attention: the KV bytes each device holds for this candidate, scaled by fill and active slots; the MTP layers
-        // hold their share of the cache, so a draft run attends over that share and the trunk over the rest
-        const double attn_share = sel == SEL_ALL ? 1.0
-            : sel == SEL_MTP ? (double) inv.n_layer_nextn / std::max<uint32_t>(1, n_layer_all)
-            : (wl.use_mtp ? (double) inv.n_layer / std::max<uint32_t>(1, n_layer_all) : 1.0);
+        // hold their share of the cache, so a draft run attends over that share and the trunk over the rest. a draft
+        // without a cache of its own attends over one trunk layer's cache per draft layer, on top of the trunk's run
+        const double n_dft = wl.use_mtp ? (double) inv.n_layer_draft() : 0.0;
+        const double dft_share = wl.use_mtp ? inv.draft_kv_share() : 0.0;
+        const double attn_share = inv.draft_shares_kv()
+            ? (sel == SEL_TRUNK ? 1.0 : (sel == SEL_ALL ? 1.0 : 0.0) + n_dft / std::max<uint32_t>(1, inv.n_layer))
+            : sel == SEL_ALL ? 1.0
+            : sel == SEL_MTP ? dft_share
+            : 1.0 - dft_share;
         // the attention path: flash attention when the allocation asks for it or leaves it to llama.cpp (which enables
         // it wherever the backend supports it), the explicit path when it is off or unsupported on the device
         auto attn_rate = [&](const fit_advisor_device_measurements * m) {
@@ -439,9 +459,9 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         // per-op overhead: every graph node of a layer costs the fixed per-op time of the layer's device
         const bool pp = batch > 4;
         const std::vector<uint32_t> & ops = pp ? gp.ops_per_layer_pp : gp.ops_per_layer_tg;
-        for (uint32_t il = 0; il < n_layer_all && il < ops.size(); il++) {
-            if (!layer_selected((int32_t) il, sel)) {
-                continue;
+        for (uint32_t il = 0; il < ops.size(); il++) {
+            if (il == n_layer_all || !layer_selected((int32_t) il, sel)) {
+                continue; // the output layer's ops are the global ones below
             }
             const int d = alloc.layer_device(il, n_layer_all);
             const auto & cd = devices[d < 0 ? devices.size() - 1 : (size_t) d];
@@ -518,9 +538,10 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
 
     c.tokens_per_step = 1;
     c.mtp_draft_n     = 0;
-    if (wl.use_mtp && inv.n_layer_nextn > 0) {
-        // drafting: the trunk verifies 1 + depth tokens per slot in one batch, then the MTP layer runs once per draft
-        // token at the generation batch; the step yields tokens_per_step(depth) tokens per slot. the depth is chosen
+    if (wl.use_mtp && inv.n_layer_draft() > 0) {
+        // drafting: the trunk verifies 1 + depth tokens per slot in one batch, then the draft layers run once per draft
+        // token at the generation batch (a block draft: once over the block's rows); a draft context that follows the
+        // target decodes the verification rows as well. the step yields tokens_per_step(depth) tokens per slot. the depth is chosen
         // here: every further position adds a draft run and a verification row for a geometrically smaller expected
         // yield, so the rate over the depth rises and then falls; the scan stops at the first depth that is worse.
         // the loop bound is a guard, the decaying acceptance ends the scan long before it
@@ -528,11 +549,22 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         step_us(batch_gen, SEL_MTP, w, a, o, b);
         c.t_mtp_draft_us = w + a + o + b;
         // the decode's overhead beyond its kernels depends on the device the draft layer runs on
-        const double draft_extra = wl.mtp_draft_extra_for(alloc.layer_device(inv.n_layer, n_layer_all), devices.size() - 1);
+        const double draft_extra = wl.mtp_draft_extra_for(alloc.layer_device(inv.draft_layer_begin(), n_layer_all), devices.size() - 1);
 
-        constexpr uint32_t depth_guard = 32;
+        const bool block   = inv.draft_is_block();
+        const bool follows = inv.draft_follows_target();
+        const uint32_t depth_guard = inv.draft_depth_max() > 0 ? std::min<uint32_t>(32, inv.draft_depth_max()) : 32;
+        const double t_draft_token_us = c.t_mtp_draft_us;
         double best_rate = -1;
         for (uint32_t depth = 0; depth <= depth_guard; depth++) {
+            // the draft context's rows of this step: the block it drafts, the verification rows it follows
+            double t_rows_dft = 0;
+            if (depth > 0 && (block || follows)) {
+                step_us(batch_gen * (1 + depth), SEL_MTP, w, a, o, b);
+                t_rows_dft = w + a + o + b;
+            }
+            const double t_draft = depth == 0 ? 0.0 : block ? t_rows_dft + draft_extra : depth * (t_draft_token_us + draft_extra);
+            const double t_follow = follows ? t_rows_dft : 0.0;
             double sw, sa, so, sb;
             step_us(batch_gen * (1 + depth), SEL_TRUNK, sw, sa, so, sb);
             // a step rolls back unless every drafted token was accepted
@@ -547,12 +579,12 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             const double extra = !same_partition ? 0.0
                 : depth > 0 && depth < wl.mtp_extra_by_depth_us.size() && wl.mtp_extra_by_depth_us[depth] != 0
                 ? wl.mtp_extra_by_depth_us[depth] : depth * wl.mtp_extra_per_depth_us;
-            const double t_step = std::max(1.0, sw + sa + so + sb + depth * (c.t_mtp_draft_us + draft_extra) + extra
+            const double t_step = std::max(1.0, sw + sa + so + sb + t_follow + t_draft + extra
                                 + (depth > 0 ? (1.0 - p_all) * wl.mtp_rollback_us : 0.0));
             const double rate   = t_step > 0 ? batch_gen * wl.tokens_per_step(depth) * 1e6 / t_step : 0;
             c.mtp_depth_tok_s.push_back(rate);
             c.mtp_depth_step_us.push_back(t_step);
-            c.mtp_depth_rows_us.push_back(sw + sa + so + sb);
+            c.mtp_depth_rows_us.push_back(sw + sa + so + sb + t_follow);
             if (depth == 0) {
                 c.n_splits = n_splits_last;
             }
@@ -567,6 +599,9 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             }
             best_rate = rate;
             c.mtp_draft_n     = depth;
+            if (block) {
+                c.t_mtp_draft_us = t_rows_dft;
+            }
             c.tokens_per_step = wl.tokens_per_step(depth);
             c.step_weights_us  = sw;
             c.step_attn_us     = sa;
@@ -584,7 +619,8 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
     {
         double w, a, o, b;
         const uint32_t n_ub = std::max<uint32_t>(1, wl.n_ubatch);
-        step_us(n_ub, SEL_ALL, w, a, o, b); // the draft context processes the prompt as well
+        // a draft context with its own KV cache processes the prompt as well
+        step_us(n_ub, inv.draft_shares_kv() ? SEL_TRUNK : SEL_ALL, w, a, o, b);
         const double n_steps = std::ceil((double) wl.prompt_tokens / n_ub);
         // attention during the prompt sees on average half the prompt, per ubatch of n_ub query rows:
         // scale the batch-1 attention figure by rows and by the prompt's share of the fill

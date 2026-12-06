@@ -110,14 +110,16 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
         }
         ret.push_back({ "LLAMA_ARG_DEVICE", v, "-dev " + v });
     }
+    // the user's other speculative types pass through; the draft model's type is the candidate's decision
     std::vector<common_speculative_type> types;
     for (const auto t : params.speculative.types) {
-        if (t != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && t != COMMON_SPECULATIVE_TYPE_NONE) {
+        if (!fit_advisor_is_draft_type(t) && t != COMMON_SPECULATIVE_TYPE_NONE) {
             types.push_back(t);
         }
     }
     if (cand.spec_mtp) {
-        types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        const common_speculative_type draft_type = fit_advisor_draft_type(params.speculative);
+        types.push_back(draft_type != COMMON_SPECULATIVE_TYPE_NONE ? draft_type : COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
     }
     if (!types.empty()) {
         std::string v;
@@ -133,8 +135,8 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
         }
     }
     if (cand.spec_mtp && (params.speculative.has_dft() || !cand.draft_device.empty())) {
-        // a separate MTP model, pinned where the plan put it so the main model's -ts and -old do not move it. an MTP
-        // sidecar of an -hf repo is not named: the server fetches it by itself for draft-mtp
+        // a separate draft model, pinned where the plan put it so the main model's -ts and -old do not move it. a draft
+        // sidecar of an -hf repo is not named: the server fetches it by itself for its --spec-type
         const common_params_model & md = params.speculative.draft.mparams;
         if (!md.path.empty()) {
             ret.push_back({ "LLAMA_ARG_SPEC_DRAFT_MODEL", md.path, "-md " + md.path });

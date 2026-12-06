@@ -30,9 +30,21 @@ struct remote_file {
 };
 
 // the header is complete once the data section starts within what was fetched
-bool header_complete(const std::string & path, size_t n_fetched) {
+// a header longer than what was fetched runs the parser into the zeros that stand in for the rest, which it reports
+// as an error (an empty key, ...): that is the expected way to learn more is needed, so the parse is quiet unless the
+// whole file is there and its message is the real one
+bool header_complete(const std::string & path, size_t n_fetched, bool quiet) {
     gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    ggml_log_callback log_cb = nullptr;
+    void * log_ud = nullptr;
+    if (quiet) {
+        ggml_log_get(&log_cb, &log_ud);
+        ggml_log_set([](enum ggml_log_level, const char *, void *) {}, nullptr);
+    }
     gguf_context * ctx = gguf_init_from_file(path.c_str(), params);
+    if (quiet) {
+        ggml_log_set(log_cb, log_ud);
+    }
     if (ctx == nullptr) {
         return false;
     }
@@ -137,7 +149,7 @@ bool fetch_header(const remote_file & rf, const std::string & bearer_token, std:
         if (!extend_sparse(tmp, total, error)) {
             return false;
         }
-        if (header_complete(tmp, buf.size())) {
+        if (header_complete(tmp, buf.size(), /*quiet*/ buf.size() < total)) {
             fs::rename(tmp, rf.stub, ec);
             if (ec) {
                 error = "cannot move " + tmp + " to " + rf.stub + ": " + ec.message();
@@ -237,6 +249,48 @@ bool files_from_url(const common_params_model & model, std::string & path_out, s
     return true;
 }
 
+// the advisor decides about drafting itself, so the draft sidecars of a repo are asked for whatever the user's
+// speculative types: the kinds the user named, or every kind
+std::vector<common_speculative_type> sidecar_types(const common_params & params) {
+    std::vector<common_speculative_type> types;
+    for (const common_speculative_type t : params.speculative.types) {
+        switch (t) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                types.push_back(t);
+                break;
+            default:
+                break;
+        }
+    }
+    if (types.empty()) {
+        types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+                  COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 };
+    }
+    return types;
+}
+
+// one draft is planned: of the sidecars a repo ships keep the first of MTP, DSpark, DFlash, EAGLE3, the order in which
+// a draft repo's sidecar is chosen when no type is asked for. nullptr when it ships none
+hf_cache::hf_file * keep_one_sidecar(common_download_hf_plan & plan) {
+    hf_cache::hf_file * kept = nullptr;
+    for (hf_cache::hf_file * f : { &plan.mtp, &plan.dspark, &plan.dflash, &plan.eagle3 }) {
+        if (f->url.empty()) {
+            continue;
+        }
+        if (kept) {
+            *f = {};
+        } else {
+            kept = f;
+        }
+    }
+    return kept;
+}
+
 } // namespace
 
 bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin & origin, std::string & error) {
@@ -244,22 +298,23 @@ bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin 
     origin.draft = params.speculative.draft.mparams;
     g_offline    = params.offline;
     try {
-        // ask for the MTP sidecar whatever the user's spec types: the advisor decides about drafting itself
         common_params pq = params;
-        pq.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        pq.speculative.types = sidecar_types(params);
         common_models_handler handler = common_models_handler_init(pq, LLAMA_EXAMPLE_FIT_ADVISOR);
         const std::string & token = handler.opts.bearer_token;
+        const hf_cache::hf_file * sidecar      = keep_one_sidecar(handler.plan);
+        const hf_cache::hf_file * sidecar_spec = params.speculative.draft.mparams.hf_file.empty() ? keep_one_sidecar(handler.plan_spec) : nullptr;
 
         if (!params.model.hf_repo.empty()) {
             if (!files_from_hf(handler.plan.model_files, handler.plan.primary, token, params.model.path, error)) {
                 return false;
             }
-            if (params.speculative.draft.mparams.empty() && !handler.plan.mtp.url.empty()) {
-                // the repo's MTP sidecar, which the server loads by itself for --spec-type draft-mtp with -hf
-                if (!files_from_hf({ handler.plan.mtp }, handler.plan.mtp, token, params.speculative.draft.mparams.path, error)) {
+            if (params.speculative.draft.mparams.empty() && sidecar) {
+                // the repo's draft sidecar, which the server loads by itself for its --spec-type with -hf
+                if (!files_from_hf({ *sidecar }, *sidecar, token, params.speculative.draft.mparams.path, error)) {
                     return false;
                 }
-                LOG_INF("%s: the repo ships an MTP model: %s\n", __func__, handler.plan.mtp.path.c_str());
+                LOG_INF("%s: the repo ships a draft model: %s\n", __func__, sidecar->path.c_str());
             }
         } else if (!params.model.url.empty()) {
             if (!files_from_url(params.model, params.model.path, error)) {
@@ -268,8 +323,9 @@ bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin 
         }
 
         if (!params.speculative.draft.mparams.hf_repo.empty()) {
-            const hf_cache::hf_file & primary = handler.plan_spec.mtp.url.empty() ? handler.plan_spec.primary : handler.plan_spec.mtp;
-            const hf_cache::hf_files files = handler.plan_spec.mtp.url.empty() ? handler.plan_spec.model_files : hf_cache::hf_files{ handler.plan_spec.mtp };
+            // a draft repo resolves to its sidecar when it ships one, else to its model files
+            const hf_cache::hf_file & primary = sidecar_spec ? *sidecar_spec : handler.plan_spec.primary;
+            const hf_cache::hf_files files = sidecar_spec ? hf_cache::hf_files{ *sidecar_spec } : handler.plan_spec.model_files;
             if (!files_from_hf(files, primary, token, params.speculative.draft.mparams.path, error)) {
                 return false;
             }
@@ -286,6 +342,12 @@ bool fit_advisor_fetch_headers(common_params & params, fit_advisor_model_origin 
 }
 
 void fit_advisor_download_models(common_params & params) {
+    // the same draft sidecar as the header fetch plans with, and only that one
+    const std::vector<common_speculative_type> types = params.speculative.types;
+    params.speculative.types = sidecar_types(params);
     common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_FIT_ADVISOR);
+    keep_one_sidecar(handler.plan);
+    keep_one_sidecar(handler.plan_spec);
     common_models_handler_apply(handler, params);
+    params.speculative.types = types;
 }

@@ -27,7 +27,9 @@ struct fit_advisor_validate_device {
     int64_t used()       const { return free_before - free_after; }
     int64_t buffers()    const { return (int64_t) (model + context + compute); }
     int64_t overhead()   const { return used() - buffers(); }                // pool scratch + runtime state
-    int64_t unmodelled() const { return overhead() - (int64_t) proj_scratch; } // what only the margin covered
+    // what only the margin covered: the use beyond everything projected. not overhead - scratch, which counts a
+    // buffer the projection has but the breakdown does not list (the draft's state rows) a second time
+    int64_t unmodelled() const { return used() - projected(); }
     int64_t projected()  const { return (int64_t) (proj_model + proj_context + proj_compute + proj_scratch); }
 };
 
@@ -49,10 +51,11 @@ struct fit_advisor_validate_result {
     // drafting (when the candidate drafts): measured decode times at the generation batch, microseconds, each the
     // median of a few repetitions after a warm-up. t_verify_us[d] is a step of 1 + d tokens per slot with logits for
     // every row (index 0 unused); t_draft_us one decode of the MTP draft context, one token per slot, logits read back
-    double              t_prompt_us     = 0; // the whole validation prompt through the batch path (first pass)
+    double              t_prompt_us     = 0; // the whole validation prompt through the batch path, timed on a second, warm pass
     double              t_step_plain_us = 0;
     std::vector<double> t_verify_us;
     double              t_draft_us = 0;
+    bool                draft_block = false; // t_draft_us is one decode of a whole draft block, not of one token per slot
     double              t_rollback_us = 0; // removing the rejected tail of a verification step from the memory (a
                                            // recurrent model restores a state snapshot); 0 when it could not be timed
 

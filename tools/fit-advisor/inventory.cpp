@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <regex>
 #include <stdexcept>
 
@@ -73,6 +74,25 @@ static uint64_t get_kv_uint_or_arr_max(const gguf_context * ctx, const std::stri
     return ret;
 }
 
+static bool get_kv_bool(const gguf_context * ctx, const std::string & key, bool def) {
+    const int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_BOOL) {
+        return def;
+    }
+    return gguf_get_val_bool(ctx, id);
+}
+
+static bool get_kv_bool_of(const std::string & path, const std::string & key, bool def) {
+    gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), gparams);
+    if (ctx == nullptr) {
+        return def;
+    }
+    const bool ret = get_kv_bool(ctx, key, def);
+    gguf_free(ctx);
+    return ret;
+}
+
 static std::string get_kv_str(const gguf_context * ctx, const std::string & key, const std::string & def) {
     const int64_t id = gguf_find_key(ctx, key.c_str());
     if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_STRING) {
@@ -88,7 +108,7 @@ static fit_advisor_tensor classify(const std::string & name, ggml_type type, siz
 
     fit_advisor_tensor t = { name, type, nbytes, -1, FIT_ADVISOR_TENSOR_GLOBAL };
 
-    if (name == "token_embd.weight") {
+    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") { // both are LLM_TENSOR_LAYER_INPUT: get_rows on the CPU
         t.kind = FIT_ADVISOR_TENSOR_TOKEN_EMBD;
         return t;
     }
@@ -160,6 +180,9 @@ static void add_shard(fit_advisor_inventory & inv, const std::string & path, boo
         }
         inv.n_ctx_train   = (uint32_t) get_kv_uint(ctx, inv.arch + ".context_length",       0);
         inv.n_split       = (uint32_t) get_kv_uint(ctx, "split.count",                      1);
+        inv.n_embd_target    = (uint32_t) get_kv_uint(ctx, inv.arch + ".target_hidden_size", 0);
+        inv.target_layer_max = (uint32_t) get_kv_uint_or_arr_max(ctx, inv.arch + ".target_layers", 0);
+        inv.block_size       = (uint32_t) get_kv_uint(ctx, inv.arch + ".block_size", 0);
         if (inv.n_split == 0) {
             inv.n_split = 1;
         }
@@ -180,7 +203,7 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
     const std::string & path = paths[0];
     fit_advisor_inventory inv;
     inv.path = path;
-    inv.components.push_back({ FIT_ADVISOR_COMPONENT_MODEL, paths, "" });
+    inv.components.push_back({ FIT_ADVISOR_COMPONENT_MODEL, paths, "", 0, 0 });
 
     add_shard(inv, path, true);
 
@@ -223,6 +246,7 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
         inv.n_layer_nextn = n_layers_seen - inv.n_layer;
     }
     inv.layers.assign(inv.n_layer + inv.n_layer_nextn, {});
+    inv.components[0].n_layer = n_layers_seen;
 
     for (const auto & t : inv.tensors) {
         inv.total += t.nbytes;
@@ -241,6 +265,53 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
     return inv;
 }
 
+// what common_speculative_are_compatible() asks of a draft-simple model, from the metadata of both files: the same
+// kind of vocabulary, the same special tokens at the ends, and the same token texts
+static bool vocab_compatible(const std::string & path_tgt, const std::string & path_dft, std::string & reason) {
+    constexpr int64_t n_diff_max = 128; // SPEC_VOCAB_MAX_SIZE_DIFFERENCE
+    constexpr int64_t i_first    = 5;   // SPEC_VOCAB_CHECK_START_TOKEN_ID
+
+    gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * tgt = gguf_init_from_file(path_tgt.c_str(), gparams);
+    gguf_context * dft = gguf_init_from_file(path_dft.c_str(), gparams);
+    bool ok = true;
+    const int64_t id_tgt = tgt ? gguf_find_key(tgt, "tokenizer.ggml.tokens") : -1;
+    const int64_t id_dft = dft ? gguf_find_key(dft, "tokenizer.ggml.tokens") : -1;
+    // a shard without the vocabulary cannot be checked here: the server decides when it loads the models
+    if (id_tgt >= 0 && id_dft >= 0) {
+        const int64_t n_tgt = gguf_get_arr_n(tgt, id_tgt);
+        const int64_t n_dft = gguf_get_arr_n(dft, id_dft);
+        auto special = [](const gguf_context * ctx, const char * add_key, const char * id_key) -> int64_t {
+            return get_kv_bool(ctx, add_key, false) ? (int64_t) get_kv_uint(ctx, id_key, 0) : -1;
+        };
+        if (get_kv_str(tgt, "tokenizer.ggml.model", "") != get_kv_str(dft, "tokenizer.ggml.model", "")) {
+            reason = "its vocabulary is a " + get_kv_str(dft, "tokenizer.ggml.model", "?") + " one, the model's a " + get_kv_str(tgt, "tokenizer.ggml.model", "?");
+            ok = false;
+        } else if (special(tgt, "tokenizer.ggml.add_bos_token", "tokenizer.ggml.bos_token_id") != special(dft, "tokenizer.ggml.add_bos_token", "tokenizer.ggml.bos_token_id") ||
+                   special(tgt, "tokenizer.ggml.add_eos_token", "tokenizer.ggml.eos_token_id") != special(dft, "tokenizer.ggml.add_eos_token", "tokenizer.ggml.eos_token_id")) {
+            reason = "its BOS or EOS token differs from the model's";
+            ok = false;
+        } else if (std::llabs(n_tgt - n_dft) > n_diff_max) {
+            reason = "its vocabulary has " + std::to_string(n_dft) + " tokens, the model's " + std::to_string(n_tgt);
+            ok = false;
+        } else {
+            for (int64_t i = i_first; i < std::min(n_tgt, n_dft) && ok; i++) {
+                if (std::string(gguf_get_arr_str(tgt, id_tgt, i)) != gguf_get_arr_str(dft, id_dft, i)) {
+                    reason = "its vocabulary differs from the model's at token " + std::to_string(i);
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (tgt) {
+        gguf_free(tgt);
+    }
+    if (dft) {
+        gguf_free(dft);
+    }
+    return ok;
+}
+
 bool fit_advisor_inventory_add_draft(fit_advisor_inventory & inv, const std::vector<std::string> & paths, std::string & reason) {
     fit_advisor_inventory d;
     try {
@@ -249,29 +320,124 @@ bool fit_advisor_inventory_add_draft(fit_advisor_inventory & inv, const std::vec
         reason = e.what();
         return false;
     }
-    if (d.arch != inv.arch) {
-        reason = "architecture " + d.arch + " is not the model's " + inv.arch;
-        return false;
-    }
+    int32_t il_min = INT32_MAX;
     int32_t il_max = -1;
+    bool has_output = false;
+    bool has_markov = false;
     for (const auto & t : d.tensors) {
-        if (t.layer >= 0 && t.layer < (int32_t) inv.n_layer) {
-            reason = "it has trunk weights (" + t.name + "), so it is a whole model rather than an MTP head";
+        if (t.layer >= 0) {
+            il_min = std::min(il_min, t.layer);
+            il_max = std::max(il_max, t.layer);
+        }
+        has_output = has_output || t.kind == FIT_ADVISOR_TENSOR_OUTPUT;
+        has_markov = has_markov || t.name == "markov_w1.weight";
+    }
+    const uint32_t n_layer_all = inv.n_layer + inv.n_layer_nextn;
+    // KV cache bytes per token of context, up to the cache type
+    auto kv_width = [](const fit_advisor_inventory & m, uint32_t n_layer) {
+        return (double) n_layer * m.n_head_kv * (m.head_size + m.head_size_v);
+    };
+
+    fit_advisor_component comp;
+    comp.paths = paths;
+    comp.arch  = d.arch;
+    if (d.arch == inv.arch && il_max >= (int32_t) inv.n_layer && il_min >= (int32_t) inv.n_layer) {
+        // the missing tail of the main model: its blocks keep the numbers they have there
+        if (inv.has_nextn_weights()) {
+            reason = "the model file has its own MTP layers, the server would load both; drop one of them";
             return false;
         }
-        il_max = std::max(il_max, t.layer);
-    }
-    if (il_max < (int32_t) inv.n_layer) {
-        reason = "it has no MTP layer";
-        return false;
+        comp.role         = FIT_ADVISOR_COMPONENT_DRAFT_MTP_TAIL;
+        comp.spec_type    = "draft-mtp";
+        comp.n_layer      = (uint32_t) il_max + 1 - inv.n_layer;
+        comp.layer_offset = 0;
+        inv.n_layer_nextn = std::max(inv.n_layer_nextn, comp.n_layer);
+        inv.layers.resize(inv.n_layer + inv.n_layer_nextn);
+    } else {
+        // a model of its own: blocks numbered from 0, placed after the main model's output layer
+        if (il_max < 0) {
+            reason = "it has no layers";
+            return false;
+        }
+        if (d.arch == "gemma4-assistant") {
+            // own embedding and head, attention over the target's KV cache
+            if (inv.n_layer_nextn > 0) {
+                reason = "the model has MTP layers of its own, a " + d.arch + " drafts for a model without them";
+                return false;
+            }
+            if (d.n_embd_out != inv.n_embd_out) {
+                reason = "it reads a hidden state of " + std::to_string(d.n_embd_out) + " values, the model's is " + std::to_string(inv.n_embd_out) +
+                         " wide: it was made for another model";
+                return false;
+            }
+            comp.role      = FIT_ADVISOR_COMPONENT_DRAFT_SHARED_KV;
+            comp.spec_type = "draft-mtp";
+        } else if (d.arch == "eagle3" || d.arch == "dflash") {
+            // a decoder over the inputs of some of the target's layers; an eagle3 names the width it expects, a dflash
+            // has the target's
+            const uint32_t n_embd_target = d.arch == "eagle3" ? d.n_embd_target : d.n_embd;
+            if (n_embd_target != inv.n_embd) {
+                reason = "it reads hidden states of " + std::to_string(n_embd_target) + " values, the model's are " + std::to_string(inv.n_embd) +
+                         " wide: it was made for another model";
+                return false;
+            }
+            if (d.target_layer_max > inv.n_layer) {
+                reason = "it reads the input of layer " + std::to_string(d.target_layer_max) + ", the model has " + std::to_string(inv.n_layer) +
+                         " layers: it was made for another model";
+                return false;
+            }
+            if (d.arch == "eagle3") {
+                comp.role      = FIT_ADVISOR_COMPONENT_DRAFT_HIDDEN;
+                comp.spec_type = "draft-eagle3";
+            } else {
+                // draft-dflash runs every head of the family; a block is the anchor and the draft tokens, and a head
+                // with a Markov chain (dspark) drafts from the anchor's row too unless its metadata says otherwise
+                const uint32_t block_size = d.block_size > 0 ? d.block_size : 16;
+                const bool from_anchor = has_markov && get_kv_bool_of(paths[0], "dflash.sample_from_anchor", true);
+                comp.role      = FIT_ADVISOR_COMPONENT_DRAFT_BLOCK;
+                comp.spec_type = "draft-dflash";
+                comp.depth_max = std::max<uint32_t>(1, from_anchor ? block_size : block_size - 1);
+            }
+            comp.borrows_head = !has_output;
+        } else {
+            if (!vocab_compatible(inv.path, paths[0], reason)) {
+                return false;
+            }
+            comp.role      = FIT_ADVISOR_COMPONENT_DRAFT_STANDALONE;
+            comp.spec_type = "draft-simple";
+        }
+        comp.n_layer      = (uint32_t) il_max + 1;
+        comp.layer_offset = (int32_t) n_layer_all + 1;
+        if (inv.has_nextn_weights()) {
+            // the model's own MTP layers are loaded for draft-mtp only: with this draft they are not part of the plan
+            std::vector<fit_advisor_tensor> kept;
+            for (auto & t : inv.tensors) {
+                if (t.layer >= (int32_t) inv.n_layer) {
+                    inv.total -= t.nbytes;
+                    inv.bytes_by_type[t.type] -= t.nbytes;
+                    continue;
+                }
+                kept.push_back(std::move(t));
+            }
+            inv.tensors = std::move(kept);
+            for (uint32_t il = inv.n_layer; il < n_layer_all; il++) {
+                inv.layers[il] = {};
+            }
+        }
+        if (comp.role != FIT_ADVISOR_COMPONENT_DRAFT_SHARED_KV) {
+            const double kv_dft = kv_width(d, comp.n_layer);
+            const double kv_tgt = kv_width(inv, n_layer_all);
+            comp.kv_share = kv_dft + kv_tgt > 0 ? kv_dft / (kv_dft + kv_tgt) : 0.0;
+        }
+        inv.layers.resize(n_layer_all + 1 + comp.n_layer);
     }
 
     const uint32_t c = (uint32_t) inv.components.size();
-    inv.components.push_back({ FIT_ADVISOR_COMPONENT_DRAFT_MTP, paths, d.arch });
-    inv.n_layer_nextn = std::max(inv.n_layer_nextn, (uint32_t) il_max + 1 - inv.n_layer);
-    inv.layers.resize(inv.n_layer + inv.n_layer_nextn);
     for (auto t : d.tensors) {
         t.component = c;
+        if (t.layer >= 0) {
+            t.layer += comp.layer_offset;
+        }
         inv.total += t.nbytes;
         inv.bytes_by_type[t.type] += t.nbytes;
         switch (t.kind) {
@@ -283,7 +449,24 @@ bool fit_advisor_inventory_add_draft(fit_advisor_inventory & inv, const std::vec
         }
         inv.tensors.push_back(std::move(t));
     }
+    inv.components.push_back(std::move(comp));
     return true;
+}
+
+size_t fit_advisor_inventory::tied_head_bytes(uint32_t component) const {
+    size_t ret = 0;
+    for (const auto & t : tensors) {
+        if (t.component != component) {
+            continue;
+        }
+        if (t.kind == FIT_ADVISOR_TENSOR_OUTPUT) {
+            return 0;
+        }
+        if (t.name == "token_embd.weight") {
+            ret = t.nbytes;
+        }
+    }
+    return ret;
 }
 
 size_t fit_advisor_inventory::layer_bytes(uint32_t il_begin, uint32_t il_end, fit_advisor_tensor_kind kind) const {
@@ -305,7 +488,9 @@ std::vector<ggml_type> fit_advisor_inventory::matmul_types(size_t min_bytes) con
     // including the recurrent-state projections of hybrid models that the classifier files under "other"
     std::map<ggml_type, size_t> bytes;
     for (const auto & t : tensors) {
-        if (t.nbytes >= min_bytes) {
+        // integer tensors are index tables (a draft's map to the target's vocabulary), not weights
+        const bool is_int = t.type == GGML_TYPE_I8 || t.type == GGML_TYPE_I16 || t.type == GGML_TYPE_I32 || t.type == GGML_TYPE_I64;
+        if (t.nbytes >= min_bytes && !is_int) {
             bytes[t.type] += t.nbytes;
         }
     }
@@ -346,8 +531,11 @@ void fit_advisor_inventory_print(const fit_advisor_inventory & inv) {
                 bytes += t.nbytes;
             }
         }
-        LOG_INF("%s: + MTP draft model %s: %zu tensors, %.1f MiB (included above)\n", __func__,
-            inv.components[c].paths.empty() ? "" : inv.components[c].paths[0].c_str(), n, bytes / MiB);
+        const auto & comp = inv.components[c];
+        LOG_INF("%s: + draft model %s: arch = %s, %u layer(s), %zu tensors, %.1f MiB (included above), runs as %s%s%s\n", __func__,
+            comp.paths.empty() ? "" : comp.paths[0].c_str(), comp.arch.c_str(), comp.n_layer, n, bytes / MiB, comp.spec_type.c_str(),
+            comp.role == FIT_ADVISOR_COMPONENT_DRAFT_SHARED_KV ? ", attends over the model's KV cache" : "",
+            comp.borrows_head ? ", uses the model's output head" : "");
     }
     LOG_INF("%s: n_embd = %" PRIu32 ", n_head = %" PRIu32 ", n_head_kv = %" PRIu32 ", head_size k/v = %" PRIu32 "/%" PRIu32 "%s, experts used/total = %" PRIu32 "/%" PRIu32 "\n",
         __func__, inv.n_embd, inv.n_head, inv.n_head_kv, inv.head_size, inv.head_size_v, inv.is_mla ? " (MLA)" : "", inv.n_expert_used, inv.n_expert);
@@ -374,9 +562,13 @@ void fit_advisor_inventory_print(const fit_advisor_inventory & inv) {
     for (uint32_t il = 1; il < n_all; il++) {
         const auto & a = inv.layers[il];
         const auto & b = inv.layers[0];
+        if (il == inv.n_layer + inv.n_layer_nextn) {
+            continue; // the output layer's slot, before a draft model's own layers
+        }
         if (a.attn != b.attn || a.ffn != b.ffn || a.ffn_exps != b.ffn_exps || a.other != b.other) {
-            LOG_INF("%s: layer %" PRIu32 " differs from layer 0: attn %.1f, ffn %.1f, ffn_exps %.1f, other %.1f MiB%s\n",
-                __func__, il, a.attn / MiB, a.ffn / MiB, a.ffn_exps / MiB, a.other / MiB, il >= inv.n_layer ? " (MTP)" : "");
+            LOG_INF("%s: layer %s differs from layer 0: attn %.1f, ffn %.1f, ffn_exps %.1f, other %.1f MiB%s\n",
+                __func__, inv.layer_label(il).c_str(), a.attn / MiB, a.ffn / MiB, a.ffn_exps / MiB, a.other / MiB,
+                inv.is_draft_layer(il) && inv.layer_label(il) == std::to_string(il) ? " (MTP)" : "");
         }
     }
 }

@@ -42,6 +42,10 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Reserve the context's compute buffers again, as its next decode would after a setting that changes the graph
+// (llama_set_embeddings_nextn, ...), so that llama_get_memory_breakdown reports what that decode will hold.
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

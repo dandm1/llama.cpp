@@ -35,10 +35,10 @@ struct fit_advisor_workload {
     // at 1369 tokens, ~0.7 on GLM-5.3 at 512) and the uniform-routing formula below that where it is smaller
     double   expert_coverage = 0;
     bool     pinned_cpu_weights = false; // CPU-resident weights live in the devices' pinned host buffer, copies run at the pinned rate
-    bool     use_mtp       = false; // MTP layers are executed (speculative MTP drafting on), otherwise they are not even loaded
+    bool     use_mtp       = false; // the draft layers (MTP layers or a draft model) are executed, otherwise they are not even loaded
     uint32_t mtp_draft_n   = 0;     // draft tokens per step for the per-tensor costs; 0 = a default near the trained depth.
                                     // the cost estimate itself scans the depth and reports its choice in fit_advisor_cost
-    uint32_t mtp_trained_depth = 1; // MTP layers in the model: positions up to this depth are drafted as trained
+    uint32_t mtp_trained_depth = 1; // positions up to this depth are drafted as trained: one per MTP layer of the model, one for a draft model
     double   mtp_accept    = 0.8;   // probability that one drafted token is accepted, a heuristic like the token counts
     double   mtp_decay     = 0.85;  // beyond the trained depth a single layer drafts from its own guesses: the acceptance
                                     // of every further position is the base one times this factor (a step, not compounded)
@@ -111,14 +111,16 @@ struct fit_advisor_cost {
     double step_boundary_us = 0;
     uint32_t n_splits       = 0; // scheduler splits in the generation step: device changes along the layers plus excursions
 
-    // drafting: one run of the MTP layer(s) at the generation batch, the depth the scan chose (0: drafting does not
-    // pay on this allocation), the tokens a step yields per slot at that depth, and the rate at every depth tried
+    // drafting: one run of the draft layers at the generation batch (a block draft: at the chosen depth's rows), the
+    // depth the scan chose (0: drafting does not pay on this allocation), the tokens a step yields per slot at that
+    // depth, and the rate at every depth tried
     double   t_mtp_draft_us  = 0;
     uint32_t mtp_draft_n     = 0;
     double   tokens_per_step = 1;
     std::vector<double> mtp_depth_tok_s;   // [depth] -> aggregate gen tokens/s, depth 0 = plain steps
     std::vector<double> mtp_depth_step_us; // [depth] -> the step time behind it
-    std::vector<double> mtp_depth_rows_us; // [depth] -> the trunk's verification step alone (1 + depth rows), no draft runs
+    std::vector<double> mtp_depth_rows_us; // [depth] -> the verification step alone (1 + depth rows): the trunk's, and the
+                                           // draft context's when it follows the target; no draft runs
 
     // objective: lower is better
     double score() const { return t_request_us; }

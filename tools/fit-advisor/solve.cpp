@@ -58,7 +58,7 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
     std::vector<int64_t> fixed_bytes(nd, 0); // bytes of tensors that stay where the base puts them, per card
     std::vector<size_t>  block_idx;          // the draft block's tensors
     int64_t block_bytes = 0;
-    const bool move_block = in.move_draft_block && wl.use_mtp && inv.n_layer_nextn > 0;
+    const bool move_block = in.move_draft_block && wl.use_mtp && inv.n_layer_draft() > 0;
     for (size_t i = 0; i < inv.tensors.size(); i++) {
         const auto & t = inv.tensors[i];
         if (!counts(i) || in_group[i]) {
@@ -74,13 +74,28 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
             fixed_bytes[d] += (int64_t) t.nbytes;
         }
     }
+    // a tied head's copy of the token embedding sits with the output layer, a draft model's with the draft block
+    for (uint32_t c = 0; c < inv.components.size(); c++) {
+        const int64_t bytes = (int64_t) inv.tied_head_bytes(c);
+        if (bytes == 0 || (c > 0 && !wl.use_mtp)) {
+            continue;
+        }
+        if (move_block && (c > 0 || !separate_draft)) {
+            block_bytes += bytes;
+            continue;
+        }
+        const int d = in.base.layer_device(c > 0 ? inv.draft_layer_begin() : n_layer_all, n_layer_all);
+        if (d >= 0 && (size_t) d < nd) {
+            fixed_bytes[d] += bytes;
+        }
+    }
     r.n_groups = (int) groups.size();
 
     // ---- costs: request time of a group on each choice, plus the excursion penalty when it runs away from home
     const uint32_t batch_gen = std::max<uint32_t>(1, std::min(wl.concurrency, n_slots));
     const uint32_t n_ub      = std::max<uint32_t>(1, wl.n_ubatch);
     const double   n_pp      = std::ceil((double) wl.prompt_tokens / n_ub);
-    const uint32_t depth     = wl.use_mtp && inv.n_layer_nextn > 0 ? wl.mtp_draft_n_default() : 0;
+    const uint32_t depth     = wl.use_mtp && inv.n_layer_draft() > 0 ? wl.mtp_draft_n_default() : 0;
     const double   n_gen     = wl.gen_tokens / wl.tokens_per_step(depth);
     const uint32_t batch_ver = batch_gen * (1 + depth);
     auto excursion_us = [&](int home, int dev) -> double {
@@ -236,7 +251,9 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
     }
     const HighsSolution & sol = highs.getSolution();
     if (!sol.value_valid || (int) sol.col_value.size() < n_cols) {
-        r.error = "HiGHS returned no solution within the time limit";
+        r.error = ms == HighsModelStatus::kTimeLimit
+            ? "HiGHS returned no solution within the time limit"
+            : "HiGHS returned no solution (" + highs.modelStatusToString(ms) + ")";
         return r;
     }
     r.optimal      = ms == HighsModelStatus::kOptimal;
@@ -263,10 +280,12 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
                 best = k;
             }
         }
-        // a separate draft model leaves the main model's output layer where it is
-        const uint32_t il_end = separate_draft ? n_layer_all - 1 : n_layer_all;
-        for (uint32_t il = inv.n_layer; il <= il_end; il++) {
+        for (uint32_t il = inv.draft_layer_begin(); il < inv.draft_layer_begin() + inv.n_layer_draft(); il++) {
             r.alloc = r.alloc.with_layer_home(inv, il, (int) best);
+        }
+        // a separate draft model leaves the main model's output layer where it is
+        if (!separate_draft) {
+            r.alloc = r.alloc.with_layer_home(inv, n_layer_all, (int) best);
         }
     }
     r.ok = true;

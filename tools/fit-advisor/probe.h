@@ -27,7 +27,7 @@ struct fit_advisor_candidate {
     std::vector<float> tensor_split;        // empty: default split
     std::vector<fit_advisor_override> overrides;
     std::string layer_devices;              // -old spec with buffer type names ("47=CUDA0,output=CUDA0"), empty for none
-    bool        spec_mtp = false;           // MTP drafting on: the MTP layers are loaded and a draft context is created
+    bool        spec_mtp = false;           // drafting on: the MTP layers or the draft model are loaded and a draft context is created
     uint32_t    spec_draft_n = 0;           // draft tokens per step with drafting on (0: the server default)
     int8_t      flash_attn = -1;            // -1 auto, 0 off, 1 on
     bool        no_kv_offload = false;      // KV cache in host memory
@@ -122,8 +122,21 @@ constexpr int64_t FIT_ADVISOR_MARGIN_PAD = 128ll * 1024 * 1024;
 void fit_advisor_set_default_op_offload(int32_t min_batch);
 int32_t fit_advisor_default_op_offload();
 
+// the speculative types that run a draft model's context (draft-mtp also on the model's own MTP layers)
+bool fit_advisor_is_draft_type(common_speculative_type type);
+
+// the draft type among the speculative types, NONE when there is none. the advisor leaves at most one in the
+// parameters: the planned draft's, and its presence means "drafting may be chosen"
+common_speculative_type fit_advisor_draft_type(const common_params_speculative & spec);
+
 // apply a candidate to a copy of the base parameters exactly as the server would parse the equivalent command line;
 // patterns must outlive p because the override array points into them. false with error set on an unknown buffer type
+// the output rows a context is reserved for, as llama-server sets them: a slot samples one row, plus the draft's
+// rows when it verifies drafted tokens. left at the default a context reserves its output head, the logits and the
+// draft's hidden rows for a whole batch, which on the output device is n_batch x n_vocab floats the server never
+// allocates. min_per_seq raises the limit for a run that decodes more rows per slot than the parameters draft
+void fit_advisor_apply_output_limits(common_params & p, int32_t min_per_seq = 0);
+
 bool fit_advisor_apply_candidate(common_params & p, const fit_advisor_candidate & cand, std::vector<std::string> & patterns, std::string & error);
 
 struct fit_advisor_probe {
@@ -140,6 +153,10 @@ struct fit_advisor_probe {
     // with MTP drafting from a single head the server keeps the target's hidden rows in a device buffer on the output
     // layer's device, F32 [n_embd_out, n_batch + n_seq_max], allocated outside the memory breakdown; 0 = none
     void set_mtp_state_rows(uint32_t n_embd_out) { mtp_state_n_embd = n_embd_out; }
+
+    // the draft model's context is built on the target's (llama_context_params::ctx_other), as for a draft that
+    // attends over the target's KV cache: its memory is measured with the target context present
+    void set_draft_needs_target(bool v) { draft_needs_target = v; }
 
     // op counts per layer and per-weight op usage for the base parameters (independent of placement)
     fit_advisor_graph_profile graph_profile(const fit_advisor_inventory & inv);
@@ -160,4 +177,5 @@ private:
     std::vector<int64_t> free_snapshot;
     std::vector<int64_t> margins; // per device, -1 = default rule
     uint32_t mtp_state_n_embd = 0;
+    bool     draft_needs_target = false;
 };
