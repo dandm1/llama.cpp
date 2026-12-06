@@ -817,6 +817,46 @@ static void list_available_gguf_files(const hf_cache::hf_files & files) {
     }
 }
 
+// no model file for the request: with a tag the repository usually has files, only none of that quantization, so name
+// the tag and the ones on offer instead of claiming the repository is empty
+static void report_no_model(const hf_cache::hf_files & files, const std::string & repo, const std::string & tag) {
+    if (tag.empty()) {
+        LOG_ERR("%s: no GGUF files found in repository %s\n", __func__, repo.c_str());
+        list_available_gguf_files(files);
+        return;
+    }
+    static const std::regex re_split("-[0-9]{5}-of-[0-9]{5}$");
+    static const std::regex re_tag("(^|[-.])((UD-)?(IQ[0-9][A-Za-z0-9_]*|Q[0-9][A-Za-z0-9_]*|BF16|F16|F32))$", std::regex::icase);
+    std::vector<std::string> tags;
+    bool all_named = true;
+    for (const auto & f : files) {
+        if (!gguf_filename_is_model(f.path)) {
+            continue;
+        }
+        std::string stem = f.path.substr(f.path.rfind('/') == std::string::npos ? 0 : f.path.rfind('/') + 1);
+        stem = std::regex_replace(stem.substr(0, stem.size() - 5), re_split, "");
+        std::smatch m;
+        if (!std::regex_search(stem, m, re_tag)) {
+            all_named = false;
+            continue;
+        }
+        if (std::find(tags.begin(), tags.end(), m[2].str()) == tags.end()) {
+            tags.push_back(m[2].str());
+        }
+    }
+    LOG_ERR("%s: no model file in repository %s matches the tag '%s' (a tag is a whole quantization name, e.g. Q4_K_M, not a prefix)\n",
+        __func__, repo.c_str(), tag.c_str());
+    if (!tags.empty() && all_named) {
+        std::string list;
+        for (const auto & t : tags) {
+            list += (list.empty() ? "" : ", ") + t;
+        }
+        LOG_INF("available tags: %s\n", list.c_str());
+    } else {
+        list_available_gguf_files(files);
+    }
+}
+
 common_download_hf_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts) {
     common_download_hf_plan plan;
     hf_cache::hf_files all;
@@ -862,8 +902,7 @@ common_download_hf_plan common_download_get_hf_plan(const common_params_model & 
             return s.draft && opts.*s.opt;
         });
         if (primary.path.empty() && !want_draft) {
-            LOG_ERR("%s: no GGUF files found in repository %s\n", __func__, repo.c_str());
-            list_available_gguf_files(all);
+            report_no_model(all, repo, tag);
             return plan;
         }
     }
@@ -889,8 +928,7 @@ common_download_hf_plan common_download_get_hf_plan(const common_params_model & 
         return s.draft && !(plan.*s.file).local_path.empty();
     });
     if (primary.path.empty() && !has_draft) {
-        LOG_ERR("%s: no GGUF files found in repository %s\n", __func__, repo.c_str());
-        list_available_gguf_files(all);
+        report_no_model(all, repo, tag);
     }
 
     return plan;
