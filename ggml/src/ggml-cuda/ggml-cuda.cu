@@ -36,7 +36,9 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -44,6 +46,7 @@
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
+#include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -4220,23 +4223,24 @@ static size_t ggml_cuda_scratch_mul_mat(int device, const ggml_tensor * dst) {
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     const int64_t ne11  = src1->ne[1];
 
-    // mirrors ggml_cuda_mul_mat_dispatch; a compute-buffer src0 view with padding (cuBLAS) is not known before allocation
-    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+    // mirrors ggml_cuda_mul_mat in mm.cu; a compute-buffer src0 view with padding (cuBLAS) is not known before allocation
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return ggml_cuda_scratch_cublas(device, src0, src1, dst);
-    }
-    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
-        return 0;
-    }
-    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1 && src0->type == GGML_TYPE_F32
-            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
-        return 0;
-    }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        return 0;
     }
     // ggml_cuda_should_use_mmq_few reads the current device's shared memory size
     ggml_cuda_set_device(device);
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, src1->ne[2]*src1->ne[3])) {
+        return 0;
+    }
+    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1 && src0->type == GGML_TYPE_F32
+            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
+            && ggml_cuda_should_use_mmvf(src1, src0->type, dst->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
+        return 0;
+    }
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        return dst->type != GGML_TYPE_F32 ? (size_t) ggml_nelements(dst) * sizeof(float) : 0; // MMF writes only F32
+    }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         return ggml_cuda_scratch_q8_1(src1);
     }
@@ -4261,7 +4265,7 @@ static size_t ggml_cuda_scratch_mul_mat_id(int device, const ggml_tensor * dst) 
     const int64_t ne_get_rows   = src1->ne[2] * n_expert_used;
 
     // mirrors ggml_cuda_mul_mat_id
-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
         ggml_cuda_set_device(device);
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
         if (!use_mmq_few && n_tokens <= MMVQ_MAX_BATCH_SIZE) {
@@ -4269,7 +4273,7 @@ static size_t ggml_cuda_scratch_mul_mat_id(int device, const ggml_tensor * dst) 
                 if (n_tokens <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                     return ggml_cuda_scratch_q8_1(src1);
                 }
-            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, n_tokens, /*mul_mat_id =*/ true)) {
+            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, n_tokens, /*mul_mat_id =*/ true)) {
                 return 0;
             }
         }
@@ -4281,7 +4285,8 @@ static size_t ggml_cuda_scratch_mul_mat_id(int device, const ggml_tensor * dst) 
                  + ggml_cuda_scratch_q8_1(src1, ne_get_rows) + 8u*1024*1024;
         }
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/ true)) {
-            return (size_t) ne_get_rows * 2 * sizeof(int32_t) + (src0->ne[2] + 1) * sizeof(int32_t);
+            return (size_t) ne_get_rows * 2 * sizeof(int32_t) + (src0->ne[2] + 1) * sizeof(int32_t)
+                 + (dst->type != GGML_TYPE_F32 ? (size_t) ggml_nelements(dst) * sizeof(float) : 0); // MMF writes only F32
         }
     }
 
@@ -4290,7 +4295,7 @@ static size_t ggml_cuda_scratch_mul_mat_id(int device, const ggml_tensor * dst) 
         || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
     size_t ret = (size_t) 2 * ne_get_rows * sizeof(int32_t);
     ret += (size_t) ne_get_rows * src1->ne[0] * ggml_type_size(type_src1_sorted);
-    ret += (size_t) n_tokens * n_expert_used * dst->ne[0] * sizeof(float);
+    ret += (size_t) (n_tokens * n_expert_used + 1) * dst->ne[0] * sizeof(float);
 
     // the per-expert matmul may convert one expert slice on the cuBLAS path; bound it by the slice in f16
     ret += (size_t) src0->ne[0] * src0->ne[1] * sizeof(ggml_fp16_t);

@@ -144,6 +144,10 @@ struct searcher {
             if (!tensor_counts(i, wl) || t.layer < 0 || !tensor_used(i) || !tensor_large(i)) {
                 continue;
             }
+            // a separate draft model is loaded on one device (-devd): its tensors stay with it
+            if (inv.draft_component() >= 0 && inv.is_draft(i)) {
+                continue;
+            }
             const int home = base.layer_device(inv.home_layer(i), n_layer_all);
             if (home < 0 || !tensor_decidable(i, home)) {
                 continue;

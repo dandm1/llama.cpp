@@ -158,14 +158,16 @@ struct log_scope {
 // creates them (common_speculative_init_result). one entry per device of devs, then the host.
 // with spec the server's driver for the draft is started on the two contexts: it switches on what the draft reads
 // from the target (the inputs of some layers, kept on the device for some drafts) and samplers in the draft's graph,
-// and what that adds to the compute buffers of either context is counted
+// and what that adds to the compute buffers of the target is returned in compute_tgt_growth
 common_device_memory_data_vec draft_memory_on_target(const std::vector<std::string> & paths_tgt, llama_model_params mparams_tgt,
                                                      const llama_context_params & cparams_tgt,
                                                      const std::vector<std::string> & paths_dft, llama_model_params mparams_dft,
                                                      llama_context_params cparams_dft,
                                                      const std::vector<ggml_backend_dev_t> & devs, ggml_log_level log_level,
-                                                     const common_params_speculative * spec, uint32_t n_seq) {
+                                                     const common_params_speculative * spec, uint32_t n_seq,
+                                                     std::vector<size_t> & compute_tgt_growth) {
     log_scope quiet(log_level);
+    compute_tgt_growth.assign(devs.size() + 1, 0);
     mparams_tgt.no_alloc  = true;
     mparams_tgt.load_mode = LLAMA_LOAD_MODE_NONE;
     mparams_dft.no_alloc  = true;
@@ -229,9 +231,20 @@ common_device_memory_data_vec draft_memory_on_target(const std::vector<std::stri
         const std::vector<size_t> after = compute_tgt();
         for (size_t id = 0; id < after.size(); id++) {
             if (after[id] > before[id]) {
-                ret[id].compute += after[id] - before[id];
+                compute_tgt_growth[id] = after[id] - before[id];
             }
         }
+    }
+
+    // the draft context allocates its graphs in the target's compute buffers when both can and their devices match
+    bool shareable = llama_get_compute_shareable(ctx_tgt.get()) && llama_get_compute_shareable(ctx_dft.get()) &&
+        mparams_tgt.split_mode != LLAMA_SPLIT_MODE_TENSOR && mparams_dft.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+        llama_model_n_devices(model_tgt.get()) == llama_model_n_devices(model_dft.get());
+    for (int32_t i = 0; shareable && i < llama_model_n_devices(model_tgt.get()); i++) {
+        shareable = llama_model_get_device(model_tgt.get(), i) == llama_model_get_device(model_dft.get(), i);
+    }
+    for (auto & dmd : ret) {
+        dmd.compute_shareable = shareable;
     }
     for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_dft.get())) {
         const size_t id = device_of(buft);
@@ -331,17 +344,26 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
             cparams_dft.n_ctx    = cparams.n_ctx;
             std::vector<ggml_backend_dev_t> devs_dft;
             uint32_t ngl_dft = 0, nsk_dft = 0, nct_dft = 0, nex_dft = 0;
+            // compute buffers of the draft context: shared with the target's when compute_shared
+            std::vector<size_t> compute_dft(dmds.size(), 0);
+            bool compute_shared = false;
             try {
                 common_device_memory_data_vec dmds_dft;
+                std::vector<size_t> compute_tgt_growth;
                 if (has_dft && draft_needs_target) {
                     devs_dft = devs;
                     // draft-mtp's driver is not started: what it switches on in the target is accounted below
                     dmds_dft = draft_memory_on_target(p.model.get_paths(), mparams, cparams,
                         p_dft.model.get_paths(), mparams_dft, cparams_dft, devs, log_level,
-                        draft_type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP ? &p.speculative : nullptr, (uint32_t) p.n_parallel);
+                        draft_type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP ? &p.speculative : nullptr, (uint32_t) p.n_parallel,
+                        compute_tgt_growth);
+                    compute_shared = dmds_dft.back().compute_shareable;
                 } else {
                     dmds_dft = common_get_device_memory_data(
                         p_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nsk_dft, nct_dft, nex_dft, log_level);
+                    // as common_fit_apply: the server pairs the draft context with the target
+                    compute_shared = devs_dft == devs && dmds.back().compute_shareable && dmds_dft.back().compute_shareable &&
+                        mparams.split_mode != LLAMA_SPLIT_MODE_TENSOR;
                 }
                 for (size_t je = 0; je < devs_dft.size(); je++) {
                     for (size_t id = 0; id < devs.size(); id++) {
@@ -350,7 +372,7 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
                                 dmds[id].model += dmds_dft[je].model;
                             }
                             dmds[id].context += dmds_dft[je].context;
-                            dmds[id].compute += dmds_dft[je].compute;
+                            compute_dft[id]   = dmds_dft[je].compute;
                             dmds[id].scratch  = std::max(dmds[id].scratch, dmds_dft[je].scratch);
                             break;
                         }
@@ -360,7 +382,10 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
                     dmds.back().model += dmds_dft.back().model;
                 }
                 dmds.back().context += dmds_dft.back().context;
-                dmds.back().compute += dmds_dft.back().compute;
+                compute_dft.back()   = dmds_dft.back().compute;
+                for (size_t id = 0; id < compute_tgt_growth.size() && id < dmds.size(); id++) {
+                    dmds[id].compute += compute_tgt_growth[id];
+                }
             } catch (const std::exception & e) {
                 LOG_WRN("%s: could not measure the draft context, projecting without it: %s\n", __func__, e.what());
             }
@@ -412,6 +437,11 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
                 if (model_x) {
                     llama_model_free(model_x);
                 }
+            }
+
+            // after everything the draft adds to the target's own buffers
+            for (size_t id = 0; id < dmds.size(); id++) {
+                dmds[id].compute = compute_shared ? std::max(dmds[id].compute, compute_dft[id]) : dmds[id].compute + compute_dft[id];
             }
 
             // the target's hidden rows for the draft, see llama_set_embeddings_nextn_dev(); not in the breakdown above.

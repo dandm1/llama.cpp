@@ -8,7 +8,7 @@
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
+#include <xmmintrin.h> // _mm_pause; older nvcc cannot parse the AMX headers of immintrin.h
 #elif defined(_M_ARM64)
 #include <intrin.h>
 #endif
