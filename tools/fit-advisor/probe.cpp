@@ -825,10 +825,11 @@ common_params_fit_status fit_advisor_probe::fitter_choice(fit_advisor_candidate 
     }
     cparams_dft.n_rs_seq = 0;
     const common_fit_extra_model extra = {
-        /*.paths_model  =*/ p_dft.model.get_paths(),
-        /*.mparams      =*/ &mparams_dft,
-        /*.cparams      =*/ &cparams_dft,
-        /*.shares_model =*/ !has_draft,
+        /*.paths_model    =*/ p_dft.model.get_paths(),
+        /*.mparams        =*/ &mparams_dft,
+        /*.cparams        =*/ &cparams_dft,
+        /*.shares_model   =*/ !has_draft,
+        /*.shares_compute =*/ true, // the server pairs the draft context with the target
     };
 
     const common_params_fit_status status = common_fit_params(p.model.get_paths(), &mparams, &cparams,
