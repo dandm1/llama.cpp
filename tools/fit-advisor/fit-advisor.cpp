@@ -502,13 +502,29 @@ static fit_advisor_search_result search_and_report(const common_params & params,
             if (inv.tensors[i].layer >= 0) layers_by_kind[inv.tensors[i].kind].push_back((uint32_t) inv.tensors[i].layer);
         }
         printf("  %s holds %.0f MiB of weights, layers %s\n", device_bufts[d].c_str(), bytes_on / (1024.0 * 1024),
-            [&]() { // layer range of this device's block
-                std::string r;
-                uint32_t first = UINT32_MAX, last = 0;
-                for (uint32_t il = 0; il <= n_layer_all; il++) {
-                    if (sr.alloc.layer_device(il, n_layer_all) == (int) d) { first = std::min(first, il); last = il; }
+            [&]() {
+                std::vector<uint32_t> ls;
+                for (uint32_t il = 0; il < n_layer_all; il++) {
+                    if (inv.is_draft_layer(il) && !sr.alloc.draft_mtp) {
+                        continue;
+                    }
+                    if (sr.alloc.layer_device(il, n_layer_all) == (int) d) {
+                        ls.push_back(il);
+                    }
                 }
-                return first == UINT32_MAX ? std::string("none") : std::to_string(first) + "-" + std::to_string(last);
+                std::string r;
+                for (size_t k = 0; k < ls.size(); ) {
+                    size_t j = k;
+                    while (j + 1 < ls.size() && ls[j + 1] == ls[j] + 1) {
+                        j++;
+                    }
+                    r += (r.empty() ? "" : ",") + std::to_string(ls[k]) + (j > k ? "-" + std::to_string(ls[j]) : "");
+                    k = j + 1;
+                }
+                if (sr.alloc.layer_device(n_layer_all, n_layer_all) == (int) d) {
+                    r += (r.empty() ? "" : ",") + std::string("output");
+                }
+                return r.empty() ? std::string("none") : r;
             }().c_str());
         for (auto & [kind, layers] : layers_by_kind) {
             std::sort(layers.begin(), layers.end());
@@ -524,12 +540,31 @@ static fit_advisor_search_result search_and_report(const common_params & params,
             printf("    %-12s layers %s\n", fit_advisor_tensor_kind_name(kind), ranges.c_str());
         }
     }
-    for (const auto & [il, dev] : sr.alloc.layer_home) {
-        if (il > n_layer_all) {
+    for (auto it = sr.alloc.layer_home.begin(); it != sr.alloc.layer_home.end(); ) {
+        const uint32_t il  = it->first;
+        const int      dev = it->second;
+        if (il > n_layer_all || (inv.draft_component() >= 0 && inv.is_draft_layer(il))) {
+            ++it;
             continue; // a draft model's block follows -devd
         }
-        printf("  layer %s re-homed to %s (-old): its KV cache and state go with it\n",
-            il == n_layer_all ? "output" : std::to_string(il).c_str(), dev < 0 ? "CPU" : device_bufts[dev].c_str());
+        const char * dname = dev < 0 ? "CPU" : device_bufts[dev].c_str();
+        if (il == n_layer_all) {
+            printf("  layer output re-homed to %s (-old): its state and pinned ops go with it\n", dname);
+            ++it;
+            continue;
+        }
+        uint32_t last = il;
+        ++it;
+        while (it != sr.alloc.layer_home.end() && it->first == last + 1 && it->first < n_layer_all &&
+               !(inv.draft_component() >= 0 && inv.is_draft_layer(it->first)) && it->second == dev) {
+            last = it->first;
+            ++it;
+        }
+        if (last == il) {
+            printf("  layer %u re-homed to %s (-old): its KV cache and state go with it\n", il, dname);
+        } else {
+            printf("  layers %u-%u re-homed to %s (-old): their KV cache and state go with them\n", il, last, dname);
+        }
     }
     if (const int dc = inv.draft_component(); dc >= 0 && sr.alloc.draft_mtp) {
         // what the draft's device holds of it: the weights placed there and the head's copy of a tied embedding
@@ -737,7 +772,6 @@ int llama_fit_advisor(int argc, char ** argv) {
     }
 
     // the built-in fitter's answer for the same arguments, for comparison
-    std::vector<uint32_t> fitter_partition;
     {
         fit_advisor_candidate fit;
         const common_params_fit_status status = probe.fitter_choice(fit);
@@ -756,10 +790,8 @@ int llama_fit_advisor(int argc, char ** argv) {
         }
         cands.insert(cands.begin() + 1, fit);
         if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit.n_gpu_layers >= 0) {
-            // the fitter's placement priced beside the references, so its prediction can be read against a real run,
-            // and its layer split seeds the search: it fills the fast card first, which the proportional seeds do not
+            // the fitter's placement priced beside the references, so its prediction can be read against a real run
             allocs.push_back({ "fit", allocation_from_candidate(inv, device_bufts, fit, (uint32_t) std::max(1, params.n_parallel)) });
-            fitter_partition = allocs.back().alloc.layers_per_device;
         }
     }
 
@@ -957,9 +989,6 @@ int llama_fit_advisor(int argc, char ** argv) {
     // ---- the search, then an optional real load to measure what the projection missed and search again with that margin
     fit_advisor_search_options sopts;
     sopts.n_ctx        = params.n_ctx;
-    if (!fitter_partition.empty()) {
-        sopts.extra_partitions.push_back(fitter_partition);
-    }
     if (params.n_ctx == 0) {
         // no context given: the model's default is its training context, which for large models fits nowhere. like
         // the fitter, halve from there until the experts-on-CPU (or all-on-device) reference fits, then say so
@@ -1115,7 +1144,13 @@ int llama_fit_advisor(int argc, char ** argv) {
                             wl.mtp_draft_extra_by_dev_us[i] = draft_extra;
                         }
                         wl.mtp_extra_by_depth_us  = by_depth;
-                        wl.mtp_extra_partition    = sr.alloc.layers_per_device;
+                        {
+                            const uint32_t n_all = inv.n_layer + inv.n_layer_nextn;
+                            wl.mtp_extra_homes.resize((size_t) n_all + 1);
+                            for (uint32_t il = 0; il <= n_all; il++) {
+                                wl.mtp_extra_homes[il] = sr.alloc.layer_device(il, n_all);
+                            }
+                        }
                         wl.mtp_extra_per_depth_us = std::max(0.0, extra);
                         wl.mtp_rollback_us        = vr.t_rollback_us;
                         changed = true;

@@ -270,7 +270,7 @@ fit_advisor_probe::fit_advisor_probe(const common_params & params) :
 // the device of the output layer as the loader picks it (an -old output= entry, else the last device the layer split
 // gives layers to), -1 for the CPU
 static int output_device(const fit_advisor_candidate & cand, const std::vector<ggml_backend_dev_t> & devs) {
-    if (cand.n_gpu_layers == 0 || devs.empty()) {
+    if (devs.empty()) {
         return -1;
     }
     for (const auto & item : string_split<std::string>(cand.layer_devices, ',')) {
@@ -285,6 +285,9 @@ static int output_device(const fit_advisor_candidate & cand, const std::vector<g
                 return (int) id;
             }
         }
+        return -1;
+    }
+    if (cand.n_gpu_layers == 0) {
         return -1;
     }
     for (size_t id = std::min(cand.tensor_split.size(), devs.size()); id > 0; id--) {

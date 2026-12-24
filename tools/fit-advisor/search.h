@@ -2,12 +2,8 @@
 
 // search over allocations
 //
-// a memory model is built from a few probes up front (context per layer, the compute of a card that runs layers or
-// only holds stores, the copies a card holds for offloaded weights, scratch). then for every key (layer partition,
-// ubatch, slots, drafting) the placement of every movable group and the draft block is solved exactly as a
-// mixed-integer program for the modelled request time, the full cost model prices the solution, and the best key
-// wins. the partition is refined around it, the solution polished under the full cost model, and the chosen
-// allocation is the one probed through the real loader, re-solved if the probe finds a card over its margin.
+// a memory model is built from a few probes up front (context per layer, compute of layer-running and store-only cards, prompt offload copy slots, scratch).
+// for every key (ubatch, slots, drafting) a mixed-integer program places every layer's home and every movable tensor group jointly, then finalists are polished and probed through the real loader.
 
 #include "allocation.h"
 #include "cost.h"
@@ -23,11 +19,9 @@ struct fit_advisor_search_options {
     uint32_t max_slots  = 1;     // from the workload's concurrency
     int8_t base_flash_attn    = -1;   // the user's -fa
     bool   base_no_kv_offload = false;
-    // layouts that keep layers whole win ties: every tensor group placed away from its layer's card adds this fraction
-    // of the request time to the score, so it decides only between layouts the model cannot tell apart
+    // tie-break towards contiguous, whole-layer layouts: each -old range and away tensor group adds this fraction of request time
     double layout_bias = 5e-4;
-    uint32_t n_finalists = 3;    // keys (best per ubatch, slots and drafting) that go through polish and the real probe
-    std::vector<std::vector<uint32_t>> extra_partitions; // layers per device to seed from besides the generated ones (the fitter's split)
+    uint32_t n_finalists = 3;    // keys (ubatch, slots, drafting) that go through polish and the real probe
 };
 
 struct fit_advisor_search_result {

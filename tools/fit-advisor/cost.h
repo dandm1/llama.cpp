@@ -66,8 +66,7 @@ struct fit_advisor_workload {
                                          // sequence or an op away from its layer's device: what a timed plain step cost
                                          // beyond the kernels and transfers the model prices (validation). a real graph
                                          // loses far more to a split than the link's latency: a crossing measured ~1 ms
-    std::vector<uint32_t> mtp_extra_partition;  // the layer partition the per-depth extras were timed on: they hold
-                                                // for keys with that partition; other keys get the per-depth scalar
+    std::vector<int> mtp_extra_homes; // per-layer home devices (0..n_layer_all) the per-depth extras were timed on; other placements use the scalar
     std::vector<double> mtp_extra_by_depth_us; // [depth] -> the extra for that depth where it was timed, in place of
                                                // depth * mtp_extra_per_depth_us (the growth is not linear in the rows:
                                                // CPU kernels take an odd row count on a slower path)
@@ -134,6 +133,9 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
 
 // the device's measured weight-streaming rate (best matmul type), bytes/s; 0 without measurements
 double fit_advisor_device_rate(const fit_advisor_cost_device & d);
+
+// the device's measured KV-cache attention rate for the given flash-attention setting, bytes/s; 0 without measurements
+double fit_advisor_device_attn_rate(const fit_advisor_device_measurements * m, int8_t flash_attn);
 
 // seconds per weight byte at a batch size, interpolated on the measured curve
 double fit_advisor_s_per_byte(const fit_advisor_matmul_rate & r, uint32_t batch);

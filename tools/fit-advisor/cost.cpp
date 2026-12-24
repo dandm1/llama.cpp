@@ -67,6 +67,21 @@ double fit_advisor_device_rate(const fit_advisor_cost_device & d) {
     return best;
 }
 
+double fit_advisor_device_attn_rate(const fit_advisor_device_measurements * m, int8_t flash_attn) {
+    if (!m) {
+        return 0;
+    }
+    double fa = 0, nofa = 0;
+    for (const auto & [key, r] : m->attn) {
+        fa   = std::max(fa,   r.supported_fa   ? r.kv_bytes_per_s_fa   : 0.0);
+        nofa = std::max(nofa, r.supported_nofa ? r.kv_bytes_per_s_nofa : 0.0);
+    }
+    if (flash_attn == 0) {
+        return nofa > 0 ? nofa : fa;
+    }
+    return fa > 0 ? fa : nofa;
+}
+
 double fit_advisor_s_per_byte(const fit_advisor_matmul_rate & r, uint32_t batch) {
     if (!r.supported || r.s_per_byte_b1 <= 0) {
         return 0;
@@ -422,26 +437,13 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             : sel == SEL_ALL ? 1.0
             : sel == SEL_MTP ? dft_share
             : 1.0 - dft_share;
-        // the attention path: flash attention when the allocation asks for it or leaves it to llama.cpp (which enables
-        // it wherever the backend supports it), the explicit path when it is off or unsupported on the device
-        auto attn_rate = [&](const fit_advisor_device_measurements * m) {
-            double fa = 0, nofa = 0;
-            for (const auto & [key, r] : m->attn) {
-                fa   = std::max(fa,   r.supported_fa   ? r.kv_bytes_per_s_fa   : 0.0);
-                nofa = std::max(nofa, r.supported_nofa ? r.kv_bytes_per_s_nofa : 0.0);
-            }
-            if (alloc.flash_attn == 0) {
-                return nofa > 0 ? nofa : fa;
-            }
-            return fa > 0 ? fa : nofa;
-        };
         for (size_t d = 0; d < proj.devices.size() && d < devices.size(); d++) {
             const auto & pd = proj.devices[d];
             const auto * m  = devices[d].meas;
             if (!m || pd.context == 0) {
                 continue;
             }
-            const double rate = attn_rate(m);
+            const double rate = fit_advisor_device_attn_rate(m, alloc.flash_attn);
             if (rate > 0) {
                 attn += attn_share * pd.context * fill_frac * ((double) batch_gen / alloc.n_slots) / rate * 1e6;
             }
@@ -449,7 +451,7 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         {
             const auto * m = devices.back().meas;
             if (m && proj.host.context > 0) {
-                const double rate = attn_rate(m);
+                const double rate = fit_advisor_device_attn_rate(m, alloc.flash_attn);
                 if (rate > 0) {
                     attn += attn_share * proj.host.context * fill_frac * ((double) batch_gen / alloc.n_slots) / rate * 1e6;
                 }
@@ -482,10 +484,17 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         auto hop_us = [&](int from, int to) -> double {
             return fit_advisor_hop_us(inv, devices, pairs, from, to, batch);
         };
-        int prev = alloc.layer_device(0, n_layer_all);
-        for (uint32_t il = 1; il <= n_layer_all; il++) {
+        const bool separate_draft = inv.draft_component() >= 0;
+        int prev = -2;
+        for (uint32_t il = 0; il <= n_layer_all; il++) {
+            const bool runs = il < n_layer_all
+                ? layer_selected((int32_t) il, sel)
+                : (sel != SEL_MTP || !separate_draft || inv.draft_borrows_head());
+            if (!runs) {
+                continue;
+            }
             const int d = alloc.layer_device(il, n_layer_all);
-            if (d != prev) {
+            if (prev != -2 && d != prev) {
                 boundary += hop_us(prev, d) + wl.split_extra_us; // a crossing is a scheduler split like an excursion
                 n_splits_last++;
             }
@@ -575,8 +584,14 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             // the timed verification extras describe the validated partition's rows (how much of them streams from the
             // CPU, where the odd-row dip bites); another partition is priced on the kernel curves alone and, if it
             // wins, is validated in its own right by the next round
-            const bool same_partition = wl.mtp_extra_partition.empty() || wl.mtp_extra_partition == alloc.layers_per_device;
-            const double extra = !same_partition ? 0.0
+            bool same_homes = wl.mtp_extra_homes.empty();
+            if (!same_homes && wl.mtp_extra_homes.size() == (size_t) n_layer_all + 1) {
+                same_homes = true;
+                for (uint32_t il = 0; il <= n_layer_all && same_homes; il++) {
+                    same_homes = wl.mtp_extra_homes[il] == alloc.layer_device(il, n_layer_all);
+                }
+            }
+            const double extra = !same_homes ? 0.0
                 : depth > 0 && depth < wl.mtp_extra_by_depth_us.size() && wl.mtp_extra_by_depth_us[depth] != 0
                 ? wl.mtp_extra_by_depth_us[depth] : depth * wl.mtp_extra_per_depth_us;
             const double t_step = std::max(1.0, sw + sa + so + sb + t_follow + t_draft + extra

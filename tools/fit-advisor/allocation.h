@@ -2,10 +2,8 @@
 
 // an explicit allocation of a model to devices: the unit the search works on
 //
-//   - layers are assigned as the loader can express them with -ngl and -ts: a leading block on the CPU,
-//     then one contiguous block per device in the model's device order; the output layer follows the last
-//     device that holds layers. this decides where each layer's KV cache and compute live.
-//   - every weight tensor can be placed on any device independently with -ot, which is where the freedom is.
+//   - layers can sit on any device or the CPU: -ngl and -ts set a contiguous baseline in the model's device order, and -old re-homes any layer (and its KV cache, recurrent state and pinned ops) away from that baseline.
+//   - every weight tensor can be placed on any device independently with -ot.
 //
 // an allocation is turned into loader arguments by to_candidate(), and verify() checks through a no_alloc
 // load that the loader put every tensor where the allocation said.
@@ -52,6 +50,9 @@ struct fit_advisor_allocation {
 
     // this allocation with layer il re-homed to dev: tensors of the layer that sat on the old home move with it
     fit_advisor_allocation with_layer_home(const fit_advisor_inventory & inv, uint32_t il, int dev) const;
+
+    // set every layer's home from homes (indexed up to at least n_layer_all), choosing the canonical -ngl / -ts baseline that leaves the fewest layers for -old
+    fit_advisor_allocation with_layer_homes(const fit_advisor_inventory & inv, size_t n_devices, const std::vector<int> & homes) const;
 
     int32_t n_gpu_layers() const;
 

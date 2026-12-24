@@ -39,6 +39,71 @@ fit_advisor_allocation fit_advisor_allocation::with_layer_home(const fit_advisor
     return a;
 }
 
+fit_advisor_allocation fit_advisor_allocation::with_layer_homes(const fit_advisor_inventory & inv, size_t n_devices, const std::vector<int> & homes) const {
+    fit_advisor_allocation a = *this;
+    const uint32_t n_layer_all = inv.n_layer + inv.n_layer_nextn;
+    const uint32_t n_main      = n_layer_all + 1;
+    if (homes.size() < n_main) {
+        return a;
+    }
+    std::vector<int> old_homes(homes.size(), DEV_CPU);
+    for (size_t il = 0; il < homes.size(); il++) {
+        old_homes[il] = layer_device((uint32_t) il, n_layer_all);
+    }
+
+    if (n_devices == 0) {
+        a.layers_per_device.clear();
+    } else {
+        // non-decreasing baseline over {-1, 0, ..., n_devices - 1} matching as many layers of 0..n_layer_all as possible
+        const size_t n_states = n_devices + 1;
+        std::vector<int>    dp(n_main * n_states, 0);
+        std::vector<size_t> prev(n_main * n_states, 0);
+        for (size_t si = 0; si < n_states; si++) {
+            dp[si] = homes[0] == (int) si - 1 ? 1 : 0;
+        }
+        for (uint32_t il = 1; il < n_main; il++) {
+            size_t best_prev = 0;
+            for (size_t si = 0; si < n_states; si++) {
+                if (dp[(il - 1) * n_states + si] > dp[(il - 1) * n_states + best_prev]) {
+                    best_prev = si;
+                }
+                dp[il * n_states + si]   = dp[(il - 1) * n_states + best_prev] + (homes[il] == (int) si - 1 ? 1 : 0);
+                prev[il * n_states + si] = best_prev;
+            }
+        }
+        size_t cur = 0;
+        for (size_t si = 1; si < n_states; si++) {
+            if (dp[(n_main - 1) * n_states + si] > dp[(n_main - 1) * n_states + cur]) {
+                cur = si;
+            }
+        }
+        a.layers_per_device.assign(n_devices, 0);
+        for (int64_t il = (int64_t) n_main - 1; il >= 0; il--) {
+            if (cur > 0) {
+                a.layers_per_device[cur - 1]++;
+            }
+            cur = prev[(size_t) il * n_states + cur];
+        }
+    }
+
+    a.layer_home.clear();
+    for (size_t il = 0; il < homes.size(); il++) {
+        if (homes[il] != a.layer_device_natural((uint32_t) il, n_layer_all)) {
+            a.layer_home[(uint32_t) il] = homes[il];
+        }
+    }
+    for (size_t i = 0; i < inv.tensors.size() && i < a.tensor_device.size(); i++) {
+        if (inv.tensors[i].kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+            continue;
+        }
+        const uint32_t hl = inv.home_layer(i);
+        if (hl < homes.size() && a.tensor_device[i] == old_homes[hl]) {
+            a.tensor_device[i] = homes[hl];
+        }
+    }
+    return a;
+}
+
 int fit_advisor_allocation::layer_device_natural(uint32_t il, uint32_t n_layer_all) const {
     // the layers of a draft model of another architecture sit after the output layer's slot and start on its device
     il = std::min(il, n_layer_all);
@@ -148,12 +213,29 @@ fit_advisor_candidate fit_advisor_allocation::to_candidate(const fit_advisor_inv
         c.draft_device = d == DEV_CPU ? std::string("CPU") : device_bufts.at(d);
     }
 
-    // -old for the layers with an explicit home
-    for (const auto & [il, dev] : layer_home) {
+    // -old for the layers with an explicit home, consecutive layers on the same device grouped into a range
+    for (auto it = layer_home.begin(); it != layer_home.end(); ) {
+        const uint32_t il  = it->first;
+        const int      dev = it->second;
         if (separate_draft && inv.is_draft_layer(il)) {
+            ++it;
             continue;
         }
-        c.layer_devices += (c.layer_devices.empty() ? "" : ",") + (il == n_layer_all ? std::string("output") : std::to_string(il)) + "=" + (dev == DEV_CPU ? std::string("CPU") : device_bufts.at(dev));
+        const std::string dname = dev == DEV_CPU ? std::string("CPU") : device_bufts.at(dev);
+        if (il == n_layer_all) {
+            c.layer_devices += (c.layer_devices.empty() ? "" : ",") + std::string("output=") + dname;
+            ++it;
+            continue;
+        }
+        uint32_t last = il;
+        ++it;
+        while (it != layer_home.end() && it->first == last + 1 && it->first < n_layer_all &&
+               !(separate_draft && inv.is_draft_layer(it->first)) && it->second == dev) {
+            last = it->first;
+            ++it;
+        }
+        const std::string range = il == last ? std::to_string(il) : std::to_string(il) + "-" + std::to_string(last);
+        c.layer_devices += (c.layer_devices.empty() ? "" : ",") + range + "=" + dname;
     }
 
     for (size_t ci = 0; ci < per_comp.size(); ci++) {
