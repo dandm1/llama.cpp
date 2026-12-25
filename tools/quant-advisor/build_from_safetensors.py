@@ -226,11 +226,6 @@ def main() -> int:
         arch = get_model_architecture(hparams, ModelType.TEXT)
         model_class = get_model_class(arch, mmproj=False)
 
-        if args.no_merge_shared and hasattr(model_class, "_SHARED_INPUT_MERGES"):
-            class _UnmergedModel(model_class):  # type: ignore[valid-type, misc]
-                _SHARED_INPUT_MERGES = ()
-            model_class = _UnmergedModel
-
         model = model_class(
             dir_model=args.model_dir,
             ftype=gguf.LlamaFileType.MOSTLY_BF16,
@@ -241,6 +236,8 @@ def main() -> int:
             dry_run=args.dry_run,
             hparams=hparams,
         )
+        if args.no_merge_shared and hasattr(model, "_SHARED_INPUT_MERGES"):
+            model._SHARED_INPUT_MERGES = ()
         model.set_vocab()
         model.set_gguf_parameters()
         model.prepare_tensors()

@@ -48,11 +48,6 @@ def load_lazy_model(dir_model: Path, no_merge_shared: bool) -> dict[str, Any]:
         arch = get_model_architecture(hparams, ModelType.TEXT)
         model_class = get_model_class(arch, mmproj=False)
 
-        if no_merge_shared and hasattr(model_class, "_SHARED_INPUT_MERGES"):
-            class _UnmergedModel(model_class):  # type: ignore[valid-type, misc]
-                _SHARED_INPUT_MERGES = ()
-            model_class = _UnmergedModel
-
         model = model_class(
             dir_model=dir_model,
             ftype=gguf.LlamaFileType.ALL_F32,
@@ -63,6 +58,8 @@ def load_lazy_model(dir_model: Path, no_merge_shared: bool) -> dict[str, Any]:
             dry_run=True,
             hparams=hparams,
         )
+        if no_merge_shared and hasattr(model, "_SHARED_INPUT_MERGES"):
+            model._SHARED_INPUT_MERGES = ()
         model.prepare_tensors()
 
         lazy_map: dict[str, Any] = {}
