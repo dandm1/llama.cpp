@@ -355,6 +355,10 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--trust-iters" && i + 1 < argc)   { opts.max_trust_iters     = std::stoi(argv[++i]); }
         else if (a == "--trust-radius" && i + 1 < argc)  { opts.initial_trust_radius = std::stoi(argv[++i]); }
         else if (a == "--swap-polish" && i + 1 < argc)   { opts.max_swap_polish     = std::stoi(argv[++i]); }
+        else if (a == "--corpus-weight" && i + 1 < argc) { opts.solve_opts.corpus_weights = parse_weights(argv[++i]); }
+        else if (a == "--ladder" && i + 1 < argc)        { opts.solve_opts.ladder = quant_advisor_parse_ladder(argv[++i]); }
+        else if (a == "--min-gen-tps" && i + 1 < argc)   { opts.solve_opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.solve_opts.min_gen_tps = std::stod(argv[++i]); }
+        else if (a == "--solve-ctx" && i + 1 < argc)     { opts.solve_opts.n_ctx = (uint32_t) std::stoul(argv[++i]); }
         else if (a == "--python" && i + 1 < argc)        { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")               { opts.source_opts.no_merge_shared = true; }
     }
