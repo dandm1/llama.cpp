@@ -192,6 +192,7 @@ def main() -> int:
     parser.add_argument("--imatrix", type=Path, default=None)
     parser.add_argument("--ggml-lib", type=Path, default=None)
     parser.add_argument("--no-merge-shared", action="store_true")
+    parser.add_argument("--default-type", type=str, default="q6_K", help="fallback type for 2D/3D weights not in recipe")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -248,6 +249,9 @@ def main() -> int:
         for shard in model.gguf_writer.tensors:
             for name, ti in shard.items():
                 req = tensor_types.get(name)
+                if req is None and args.default_type and len(ti.shape) >= 2 and name.endswith(".weight"):
+                    if not any(k in name for k in ("_norm", "ssm_conv1d", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm")):
+                        req = args.default_type
                 if req is not None:
                     qtype_id, qenum = resolve_gguf_qtype(req)
                     ne0 = int(ti.shape[-1])

@@ -545,41 +545,50 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         anchor = &out.anchors.back();
     }
 
-    // Tier-0: CPU imatrix-weighted MSE for every non-pinned group x ladder type
-    LOG_INF("%s: computing Tier-0 CPU imatrix-MSE across %zu groups x %zu quant types\n",
-        __func__, inv.groups.size(), ladder.size());
-    for (const auto & g : inv.groups) {
-        if (g.pinned) {
-            continue;
-        }
-        for (const ggml_type q : ladder) {
-            double total_mse   = 0.0;
-            size_t total_bytes = 0;
+    // Tier-0: CPU imatrix-weighted MSE for every non-pinned group x ladder type (single read per tensor!)
+    if (!opts.skip_mse) {
+        LOG_INF("%s: computing Tier-0 CPU imatrix-MSE across %zu groups x %zu quant types\n",
+            __func__, inv.groups.size(), ladder.size());
+        size_t g_done = 0;
+        for (const auto & g : inv.groups) {
+            if (g.pinned) {
+                continue;
+            }
+            std::vector<double> total_mse(ladder.size(), 0.0);
+            std::vector<size_t> total_bytes(ladder.size(), 0);
             size_t total_elems = 0;
             for (const size_t ti : g.tensor_indices) {
                 const auto & td = inv.tensors[ti];
                 if (!td.quantizable) {
-                    total_bytes += quant_advisor_tensor_nbytes(td.ne, td.fixed_type);
+                    const size_t fb = quant_advisor_tensor_nbytes(td.ne, td.fixed_type);
+                    for (size_t k = 0; k < ladder.size(); ++k) {
+                        total_bytes[k] += fb;
+                    }
                     continue;
                 }
-                double mse = 0.0;
-                size_t qb  = 0;
+                std::vector<double> mses;
+                std::vector<size_t> qbs;
                 std::vector<float> imp = has_imat ? blended.importance_for(td.name) : std::vector<float>{};
-                if (!src_idx.compute_imatrix_mse(td.name, q, imp, mse, qb, err, opts.n_threads)) {
+                if (!src_idx.compute_imatrix_mse_multi(td.name, ladder, imp, mses, qbs, err, opts.n_threads)) {
                     return false;
                 }
                 const size_t ne = (size_t) td.n_elements();
-                total_mse   += mse * (double) ne;
                 total_elems += ne;
-                total_bytes += qb;
+                for (size_t k = 0; k < ladder.size(); ++k) {
+                    total_mse[k]   += mses[k] * (double) ne;
+                    total_bytes[k] += qbs[k];
+                }
             }
-            quant_advisor_probe_entry pe;
-            pe.group_id    = g.id;
-            pe.type        = q;
-            pe.bytes       = total_bytes;
-            pe.imatrix_mse = total_elems > 0 ? total_mse / (double) total_elems : 0.0;
-            pe.kld_probed  = false;
-            anchor->upsert(pe);
+            for (size_t k = 0; k < ladder.size(); ++k) {
+                quant_advisor_probe_entry pe;
+                pe.group_id    = g.id;
+                pe.type        = ladder[k];
+                pe.bytes       = total_bytes[k];
+                pe.imatrix_mse = total_elems > 0 ? total_mse[k] / (double) total_elems : 0.0;
+                pe.kld_probed  = false;
+                anchor->upsert(pe);
+            }
+            LOG_INF("%s:   [MSE %2zu/%zu] %-18s done\n", __func__, ++g_done, inv.groups.size(), g.id.c_str());
         }
     }
 

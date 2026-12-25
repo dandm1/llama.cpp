@@ -92,6 +92,7 @@ struct quant_advisor_profile_options {
     bool    probe_kv      = true;
     int32_t kv_eval_ctx   = 4096;
     bool    mse_only      = false; // Tier-0 CPU imatrix-MSE only (fast dry run, zero inference)
+    bool    skip_mse      = false; // skip Tier-0 MSE and run direct GPU KLD probing only
     quant_advisor_source_options source_opts;
 };
 

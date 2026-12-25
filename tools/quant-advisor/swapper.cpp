@@ -534,6 +534,111 @@ bool quant_advisor_source_index::compute_imatrix_mse(const std::string & name,
     return true;
 }
 
+bool quant_advisor_source_index::compute_imatrix_mse_multi(const std::string & name,
+                                                           const std::vector<ggml_type> & types,
+                                                           const std::vector<float> & importance,
+                                                           std::vector<double> & mse_out,
+                                                           std::vector<size_t> & qbytes_out,
+                                                           std::string & err,
+                                                           int n_threads) const {
+    const auto * st = find(name);
+    if (!st) {
+        err = "source tensor not found: " + name;
+        return false;
+    }
+
+    const size_t n_types = types.size();
+    mse_out.assign(n_types, 0.0);
+    qbytes_out.assign(n_types, 0);
+
+    const int64_t n_per_row       = st->ne[0];
+    const int64_t rows_per_expert = st->ne[1];
+    const int64_t n_rows          = st->ne[1] * st->ne[2] * st->ne[3];
+
+    std::vector<ggml_type> effs(n_types);
+    std::vector<size_t>    q_row_bytes(n_types);
+    for (size_t k = 0; k < n_types; ++k) {
+        effs[k]        = quant_advisor_effective_type(st->ne, true, st->type, types[k]);
+        q_row_bytes[k] = ggml_row_size(effs[k], n_per_row);
+        qbytes_out[k]  = q_row_bytes[k] * (size_t) n_rows;
+    }
+
+    const float * imat_ptr = nullptr;
+    if (!importance.empty() && importance.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) {
+        imat_ptr = importance.data();
+    }
+
+    const int nt = n_threads > 0 ? n_threads : std::max(1, (int) std::thread::hardware_concurrency() - 1);
+    constexpr size_t slice_bytes   = 32ull * 1024 * 1024;
+    constexpr int64_t rows_per_job = 64;
+    const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
+
+    std::vector<float>   f32_orig;
+    std::vector<float>   f32_deq;
+    std::vector<uint8_t> q_buf;
+
+    std::vector<double> weighted_err(n_types, 0.0);
+    double weight_sum = 0.0;
+
+    for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+        const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+        const int64_t ne = nr * n_per_row;
+        if (!read_rows_f32(name, row0, nr, f32_orig, err)) {
+            return false;
+        }
+
+        // Accumulate weight_sum once for this slice
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t global_r = row0 + r;
+            const float * im = imat_ptr ? imat_ptr + (global_r / rows_per_expert) * n_per_row : nullptr;
+            if (im) {
+                for (int64_t c = 0; c < n_per_row; ++c) {
+                    weight_sum += (double) std::max(0.0f, im[c]);
+                }
+            } else {
+                weight_sum += (double) n_per_row;
+            }
+        }
+
+        std::vector<std::pair<int64_t, int64_t>> jobs;
+        for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
+            jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
+        }
+
+        for (size_t k = 0; k < n_types; ++k) {
+            q_buf.resize(q_row_bytes[k] * (size_t) nr);
+            parallel_for_range((int) jobs.size(), nt, [&](int j) {
+                const int64_t r0 = jobs[j].first;
+                const int64_t r1 = jobs[j].second;
+                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
+                ggml_quantize_chunk(effs[k], f32_orig.data(), q_buf.data(), (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
+            });
+
+            f32_deq.resize((size_t) ne);
+            dequantize_to_f32(effs[k], q_buf.data(), f32_deq.data(), ne);
+
+            double err_k = 0.0;
+            for (int64_t r = 0; r < nr; ++r) {
+                const int64_t global_r = row0 + r;
+                const float * im = imat_ptr ? imat_ptr + (global_r / rows_per_expert) * n_per_row : nullptr;
+                const float * a  = f32_orig.data() + r * n_per_row;
+                const float * b  = f32_deq.data()  + r * n_per_row;
+                for (int64_t c = 0; c < n_per_row; ++c) {
+                    const double d = (double) a[c] - (double) b[c];
+                    const double w = im ? (double) std::max(0.0f, im[c]) : 1.0;
+                    err_k += w * d * d;
+                }
+            }
+            weighted_err[k] += err_k;
+        }
+    }
+
+    for (size_t k = 0; k < n_types; ++k) {
+        mse_out[k] = weight_sum > 0.0 ? weighted_err[k] / weight_sum : 0.0;
+    }
+    return true;
+}
+
 quant_advisor_swap_guard::~quant_advisor_swap_guard() {
     std::string ignore_err;
     restore(ignore_err);

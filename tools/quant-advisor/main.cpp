@@ -202,6 +202,7 @@ int cmd_profile(int argc, char ** argv) {
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
         else if (a == "--no-kv-probe")                 { opts.probe_kv         = false; }
         else if (a == "--mse-only")                    { opts.mse_only         = true; }
+        else if (a == "--skip-mse")                    { opts.skip_mse         = true; }
         else if (a == "--python" && i + 1 < argc)      { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")             { opts.source_opts.no_merge_shared = true; }
     }

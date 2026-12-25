@@ -68,6 +68,15 @@ struct quant_advisor_source_index {
                              size_t & qbytes_out,
                              std::string & err,
                              int n_threads = 0) const;
+
+    // Fast single-read Tier-0 MSE: reads tensor `name` once and evaluates all `types` in one pass.
+    bool compute_imatrix_mse_multi(const std::string & name,
+                                   const std::vector<ggml_type> & types,
+                                   const std::vector<float> & importance,
+                                   std::vector<double> & mse_out,
+                                   std::vector<size_t> & qbytes_out,
+                                   std::string & err,
+                                   int n_threads = 0) const;
 };
 
 // Saved state for one swapped ggml_tensor copy so it can be restored cleanly

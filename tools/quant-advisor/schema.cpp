@@ -208,8 +208,17 @@ std::string quant_advisor_classify_role(const std::string & name, fit_advisor_te
     if (name.find("ffn_gate_inp") != std::string::npos || name.find("exp_probs_b") != std::string::npos) {
         return "router";
     }
-    if (name.find("_norm") != std::string::npos || name.find(".bias") != std::string::npos) {
+    if (name.find("_norm") != std::string::npos || name.find(".bias") != std::string::npos ||
+        name.find("ssm_a") != std::string::npos || name.find("ssm_dt") != std::string::npos ||
+        name.find("ssm_conv1d") != std::string::npos || name.find("enorm") != std::string::npos ||
+        name.find("hnorm") != std::string::npos) {
         return "norm";
+    }
+    if (name.find("ssm_out") != std::string::npos) {
+        return "attn_o";
+    }
+    if (name.find("eh_proj") != std::string::npos) {
+        return "ffn_gu";
     }
     if (kind == FIT_ADVISOR_TENSOR_ATTN) {
         if (name.find("attn_output") != std::string::npos || name.find("attn_o") != std::string::npos) {
