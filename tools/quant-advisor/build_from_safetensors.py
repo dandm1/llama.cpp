@@ -138,7 +138,7 @@ class StreamingQuantizedTensor:
     def tofile(self, fout: Any) -> None:
         arr = self.src_lazy
         if hasattr(arr, "to_eager"):
-            arr = arr.to_eager()
+            arr = type(arr).to_eager(arr)
         if isinstance(arr, torch.Tensor):
             f32 = arr.detach().to(torch.float32).cpu().numpy()
         else:

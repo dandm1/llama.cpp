@@ -72,7 +72,7 @@ def load_lazy_model(dir_model: Path, no_merge_shared: bool) -> dict[str, Any]:
 def materialize_f32(ti: Any) -> np.ndarray:
     arr = ti.tensor
     if hasattr(arr, "to_eager"):
-        arr = arr.to_eager()
+        arr = type(arr).to_eager(arr)
     if isinstance(arr, torch.Tensor):
         arr = arr.detach().to(torch.float32).cpu().numpy()
     else:
