@@ -202,6 +202,8 @@ int cmd_profile(int argc, char ** argv) {
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
         else if (a == "--no-kv-probe")                 { opts.probe_kv         = false; }
         else if (a == "--mse-only")                    { opts.mse_only         = true; }
+        else if (a == "--python" && i + 1 < argc)      { opts.source_opts.python_bin = argv[++i]; }
+        else if (a == "--no-merge-shared")             { opts.source_opts.no_merge_shared = true; }
     }
     if (opts.work_model_path.empty()) {
         opts.work_model_path = opts.source_gguf_path;
@@ -352,6 +354,8 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--trust-iters" && i + 1 < argc)   { opts.max_trust_iters     = std::stoi(argv[++i]); }
         else if (a == "--trust-radius" && i + 1 < argc)  { opts.initial_trust_radius = std::stoi(argv[++i]); }
         else if (a == "--swap-polish" && i + 1 < argc)   { opts.max_swap_polish     = std::stoi(argv[++i]); }
+        else if (a == "--python" && i + 1 < argc)        { opts.source_opts.python_bin = argv[++i]; }
+        else if (a == "--no-merge-shared")               { opts.source_opts.no_merge_shared = true; }
     }
     if (!imat_spec.empty()) {
         opts.imatrix_sources = quant_advisor_parse_imatrix_spec(imat_spec);
@@ -384,6 +388,8 @@ int cmd_build(int argc, char ** argv) {
         else if (a == "--quantize-bin" && i + 1 < argc)   { opts.quantize_bin     = argv[++i]; }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
         else if (a == "--dry-run")                        { opts.dry_run          = true; }
+        else if (a == "--python" && i + 1 < argc)         { opts.source_opts.python_bin = argv[++i]; }
+        else if (a == "--no-merge-shared")                { opts.source_opts.no_merge_shared = true; }
     }
     std::string cmd_out, err;
     if (!quant_advisor_build(opts, cmd_out, err)) {

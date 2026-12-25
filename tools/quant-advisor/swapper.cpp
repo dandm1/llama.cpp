@@ -4,11 +4,24 @@
 #include "llama-ext.h"
 #include "log.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
+
+#ifndef _WIN32
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+using json = nlohmann::json;
 
 namespace {
 
@@ -67,7 +80,7 @@ void convert_from_f32(ggml_type dst_type, const float * src, uint8_t * dst, int6
     }
 }
 
-bool read_tensor_rows(std::ifstream & fin, const quant_advisor_source_tensor & st, int64_t row0, int64_t nr, std::vector<uint8_t> & buf) {
+bool read_gguf_raw_rows(std::ifstream & fin, const quant_advisor_source_tensor & st, int64_t row0, int64_t nr, std::vector<uint8_t> & buf) {
     const size_t row_bytes = ggml_row_size(st.type, st.ne[0]);
     buf.resize((size_t) nr * row_bytes);
     fin.seekg((std::streamoff) (st.data_offset + (size_t) row0 * row_bytes));
@@ -82,17 +95,251 @@ void recompute_strides(ggml_tensor * t, ggml_type new_type) {
     t->nb[3] = t->nb[2] * (size_t) t->ne[2];
 }
 
+#ifndef _WIN32
+bool write_all(int fd, const void * data, size_t n) {
+    const uint8_t * p = (const uint8_t *) data;
+    while (n > 0) {
+        const ssize_t w = ::write(fd, p, n);
+        if (w <= 0) { return false; }
+        p += w;
+        n -= (size_t) w;
+    }
+    return true;
+}
+
+bool read_all(int fd, void * data, size_t n) {
+    uint8_t * p = (uint8_t *) data;
+    while (n > 0) {
+        const ssize_t r = ::read(fd, p, n);
+        if (r <= 0) { return false; }
+        p += r;
+        n -= (size_t) r;
+    }
+    return true;
+}
+
+bool read_line(int fd, std::string & out) {
+    out.clear();
+    char c = 0;
+    while (true) {
+        const ssize_t r = ::read(fd, &c, 1);
+        if (r <= 0) { return !out.empty(); }
+        if (c == '\n') { return true; }
+        out.push_back(c);
+    }
+}
+#endif
+
 } // namespace
 
-bool quant_advisor_source_index::open(const std::string & first_gguf_path, std::string & err) {
-    tensors.clear();
+std::string quant_advisor_detect_python(const std::string & explicit_bin) {
+    if (!explicit_bin.empty()) {
+        return explicit_bin;
+    }
+    if (const char * env = std::getenv("QUANT_ADVISOR_PYTHON"); env && env[0] != '\0') {
+        return env;
+    }
+    if (const char * home = std::getenv("HOME"); home && home[0] != '\0') {
+        const std::vector<std::string> candidates = {
+            std::string(home) + "/miniconda3/envs/vllm/bin/python",
+            std::string(home) + "/miniconda3/envs/llamacpp/bin/python",
+            std::string(home) + "/anaconda3/envs/vllm/bin/python",
+        };
+        for (const auto & c : candidates) {
+            if (std::filesystem::exists(c)) {
+                return c;
+            }
+        }
+    }
+    return "python3";
+}
 
+std::string quant_advisor_detect_repo_root(const std::string & explicit_root) {
+    auto is_repo = [](const std::filesystem::path & p) {
+        return std::filesystem::is_directory(p / "conversion") &&
+               std::filesystem::is_regular_file(p / "tools" / "quant-advisor" / "safetensors_provider.py");
+    };
+    if (!explicit_root.empty() && is_repo(explicit_root)) {
+        return explicit_root;
+    }
+    if (const char * env = std::getenv("QUANT_ADVISOR_REPO"); env && env[0] != '\0' && is_repo(env)) {
+        return env;
+    }
+    std::filesystem::path cur = std::filesystem::current_path();
+    for (int depth = 0; depth < 6; ++depth) {
+        if (is_repo(cur)) {
+            return cur.string();
+        }
+        if (!cur.has_parent_path() || cur.parent_path() == cur) {
+            break;
+        }
+        cur = cur.parent_path();
+    }
+#ifndef _WIN32
+    char exe_buf[4096] = {};
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        std::filesystem::path ep = std::filesystem::path(exe_buf).parent_path();
+        for (int depth = 0; depth < 6; ++depth) {
+            if (is_repo(ep)) {
+                return ep.string();
+            }
+            if (!ep.has_parent_path() || ep.parent_path() == ep) {
+                break;
+            }
+            ep = ep.parent_path();
+        }
+    }
+#endif
+    return ".";
+}
+
+struct quant_advisor_source_index::bridge_proc {
+#ifndef _WIN32
+    pid_t      pid    = -1;
+    int        in_fd  = -1; // parent writes to child's stdin
+    int        out_fd = -1; // parent reads from child's stdout
+    std::mutex mu;
+#endif
+
+    ~bridge_proc() {
+        stop();
+    }
+
+    void stop() {
+#ifndef _WIN32
+        if (in_fd >= 0) {
+            const char quit[] = "QUIT\n";
+            (void) write_all(in_fd, quit, sizeof(quit) - 1);
+            ::close(in_fd);
+            in_fd = -1;
+        }
+        if (out_fd >= 0) {
+            ::close(out_fd);
+            out_fd = -1;
+        }
+        if (pid > 0) {
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+            pid = -1;
+        }
+#endif
+    }
+};
+
+quant_advisor_source_index::quant_advisor_source_index()  = default;
+quant_advisor_source_index::~quant_advisor_source_index() = default;
+
+void quant_advisor_source_index::close() {
+    tensors.clear();
+    is_safetensors = false;
+    if (bridge) {
+        bridge->stop();
+        bridge.reset();
+    }
+}
+
+bool quant_advisor_source_index::open(const std::string & path, std::string & err, const quant_advisor_source_options & opts) {
+    close();
+
+    if (std::filesystem::is_directory(path)) {
+#ifdef _WIN32
+        err = "safetensors bridge is currently implemented for POSIX platforms";
+        return false;
+#else
+        const std::string repo = quant_advisor_detect_repo_root(opts.repo_root);
+        const std::string script = (std::filesystem::path(repo) / "tools" / "quant-advisor" / "safetensors_provider.py").string();
+        if (!std::filesystem::is_regular_file(script)) {
+            err = "cannot locate safetensors_provider.py at " + script + " (set QUANT_ADVISOR_REPO)";
+            return false;
+        }
+        const std::string py = quant_advisor_detect_python(opts.python_bin);
+
+        int to_child[2]   = { -1, -1 };
+        int from_child[2] = { -1, -1 };
+        if (::pipe(to_child) != 0 || ::pipe(from_child) != 0) {
+            err = "pipe() failed for safetensors bridge";
+            return false;
+        }
+
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            err = "fork() failed for safetensors bridge";
+            return false;
+        }
+        if (pid == 0) {
+            ::dup2(to_child[0], STDIN_FILENO);
+            ::dup2(from_child[1], STDOUT_FILENO);
+            ::close(to_child[0]);
+            ::close(to_child[1]);
+            ::close(from_child[0]);
+            ::close(from_child[1]);
+
+            std::vector<const char *> argv;
+            argv.push_back(py.c_str());
+            argv.push_back(script.c_str());
+            argv.push_back("--model-dir");
+            argv.push_back(path.c_str());
+            argv.push_back("--repo-root");
+            argv.push_back(repo.c_str());
+            if (opts.no_merge_shared) {
+                argv.push_back("--no-merge-shared");
+            }
+            argv.push_back(nullptr);
+            ::execvp(py.c_str(), const_cast<char * const *>(argv.data()));
+            _exit(127);
+        }
+
+        ::close(to_child[0]);
+        ::close(from_child[1]);
+
+        bridge = std::make_unique<bridge_proc>();
+        bridge->pid    = pid;
+        bridge->in_fd  = to_child[1];
+        bridge->out_fd = from_child[0];
+        is_safetensors = true;
+
+        const char cmd[] = "LIST\n";
+        std::string line;
+        if (!write_all(bridge->in_fd, cmd, sizeof(cmd) - 1) || !read_line(bridge->out_fd, line)) {
+            err = "safetensors_provider.py failed to start or respond to LIST (python=" + py + ")";
+            close();
+            return false;
+        }
+
+        try {
+            const json arr = json::parse(line);
+            for (const auto & e : arr) {
+                quant_advisor_source_tensor st;
+                st.path        = path;
+                st.type        = GGML_TYPE_F32;
+                st.from_bridge = true;
+                const auto & ne = e.at("ne");
+                for (int d = 0; d < 4; ++d) {
+                    st.ne[d] = ne[d].get<int64_t>();
+                }
+                st.nbytes = (size_t) (st.ne[0] * st.ne[1] * st.ne[2] * st.ne[3]) * sizeof(float);
+                tensors[e.at("name").get<std::string>()] = std::move(st);
+            }
+        } catch (const std::exception & ex) {
+            err = std::string("failed to parse safetensors_provider LIST: ") + ex.what();
+            close();
+            return false;
+        }
+
+        LOG_INF("%s: indexed %zu lazy tensors directly from safetensors dir %s (zero BF16 GGUF copy)\n",
+            __func__, tensors.size(), path.c_str());
+        return true;
+#endif
+    }
+
+    // Standard single or split GGUF source
     std::vector<std::string> paths;
     {
         const gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
-        gguf_context * ctx = gguf_init_from_file(first_gguf_path.c_str(), gp);
+        gguf_context * ctx = gguf_init_from_file(path.c_str(), gp);
         if (!ctx) {
-            err = "failed to open source GGUF: " + first_gguf_path;
+            err = "failed to open source GGUF: " + path;
             return false;
         }
         const int64_t split_key = gguf_find_key(ctx, "split.count");
@@ -102,15 +349,15 @@ bool quant_advisor_source_index::open(const std::string & first_gguf_path, std::
         gguf_free(ctx);
 
         if (n_split <= 1) {
-            paths.push_back(first_gguf_path);
+            paths.push_back(path);
         } else {
-            std::vector<char> prefix(first_gguf_path.size() + 1);
-            if (!llama_split_prefix(prefix.data(), prefix.size(), first_gguf_path.c_str(), 0, n_split)) {
-                err = first_gguf_path + " is not shard 0 of " + std::to_string(n_split);
+            std::vector<char> prefix(path.size() + 1);
+            if (!llama_split_prefix(prefix.data(), prefix.size(), path.c_str(), 0, n_split)) {
+                err = path + " is not shard 0 of " + std::to_string(n_split);
                 return false;
             }
             for (int i = 0; i < n_split; ++i) {
-                std::vector<char> p(first_gguf_path.size() + 64);
+                std::vector<char> p(path.size() + 64);
                 llama_split_path(p.data(), p.size(), prefix.data(), i, n_split);
                 paths.emplace_back(p.data());
             }
@@ -139,6 +386,7 @@ bool quant_advisor_source_index::open(const std::string & first_gguf_path, std::
             st.data_offset = base_off + gguf_get_tensor_offset(gctx, ti);
             st.nbytes      = ggml_nbytes(mt);
             st.type        = mt->type;
+            st.from_bridge = false;
             for (int d = 0; d < 4; ++d) {
                 st.ne[d] = mt->ne[d];
             }
@@ -155,6 +403,57 @@ bool quant_advisor_source_index::open(const std::string & first_gguf_path, std::
 const quant_advisor_source_tensor * quant_advisor_source_index::find(const std::string & name) const {
     const auto it = tensors.find(name);
     return it == tensors.end() ? nullptr : &it->second;
+}
+
+bool quant_advisor_source_index::read_rows_f32(const std::string & name, int64_t row0, int64_t nr, std::vector<float> & f32_out, std::string & err) const {
+    const auto * st = find(name);
+    if (!st) {
+        err = "source tensor not found: " + name;
+        return false;
+    }
+    const int64_t ne = nr * st->ne[0];
+    f32_out.resize((size_t) ne);
+
+    if (st->from_bridge) {
+#ifdef _WIN32
+        err = "safetensors bridge unsupported on Windows";
+        return false;
+#else
+        if (!bridge || bridge->in_fd < 0 || bridge->out_fd < 0) {
+            err = "safetensors bridge is not open";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(bridge->mu);
+        const std::string req = "GET " + name + " " + std::to_string(row0) + " " + std::to_string(nr) + "\n";
+        uint64_t nbytes = 0;
+        if (!write_all(bridge->in_fd, req.data(), req.size()) || !read_all(bridge->out_fd, &nbytes, sizeof(nbytes))) {
+            err = "safetensors bridge I/O error reading " + name;
+            return false;
+        }
+        if (nbytes != (size_t) ne * sizeof(float)) {
+            err = "safetensors bridge returned " + std::to_string(nbytes) + " bytes for " + name + " (expected " + std::to_string((size_t) ne * sizeof(float)) + ")";
+            return false;
+        }
+        if (!read_all(bridge->out_fd, f32_out.data(), (size_t) nbytes)) {
+            err = "safetensors bridge truncated payload for " + name;
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    std::ifstream fin(st->path, std::ios::binary);
+    if (!fin) {
+        err = "cannot open source shard: " + st->path;
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    if (!read_gguf_raw_rows(fin, *st, row0, nr, raw)) {
+        err = "failed reading rows of " + name + " from " + st->path;
+        return false;
+    }
+    dequantize_to_f32(st->type, raw.data(), f32_out.data(), ne);
+    return true;
 }
 
 bool quant_advisor_source_index::compute_imatrix_mse(const std::string & name,
@@ -182,18 +481,11 @@ bool quant_advisor_source_index::compute_imatrix_mse(const std::string & name,
         imat_ptr = importance.data();
     }
 
-    std::ifstream fin(st->path, std::ios::binary);
-    if (!fin) {
-        err = "failed to open source shard: " + st->path;
-        return false;
-    }
-
     const int nt = n_threads > 0 ? n_threads : std::max(1, (int) std::thread::hardware_concurrency() - 1);
-    constexpr size_t slice_bytes = 32ull * 1024 * 1024;
+    constexpr size_t slice_bytes   = 32ull * 1024 * 1024;
     constexpr int64_t rows_per_job = 64;
-    const int64_t rows_per_slice = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
+    const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
 
-    std::vector<uint8_t> src_buf;
     std::vector<float>   f32_orig;
     std::vector<float>   f32_deq;
     std::vector<uint8_t> q_buf;
@@ -204,12 +496,9 @@ bool quant_advisor_source_index::compute_imatrix_mse(const std::string & name,
     for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
         const int64_t nr = std::min(rows_per_slice, n_rows - row0);
         const int64_t ne = nr * n_per_row;
-        if (!read_tensor_rows(fin, *st, row0, nr, src_buf)) {
-            err = "failed to read rows of " + name;
+        if (!read_rows_f32(name, row0, nr, f32_orig, err)) {
             return false;
         }
-        f32_orig.resize((size_t) ne);
-        dequantize_to_f32(st->type, src_buf.data(), f32_orig.data(), ne);
 
         q_buf.resize(q_row_bytes * (size_t) nr);
         std::vector<std::pair<int64_t, int64_t>> jobs;
@@ -288,32 +577,19 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
         std::vector<float> imp = imat ? imat->importance_for(name) : std::vector<float>{};
         const float * imat_ptr = (!imp.empty() && imp.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) ? imp.data() : nullptr;
 
-        std::ifstream fin(st->path, std::ios::binary);
-        if (!fin) {
-            err = "swapper: cannot open source shard: " + st->path;
-            restore(err);
-            return false;
-        }
-
-        // Quantize from source into quantized_all one row-slice at a time
         std::vector<uint8_t> quantized_all(q_total_bytes);
         constexpr size_t slice_bytes   = 64ull * 1024 * 1024;
         constexpr int64_t rows_per_job = 64;
         const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
 
-        std::vector<uint8_t> src_buf;
-        std::vector<float>   f32_buf;
+        std::vector<float> f32_buf;
 
         for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
             const int64_t nr = std::min(rows_per_slice, n_rows - row0);
-            const int64_t ne = nr * n_per_row;
-            if (!read_tensor_rows(fin, *st, row0, nr, src_buf)) {
-                err = "swapper: failed reading rows of " + name;
+            if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
                 restore(err);
                 return false;
             }
-            f32_buf.resize((size_t) ne);
-            dequantize_to_f32(st->type, src_buf.data(), f32_buf.data(), ne);
 
             std::vector<std::pair<int64_t, int64_t>> jobs;
             for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
@@ -329,11 +605,10 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
             });
         }
 
-        // Apply to every loaded copy of this tensor (handles tied embeddings / multi-copy tensors)
         for (ggml_tensor * t : copies) {
             const bool loaded_is_float = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
-            if (loaded_is_float && st->type == t->type) {
-                // Path A: fake-quantize in-place (zero type change, zero buffer realloc, zero ctx rebuild!)
+            if (loaded_is_float && !st->from_bridge && st->type == t->type) {
+                // Path A: fake-quantize in-place on BF16/F16 GGUF
                 const size_t dst_row_bytes = ggml_row_size(t->type, n_per_row);
                 std::vector<uint8_t> staged;
                 const bool use_staged = !ggml_backend_buffer_is_host(t->buffer);
@@ -364,7 +639,7 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
                 sv.src_name = name;
                 saved.push_back(std::move(sv));
             } else {
-                // Path B: standalone backend buffer swap (handles quantized working models like 290 GB GLM-5.2)
+                // Path B: standalone backend buffer swap (handles quantized working models & safetensors sources!)
                 quant_advisor_saved_tensor sv;
                 sv.tensor      = t;
                 sv.in_place    = false;
@@ -417,7 +692,7 @@ bool quant_advisor_swap_guard::restore(std::string & err) {
         if (sv.in_place) {
             if (source) {
                 const auto * st = source->find(sv.src_name);
-                if (st) {
+                if (st && !st->from_bridge) {
                     std::ifstream fin(st->path, std::ios::binary);
                     if (fin) {
                         const int64_t n_rows     = st->ne[1] * st->ne[2] * st->ne[3];
@@ -426,7 +701,7 @@ bool quant_advisor_swap_guard::restore(std::string & err) {
                         std::vector<uint8_t> buf;
                         for (int64_t r0 = 0; r0 < n_rows; r0 += slice_rows) {
                             const int64_t nr = std::min(slice_rows, n_rows - r0);
-                            if (read_tensor_rows(fin, *st, r0, nr, buf)) {
+                            if (read_gguf_raw_rows(fin, *st, r0, nr, buf)) {
                                 ggml_backend_tensor_set(sv.tensor, buf.data(), (size_t) r0 * row_bytes, buf.size());
                             } else {
                                 err    = "swapper: failed restoring " + sv.src_name;

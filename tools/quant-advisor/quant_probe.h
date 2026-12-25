@@ -60,7 +60,8 @@ struct quant_advisor_eval_session {
               int32_t n_batch,
               int32_t n_gpu_layers,
               int     n_threads_in,
-              std::string & err);
+              std::string & err,
+              const quant_advisor_source_options & source_opts = {});
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -91,6 +92,7 @@ struct quant_advisor_profile_options {
     bool    probe_kv      = true;
     int32_t kv_eval_ctx   = 4096;
     bool    mse_only      = false; // Tier-0 CPU imatrix-MSE only (fast dry run, zero inference)
+    quant_advisor_source_options source_opts;
 };
 
 bool quant_advisor_profile(const quant_advisor_profile_options & opts,

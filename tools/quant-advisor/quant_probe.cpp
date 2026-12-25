@@ -308,7 +308,8 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       int32_t n_batch,
                                       int32_t n_gpu_layers,
                                       int     n_threads_in,
-                                      std::string & err) {
+                                      std::string & err,
+                                      const quant_advisor_source_options & source_opts) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -318,7 +319,7 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
     n_threads = n_threads_in > 0 ? n_threads_in : std::max(1, (int) std::thread::hardware_concurrency() - 1);
 
     if (!source_gguf_path.empty()) {
-        if (!source.open(source_gguf_path, err)) {
+        if (!source.open(source_gguf_path, err, source_opts)) {
             return false;
         }
     }
@@ -519,7 +520,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     const std::vector<ggml_type> ladder = opts.ladder.empty() ? quant_advisor_default_ladder() : opts.ladder;
 
     quant_advisor_source_index src_idx;
-    if (!src_idx.open(opts.source_gguf_path, err)) {
+    if (!src_idx.open(opts.source_gguf_path, err, opts.source_opts)) {
         return false;
     }
 
@@ -590,10 +591,11 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     }
 
     // Tier-1: Real multi-corpus KLD probing via in-memory hot-swap around the loaded anchor model
+    src_idx.close(); // release bridge before opening eval_session's own bridge
     quant_advisor_eval_session sess;
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
-                   opts.n_gpu_layers, opts.n_threads, err)) {
+                   opts.n_gpu_layers, opts.n_threads, err, opts.source_opts)) {
         return false;
     }
 

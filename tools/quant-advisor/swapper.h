@@ -1,13 +1,12 @@
 #pragma once
 
-// On-demand source GGUF reader, Tier-0 CPU imatrix-MSE scorer, and dual-mode in-memory tensor hot-swapper:
-//   - Path A (in-place fake-quant): when loaded tensors are F32/F16/BF16, quantizes -> dequantizes back to
-//     loaded type and writes into the existing buffer (zero context rebuild, zero core patches).
-//   - Path B (standalone buffer swap): when loaded tensors are already quantized (e.g. ~290 GB GLM-5.2 base),
-//     allocates a standalone ggml_backend_buffer_t on the same buft, swaps {type, nb[], data, buffer},
-//     and restores cleanly afterward.
-// Supports swapping an arbitrary batch of tensors simultaneously (for coupled blocks, Trust-Region steps,
-// and whole-model recipe verification) with ZERO temporary candidate GGUF files on disk.
+// On-demand source tensor reader (supports BOTH GGUF files and Hugging Face safetensors directories!),
+// Tier-0 CPU imatrix-MSE scorer, and dual-mode in-memory tensor hot-swapper:
+//   - GGUF source: direct C++ split-GGUF row reader (F32/F16/BF16/Q8_0).
+//   - Safetensors directory source: persistent lazy bridge to llama.cpp's conversion/ (safetensors_provider.py),
+//     zero intermediate BF16 GGUF written to disk, exact architecture transforms.
+//   - Path A (in-place fake-quant): when loaded tensors are F32/F16/BF16.
+//   - Path B (standalone buffer swap): when loaded tensors are already quantized (e.g. Q8_K_XL or ~290 GB base).
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -17,6 +16,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,17 +26,41 @@ struct quant_advisor_source_tensor {
     size_t      nbytes      = 0;
     ggml_type   type        = GGML_TYPE_F32;
     int64_t     ne[4]       = { 1, 1, 1, 1 };
+    bool        from_bridge = false;
 };
 
-// Indexes a single or split source GGUF (BF16/F16/F32/Q8_0) without loading weights into RAM.
-struct quant_advisor_source_index {
-    std::map<std::string, quant_advisor_source_tensor> tensors;
+struct quant_advisor_source_options {
+    std::string python_bin;            // empty = auto-detect (QUANT_ADVISOR_PYTHON / vllm / llamacpp / python3)
+    std::string repo_root;             // empty = auto-detect llama.cpp repo containing conversion/
+    bool        no_merge_shared = false;
+};
 
-    bool open(const std::string & first_gguf_path, std::string & err);
+// Locate Python interpreter and llama.cpp repo root (shared by swapper & build)
+std::string quant_advisor_detect_python(const std::string & explicit_bin);
+std::string quant_advisor_detect_repo_root(const std::string & explicit_root);
+
+// Indexes a single/split GGUF OR a Hugging Face safetensors directory without loading all weights into RAM.
+struct quant_advisor_source_index {
+    struct bridge_proc;
+
+    std::map<std::string, quant_advisor_source_tensor> tensors;
+    bool                                               is_safetensors = false;
+    std::unique_ptr<bridge_proc>                       bridge;
+
+    quant_advisor_source_index();
+    ~quant_advisor_source_index();
+    quant_advisor_source_index(const quant_advisor_source_index &) = delete;
+    quant_advisor_source_index & operator=(const quant_advisor_source_index &) = delete;
+
+    bool open(const std::string & path, std::string & err, const quant_advisor_source_options & opts = {});
+    void close();
+
     const quant_advisor_source_tensor * find(const std::string & name) const;
 
-    // Tier-0 CPU heuristic: compute imatrix-weighted quantization MSE for tensor `name` at `target_type`
-    // streaming row slices off disk (zero model forward passes, tiny RAM footprint).
+    // Read rows [row0, row0 + nr) of tensor `name` as contiguous FP32 (works identically for GGUF & safetensors).
+    bool read_rows_f32(const std::string & name, int64_t row0, int64_t nr, std::vector<float> & f32_out, std::string & err) const;
+
+    // Tier-0 CPU heuristic: compute imatrix-weighted quantization MSE for tensor `name` at `target_type`.
     bool compute_imatrix_mse(const std::string & name,
                              ggml_type target_type,
                              const std::vector<float> & importance,
@@ -60,9 +84,9 @@ struct quant_advisor_saved_tensor {
 };
 
 struct quant_advisor_swap_guard {
-    const quant_advisor_source_index *     source = nullptr;
+    const quant_advisor_source_index *      source = nullptr;
     std::vector<quant_advisor_saved_tensor> saved;
-    bool                                   types_changed = false; // true if Path B changed any tensor->type
+    bool                                    types_changed = false;
 
     quant_advisor_swap_guard() = default;
     ~quant_advisor_swap_guard();
@@ -70,8 +94,6 @@ struct quant_advisor_swap_guard {
     quant_advisor_swap_guard(const quant_advisor_swap_guard &) = delete;
     quant_advisor_swap_guard & operator=(const quant_advisor_swap_guard &) = delete;
 
-    // Swap a set of (tensor_name -> target_type) onto the loaded model simultaneously.
-    // Returns true on success; call restore() (or let destructor run) to revert all tensors.
     bool apply(const llama_model * model,
                const quant_advisor_source_index & src,
                const quant_advisor_blended_imatrix * imat,

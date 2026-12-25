@@ -36,6 +36,7 @@ struct quant_advisor_verify_options {
     int     initial_trust_radius = 8;   // max group changes K per step
     double  min_accept_rho       = 0.5; // minimum actual/predicted improvement ratio
     int     max_swap_polish      = 8;   // budget-neutral paired whole-model swaps to attempt
+    quant_advisor_source_options source_opts;
 };
 
 struct quant_advisor_verify_result {
@@ -53,12 +54,13 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
 
 struct quant_advisor_build_options {
     std::string recipe_path;
-    std::string source_gguf_path;
+    std::string source_gguf_path; // GGUF file OR Hugging Face safetensors directory!
     std::string imatrix_path;     // optional blended .imatrix GGUF
     std::string output_gguf_path;
     std::string quantize_bin = "llama-quantize";
     int         n_threads    = 0;
     bool        dry_run      = false;
+    quant_advisor_source_options source_opts;
 };
 
 bool quant_advisor_build(const quant_advisor_build_options & opts, std::string & cmd_out, std::string & err);

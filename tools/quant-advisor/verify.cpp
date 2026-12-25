@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 
 namespace {
@@ -71,7 +72,7 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
     quant_advisor_eval_session sess;
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
-                   opts.n_gpu_layers, opts.n_threads, res.error)) {
+                   opts.n_gpu_layers, opts.n_threads, res.error, opts.source_opts)) {
         return res;
     }
 
@@ -234,6 +235,43 @@ bool quant_advisor_build(const quant_advisor_build_options & opts, std::string &
     if (opts.source_gguf_path.empty() || opts.output_gguf_path.empty()) {
         err = "source_gguf_path and output_gguf_path are required";
         return false;
+    }
+
+    if (std::filesystem::is_directory(opts.source_gguf_path)) {
+        // Direct streaming safetensors -> custom quantized GGUF (zero intermediate BF16 GGUF!)
+        const std::string repo   = quant_advisor_detect_repo_root(opts.source_opts.repo_root);
+        const std::string script = (std::filesystem::path(repo) / "tools" / "quant-advisor" / "build_from_safetensors.py").string();
+        if (!std::filesystem::is_regular_file(script)) {
+            err = "cannot locate build_from_safetensors.py at " + script;
+            return false;
+        }
+        const std::string py = quant_advisor_detect_python(opts.source_opts.python_bin);
+        std::ostringstream cmd;
+        cmd << shell_quote(py) << " " << shell_quote(script)
+            << " --model-dir " << shell_quote(opts.source_gguf_path)
+            << " --repo-root " << shell_quote(repo)
+            << " --recipe "    << shell_quote(opts.recipe_path)
+            << " --out "       << shell_quote(opts.output_gguf_path);
+        if (!opts.imatrix_path.empty()) {
+            cmd << " --imatrix " << shell_quote(opts.imatrix_path);
+        }
+        if (opts.source_opts.no_merge_shared) {
+            cmd << " --no-merge-shared";
+        }
+        if (opts.dry_run) {
+            cmd << " --dry-run";
+        }
+        cmd_out = cmd.str();
+        if (opts.dry_run) {
+            return true;
+        }
+        LOG_INF("%s: streaming custom GGUF directly from safetensors dir %s\n", __func__, opts.source_gguf_path.c_str());
+        const int rc = std::system(cmd_out.c_str());
+        if (rc != 0) {
+            err = "build_from_safetensors.py exited with status " + std::to_string(rc);
+            return false;
+        }
+        return true;
     }
 
     std::ostringstream cmd;
