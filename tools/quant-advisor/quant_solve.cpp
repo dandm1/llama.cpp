@@ -1,0 +1,796 @@
+#include "quant_solve.h"
+
+#include "Highs.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <set>
+#include <sstream>
+
+namespace {
+
+constexpr int64_t MB = 1024ll * 1024ll;
+
+// Analytical KV cache bytes per trunk layer for (n_ctx, type_k, type_v)
+int64_t kv_bytes_per_layer(const quant_advisor_inventory & inv, uint32_t n_ctx, ggml_type tk, ggml_type tv) {
+    const uint32_t hdk = inv.head_size > 0 ? inv.head_size : 128;
+    const uint32_t hdv = inv.head_size_v > 0 ? inv.head_size_v : hdk;
+    const uint32_t nkv = inv.is_mla ? 1u : std::max(1u, inv.n_head_kv);
+    const size_t k_row = ggml_row_size(tk, (int64_t) hdk * nkv);
+    const size_t v_row = ggml_row_size(tv, (int64_t) hdv * nkv);
+    return (int64_t) ((k_row + v_row) * (size_t) n_ctx);
+}
+
+// Compute seconds per weight byte from a device's matmul or moe rate table at batch b
+double rate_s_per_byte(const fit_advisor_device_measurements * meas,
+                       const quant_advisor_inventory & inv,
+                       fit_advisor_tensor_kind kind,
+                       ggml_type type,
+                       uint32_t batch) {
+    if (!meas) {
+        return 1e-10; // ~10 GB/s fallback
+    }
+    const uint32_t b = std::max(1u, batch);
+    if (kind == FIT_ADVISOR_TENSOR_FFN_EXPS && inv.is_moe()) {
+        const fit_advisor_moe_rate * mr = meas->find_moe(type, (int) inv.n_expert, (int) inv.n_expert_used,
+                                                         (int64_t) inv.n_embd, (int64_t) inv.n_ff_exp);
+        if (mr && mr->supported && !mr->points.empty()) {
+            // linear interpolation on per-token stack time
+            auto it = mr->points.lower_bound((int) b);
+            double spb_ubatch = 0.0;
+            if (it == mr->points.end()) {
+                spb_ubatch = mr->points.rbegin()->second * ((double) b / (double) mr->points.rbegin()->first);
+            } else if (it == mr->points.begin() || it->first == (int) b) {
+                spb_ubatch = it->second;
+            } else {
+                auto prev = std::prev(it);
+                const double t = (double) ((int) b - prev->first) / (double) (it->first - prev->first);
+                spb_ubatch = prev->second + t * (it->second - prev->second);
+            }
+            return spb_ubatch / (double) b;
+        }
+    }
+
+    const auto it = meas->matmul.find(ggml_type_name(type));
+    if (it != meas->matmul.end() && it->second.supported && it->second.bytes_per_s > 0.0) {
+        const double spb = fit_advisor_s_per_byte(it->second, b);
+        if (kind == FIT_ADVISOR_TENSOR_FFN_EXPS && inv.is_moe()) {
+            const double active = inv.n_expert > 0 ? (double) inv.n_expert_used / (double) inv.n_expert : 1.0;
+            // For prompt batches, expected distinct experts touched scales towards coverage (~0.6 at large batch)
+            const double touched = b <= 1 ? active : std::min(0.65, 1.0 - std::pow(1.0 - active, (double) b));
+            return spb * touched / (double) b;
+        }
+        return spb;
+    }
+
+    // Fallback to device's best measured bandwidth
+    double best_bw = 0.0;
+    for (const auto & [k, r] : meas->matmul) {
+        if (r.supported && r.bytes_per_s > best_bw) {
+            best_bw = r.bytes_per_s;
+        }
+    }
+    const double bw = best_bw > 0.0 ? best_bw : 50e9;
+    const double active = (kind == FIT_ADVISOR_TENSOR_FFN_EXPS && inv.is_moe())
+        ? (double) inv.n_expert_used / (double) inv.n_expert
+        : 1.0;
+    return active / (bw * (double) b);
+}
+
+// Microseconds per request for group `g` quantized to `q` sitting on device `dev_idx`
+double group_request_us(const quant_advisor_inventory & inv,
+                        const quant_advisor_group_desc & g,
+                        ggml_type q,
+                        size_t g_bytes,
+                        const fit_advisor_device_measurements * meas,
+                        const fit_advisor_workload & wl,
+                        uint32_t gen_batch,
+                        uint32_t n_gen_steps) {
+    // Account for Loop Transformer execution multiplicity (exec_count = 2 for shared Loop layers)
+    double avg_exec = 1.0;
+    if (g.layer_begin >= 0 && g.layer_end > g.layer_begin && !inv.layer_exec_count.empty()) {
+        double sum_e = 0.0;
+        int cnt = 0;
+        for (int32_t il = g.layer_begin; il < g.layer_end && (size_t) il < inv.layer_exec_count.size(); ++il) {
+            sum_e += (double) std::max(1u, inv.layer_exec_count[(size_t) il]);
+            ++cnt;
+        }
+        if (cnt > 0) {
+            avg_exec = sum_e / (double) cnt;
+        }
+    }
+
+    const uint32_t n_pp_ubatches = std::max(1u, (wl.prompt_tokens + wl.n_ubatch - 1) / std::max(1u, wl.n_ubatch));
+    const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, gen_batch);
+    const double spb_pp = rate_s_per_byte(meas, inv, g.kind, q, wl.n_ubatch);
+
+    const double tg_step_us = (double) g_bytes * spb_tg * (double) gen_batch * 1e6 * avg_exec;
+    const double pp_us      = (double) g_bytes * spb_pp * (double) wl.n_ubatch * 1e6 * (double) n_pp_ubatches * avg_exec;
+
+    return pp_us + tg_step_us * (double) n_gen_steps;
+}
+
+double group_gen_step_us(const quant_advisor_inventory & inv,
+                         const quant_advisor_group_desc & g,
+                         ggml_type q,
+                         size_t g_bytes,
+                         const fit_advisor_device_measurements * meas,
+                         uint32_t gen_batch) {
+    double avg_exec = 1.0;
+    if (g.layer_begin >= 0 && g.layer_end > g.layer_begin && !inv.layer_exec_count.empty()) {
+        double sum_e = 0.0;
+        int cnt = 0;
+        for (int32_t il = g.layer_begin; il < g.layer_end && (size_t) il < inv.layer_exec_count.size(); ++il) {
+            sum_e += (double) std::max(1u, inv.layer_exec_count[(size_t) il]);
+            ++cnt;
+        }
+        if (cnt > 0) {
+            avg_exec = sum_e / (double) cnt;
+        }
+    }
+    const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, gen_batch);
+    return (double) g_bytes * spb_tg * (double) gen_batch * 1e6 * avg_exec;
+}
+
+// Quality cost lookup for (group, type) from anchor (falls back to scaled MSE or monotone bpw estimate)
+struct group_quality_cost {
+    double mean_kld  = 0.0;
+    double p95_kld   = 0.0;
+    double top1_drop = 0.0;
+};
+
+group_quality_cost lookup_group_quality(const quant_advisor_anchor * anchor,
+                                        const quant_advisor_group_desc & g,
+                                        ggml_type q,
+                                        const std::map<std::string, double> & corpus_weights) {
+    group_quality_cost out;
+    if (g.pinned) {
+        return out;
+    }
+    if (anchor) {
+        const auto * pe = anchor->find(g.id, q);
+        if (pe && pe->kld_probed) {
+            const auto cm = pe->delta.weighted(corpus_weights);
+            out.mean_kld  = cm.mean_kld;
+            out.p95_kld   = cm.p95_kld;
+            out.top1_drop = cm.top1_drop;
+            return out;
+        }
+        if (pe && pe->imatrix_mse > 0.0) {
+            // Tier-0 fallback if KLD was not probed for this pair
+            out.mean_kld  = pe->imatrix_mse;
+            out.p95_kld   = pe->imatrix_mse * 3.0;
+            out.top1_drop = std::min(1.0, std::sqrt(pe->imatrix_mse) * 0.2);
+            return out;
+        }
+    }
+    // Conservative monotonic fallback based on effective bits per weight
+    const double bpw = 8.0 * (double) ggml_type_size(q) / (double) std::max<int64_t>(1, ggml_blck_size(q));
+    const double pen = std::max(0.0, std::pow(2.0, 5.0 - bpw) * 1e-4);
+    out.mean_kld  = pen;
+    out.p95_kld   = pen * 3.0;
+    out.top1_drop = pen * 2.0;
+    return out;
+}
+
+// Build canonical -old and -ot strings + llama-quantize command
+std::string build_quantize_cmd(const quant_advisor_recipe & r, const quant_advisor_solve_options & opts) {
+    std::ostringstream ss;
+    ss << "llama-quantize --allow-requantize";
+    if (!opts.imatrix_hint.empty()) {
+        ss << " --imatrix " << opts.imatrix_hint;
+    }
+    // Emit per-tensor overrides (sorted deterministically)
+    for (const auto & [tname, ttype] : r.tensor_types) {
+        ss << " --tensor-type " << tname << "=" << ttype;
+    }
+    ss << " " << opts.source_gguf_hint << " " << opts.output_gguf_hint << " Q4_K_M";
+    return ss.str();
+}
+
+std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor_solve_options & opts) {
+    std::ostringstream ss;
+    ss << "[" << (r.model_name.empty() ? "model" : r.model_name) << "-" << r.target_host << "]\n";
+    ss << "model = " << opts.output_gguf_hint << "\n";
+    ss << "ctx-size = " << r.n_ctx << "\n";
+    ss << "parallel = " << r.n_slots << "\n";
+    ss << "ubatch-size = " << r.n_ubatch << "\n";
+    ss << "cache-type-k = " << ggml_type_name(r.kv_type_k) << "\n";
+    ss << "cache-type-v = " << ggml_type_name(r.kv_type_v) << "\n";
+    ss << "flash-attn = " << (r.flash_attn ? "on" : "off") << "\n";
+    if (r.use_mtp && r.mtp_draft_n > 0) {
+        ss << "spec-type = draft-mtp\n";
+        ss << "draft-max = " << r.mtp_draft_n << "\n";
+    }
+    // Emit layer-device overrides (-old)
+    if (!r.layer_homes.empty()) {
+        ss << "override-layer-device = ";
+        bool first = true;
+        for (const auto & [il, dev] : r.layer_homes) {
+            if (!first) { ss << ","; }
+            first = false;
+            ss << il << "=" << dev;
+        }
+        ss << "\n";
+    }
+    // Emit tensor overrides for groups placed away from their layer home
+    std::vector<std::string> ots;
+    for (const auto & [gid, dev] : r.group_devices) {
+        ots.push_back(gid + "=" + dev);
+    }
+    if (!ots.empty()) {
+        ss << "; group placements (" << ots.size() << " groups mapped)\n";
+    }
+    return ss.str();
+}
+
+// Inner solve for one fixed outer key (kv_type, ubatch, use_mtp)
+quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
+                                            const quant_advisor_sensitivity & sens,
+                                            const quant_advisor_hardware & hw,
+                                            const quant_advisor_solve_options & opts,
+                                            ggml_type kv_k,
+                                            ggml_type kv_v,
+                                            uint32_t ubatch,
+                                            bool use_mtp,
+                                            const quant_advisor_anchor * anchor) {
+    quant_advisor_solve_result res;
+    const size_t n_dev = hw.devices.size();
+    if (n_dev == 0) {
+        res.error = "hardware profile has no devices";
+        return res;
+    }
+
+    fit_advisor_workload wl = fit_advisor_workload::preset(opts.workload);
+    wl.n_ubatch    = ubatch;
+    wl.concurrency = std::max(1u, opts.n_slots);
+    wl.use_mtp     = use_mtp;
+
+    // Look up measured MTP acceptance from sensitivity.json if present
+    if (use_mtp && anchor) {
+        for (const auto & m : sens.mtp_entries) {
+            if (m.anchor_name == anchor->name || m.anchor_name.empty()) {
+                wl.mtp_accept = m.mtp_accept;
+                wl.mtp_decay  = m.mtp_decay;
+                break;
+            }
+        }
+    }
+    const uint32_t mtp_depth = use_mtp ? 3u : 0u;
+    const double   tok_step  = use_mtp ? wl.tokens_per_step(mtp_depth) : 1.0;
+    const uint32_t gen_batch = wl.concurrency * (1u + mtp_depth);
+    const uint32_t n_gen_steps = std::max(1u, (uint32_t) std::ceil((double) wl.gen_tokens / std::max(1.0, tok_step)));
+
+    // KV quality delta from sensitivity.json
+    quant_advisor_corpus_metrics kv_q;
+    for (const auto & ke : sens.kv_entries) {
+        if (ke.type_k == kv_k && ke.type_v == kv_v) {
+            kv_q = ke.delta.weighted(opts.corpus_weights);
+            break;
+        }
+    }
+
+    // Lookup device measurement pointers
+    std::vector<const fit_advisor_device_measurements *> dev_meas(n_dev, nullptr);
+    for (size_t d = 0; d < n_dev; ++d) {
+        const auto it = hw.measurements.devices.find(hw.devices[d].fingerprint_key);
+        if (it != hw.measurements.devices.end()) {
+            dev_meas[d] = &it->second;
+        }
+    }
+
+    const std::vector<ggml_type> ladder = opts.ladder.empty() ? quant_advisor_default_ladder() : opts.ladder;
+    const size_t n_groups = inv.groups.size();
+    const uint32_t n_layers = inv.n_layer + (use_mtp ? inv.n_layer_nextn : 0u);
+    const int64_t kv_per_layer = kv_bytes_per_layer(inv, opts.n_ctx, kv_k, kv_v);
+
+    // Precompute candidate options per group
+    struct cand_opt {
+        size_t             g_idx;
+        size_t             d_idx;
+        ggml_type          q;
+        size_t             bytes;
+        double             req_us;
+        double             gen_step_us;
+        group_quality_cost qual;
+        bool               changed_from_prev = false;
+    };
+
+    std::vector<cand_opt> vars;
+    std::vector<std::vector<int>> group_vars(n_groups);
+
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        const auto & g = inv.groups[gi];
+        // Skip draft layers if MTP disabled
+        if (!use_mtp && g.layer_begin >= (int32_t) inv.n_layer) {
+            continue;
+        }
+        std::vector<ggml_type> q_choices;
+        if (g.pinned) {
+            q_choices.push_back(g.pinned_type);
+        } else {
+            q_choices = ladder;
+        }
+        const auto prev_it = opts.prev_group_types.find(g.id);
+        for (const ggml_type q : q_choices) {
+            const size_t gb = inv.group_bytes(g, q);
+            const group_quality_cost qc = lookup_group_quality(anchor, g, q, opts.corpus_weights);
+            const bool changed = (prev_it != opts.prev_group_types.end() && prev_it->second != ggml_type_name(q));
+
+            for (size_t d = 0; d < n_dev; ++d) {
+                const int vid = (int) vars.size();
+                cand_opt co;
+                co.g_idx             = gi;
+                co.d_idx             = d;
+                co.q                 = q;
+                co.bytes             = gb;
+                co.req_us            = group_request_us(inv, g, q, gb, dev_meas[d], wl, gen_batch, n_gen_steps);
+                co.gen_step_us       = group_gen_step_us(inv, g, q, gb, dev_meas[d], gen_batch);
+                co.qual              = qc;
+                co.changed_from_prev = changed;
+                vars.push_back(co);
+                group_vars[gi].push_back(vid);
+            }
+        }
+    }
+
+    // Layer home variables: layer_var[il * n_dev + d] assigns layer il's KV cache & attention to device d
+    const int layer_var_base = (int) vars.size();
+    const int n_layer_vars   = (int) (n_layers * n_dev);
+    const int slack_p95_var  = layer_var_base + n_layer_vars;
+    const int slack_top1_var = slack_p95_var + 1;
+    const int total_vars     = slack_top1_var + 1;
+
+    // Attention KV-read time per layer on device d
+    std::vector<double> layer_kv_req_us(n_layers * n_dev, 0.0);
+    std::vector<double> layer_kv_step_us(n_layers * n_dev, 0.0);
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        const double exec_mult = (il < inv.layer_exec_count.size()) ? (double) std::max(1u, inv.layer_exec_count[il]) : 1.0;
+        for (size_t d = 0; d < n_dev; ++d) {
+            const double attn_bw = dev_meas[d] ? fit_advisor_device_attn_rate(dev_meas[d], 1) : 0.0;
+            const double bw = attn_bw > 0.0 ? attn_bw : (hw.devices[d].is_cpu ? 60e9 : 400e9);
+            // Average KV read during generation is ~50% of n_ctx (or prompt + gen/2)
+            const double avg_kv_frac = std::min(1.0, (double) (wl.prompt_tokens + wl.gen_tokens / 2) / (double) std::max(1u, opts.n_ctx));
+            const double step_us = ((double) kv_per_layer * avg_kv_frac / bw) * 1e6 * exec_mult;
+            layer_kv_step_us[il * n_dev + d] = step_us;
+            layer_kv_req_us[il * n_dev + d]  = step_us * (double) n_gen_steps;
+        }
+    }
+
+    // Build HiGHS MILP
+    Highs highs;
+    highs.setOptionValue("output_flag", false);
+    highs.setOptionValue("time_limit", opts.time_limit_s);
+
+    HighsModel model;
+    model.lp_.num_col_ = total_vars;
+    model.lp_.sense_   = ObjSense::kMinimize;
+    model.lp_.col_cost_.assign(total_vars, 0.0);
+    model.lp_.col_lower_.assign(total_vars, 0.0);
+    model.lp_.col_upper_.assign(total_vars, 1.0);
+    model.lp_.integrality_.assign(total_vars, HighsVarType::kInteger);
+
+    // Continuous non-negative soft-gate slack variables
+    model.lp_.integrality_[slack_p95_var]  = HighsVarType::kContinuous;
+    model.lp_.integrality_[slack_top1_var] = HighsVarType::kContinuous;
+    model.lp_.col_upper_[slack_p95_var]    = kHighsInf;
+    model.lp_.col_upper_[slack_top1_var]   = kHighsInf;
+
+    // Set objective coefficients by mode
+    for (int v = 0; v < (int) vars.size(); ++v) {
+        const auto & co = vars[v];
+        // Tiny latency tie-breaker (1e-9) in quality-min mode so equal-KLD choices prefer faster device/type
+        if (opts.mode == QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED) {
+            model.lp_.col_cost_[v] = co.qual.mean_kld + 1e-9 * (co.req_us * 1e-6);
+        } else if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
+            model.lp_.col_cost_[v] = co.req_us * 1e-6 + 1e-4 * co.qual.mean_kld;
+        } else {
+            model.lp_.col_cost_[v] = co.qual.mean_kld + opts.time_weight * (co.req_us * 1e-6);
+        }
+    }
+    for (int lv = 0; lv < n_layer_vars; ++lv) {
+        const int col = layer_var_base + lv;
+        if (opts.mode == QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED) {
+            model.lp_.col_cost_[col] = 1e-9 * (layer_kv_req_us[lv] * 1e-6);
+        } else if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
+            model.lp_.col_cost_[col] = layer_kv_req_us[lv] * 1e-6;
+        } else {
+            model.lp_.col_cost_[col] = opts.time_weight * (layer_kv_req_us[lv] * 1e-6);
+        }
+    }
+    // Soft-gate linear hinge penalties
+    model.lp_.col_cost_[slack_p95_var]  = opts.p95_kld_penalty;
+    model.lp_.col_cost_[slack_top1_var] = opts.top1_drop_penalty;
+
+    // Row builder helper (CSR -> CSC conversion via Highs::addRow after loading columns)
+    std::vector<double> row_lower;
+    std::vector<double> row_upper;
+    std::vector<std::vector<std::pair<int, double>>> rows;
+
+    auto add_row = [&](double lo, double hi, std::vector<std::pair<int, double>> entries) {
+        row_lower.push_back(lo);
+        row_upper.push_back(hi);
+        rows.push_back(std::move(entries));
+    };
+
+    // Constraint 1: Each active group chooses exactly one (device, quant_type)
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        if (group_vars[gi].empty()) {
+            continue;
+        }
+        std::vector<std::pair<int, double>> r;
+        r.reserve(group_vars[gi].size());
+        for (const int vid : group_vars[gi]) {
+            r.emplace_back(vid, 1.0);
+        }
+        add_row(1.0, 1.0, std::move(r));
+    }
+
+    // Constraint 2: Each layer chooses exactly one home device (for KV cache)
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        std::vector<std::pair<int, double>> r;
+        r.reserve(n_dev);
+        for (size_t d = 0; d < n_dev; ++d) {
+            r.emplace_back(layer_var_base + (int) (il * n_dev + d), 1.0);
+        }
+        add_row(1.0, 1.0, std::move(r));
+    }
+
+    // Constraint 3: Per-device memory budgets (weights + KV cache + compute headroom <= free - margin)
+    for (size_t d = 0; d < n_dev; ++d) {
+        // Reserve ~512 MiB compute buffer on GPUs, ~2 GiB on CPU
+        const int64_t compute_pad = hw.devices[d].is_cpu ? (2048ll * MB) : (512ll * MB);
+        const int64_t avail_bytes = std::max<int64_t>(0, hw.devices[d].free_memory - hw.devices[d].margin - compute_pad);
+        std::vector<std::pair<int, double>> r;
+        for (int v = 0; v < (int) vars.size(); ++v) {
+            if (vars[v].d_idx == d) {
+                r.emplace_back(v, (double) vars[v].bytes / (double) MB);
+            }
+        }
+        for (uint32_t il = 0; il < n_layers; ++il) {
+            r.emplace_back(layer_var_base + (int) (il * n_dev + d), (double) kv_per_layer / (double) MB);
+        }
+        add_row(-kHighsInf, (double) avail_bytes / (double) MB, std::move(r));
+    }
+
+    // Constraint 4: Soft-gate hinge constraints for p95_kld and top1_drop
+    const double base_kld  = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).mean_kld  : 0.0;
+    const double base_p95  = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).p95_kld   : 0.0;
+    const double base_top1 = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).top1_drop : 0.0;
+
+    if (opts.p95_kld_threshold > 0.0) {
+        std::vector<std::pair<int, double>> r;
+        for (int v = 0; v < (int) vars.size(); ++v) {
+            if (vars[v].qual.p95_kld != 0.0) {
+                r.emplace_back(v, vars[v].qual.p95_kld);
+            }
+        }
+        r.emplace_back(slack_p95_var, -1.0);
+        add_row(-kHighsInf, opts.p95_kld_threshold - base_p95 - kv_q.p95_kld, std::move(r));
+    }
+    if (opts.top1_drop_threshold > 0.0) {
+        std::vector<std::pair<int, double>> r;
+        for (int v = 0; v < (int) vars.size(); ++v) {
+            if (vars[v].qual.top1_drop != 0.0) {
+                r.emplace_back(v, vars[v].qual.top1_drop);
+            }
+        }
+        r.emplace_back(slack_top1_var, -1.0);
+        add_row(-kHighsInf, opts.top1_drop_threshold - base_top1 - kv_q.top1_drop, std::move(r));
+    }
+
+    // Constraint 5: Mode-specific speed floor or quality ceiling
+    if (opts.mode == QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED) {
+        if (opts.min_gen_tps > 0.0) {
+            const double max_step_us = (tok_step * (double) wl.concurrency / opts.min_gen_tps) * 1e6;
+            std::vector<std::pair<int, double>> r;
+            for (int v = 0; v < (int) vars.size(); ++v) {
+                r.emplace_back(v, vars[v].gen_step_us);
+            }
+            for (int lv = 0; lv < n_layer_vars; ++lv) {
+                r.emplace_back(layer_var_base + lv, layer_kv_step_us[lv]);
+            }
+            add_row(-kHighsInf, max_step_us, std::move(r));
+        }
+        if (opts.max_request_s > 0.0) {
+            std::vector<std::pair<int, double>> r;
+            for (int v = 0; v < (int) vars.size(); ++v) {
+                r.emplace_back(v, vars[v].req_us * 1e-6);
+            }
+            for (int lv = 0; lv < n_layer_vars; ++lv) {
+                r.emplace_back(layer_var_base + lv, layer_kv_req_us[lv] * 1e-6);
+            }
+            add_row(-kHighsInf, opts.max_request_s, std::move(r));
+        }
+    } else if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
+        std::vector<std::pair<int, double>> r;
+        for (int v = 0; v < (int) vars.size(); ++v) {
+            if (vars[v].qual.mean_kld != 0.0) {
+                r.emplace_back(v, vars[v].qual.mean_kld);
+            }
+        }
+        add_row(-kHighsInf, opts.max_kld - base_kld - kv_q.mean_kld, std::move(r));
+    }
+
+    // Constraint 6: Optional Trust-Region step-size cap (at most K groups may change from prev_group_types)
+    if (opts.max_group_changes > 0 && !opts.prev_group_types.empty()) {
+        std::vector<std::pair<int, double>> r;
+        for (int v = 0; v < (int) vars.size(); ++v) {
+            if (vars[v].changed_from_prev) {
+                r.emplace_back(v, 1.0);
+            }
+        }
+        if (!r.empty()) {
+            add_row(-kHighsInf, (double) opts.max_group_changes, std::move(r));
+        }
+    }
+
+    // Convert row-major constraints into HiGHS CSC matrix
+    model.lp_.num_row_ = (int) rows.size();
+    model.lp_.row_lower_ = row_lower;
+    model.lp_.row_upper_ = row_upper;
+    std::vector<std::vector<std::pair<int, double>>> cols(total_vars);
+    for (int ri = 0; ri < (int) rows.size(); ++ri) {
+        for (const auto & [ci, val] : rows[ri]) {
+            cols[ci].emplace_back(ri, val);
+        }
+    }
+    model.lp_.a_matrix_.format_  = MatrixFormat::kColwise;
+    model.lp_.a_matrix_.num_row_ = model.lp_.num_row_;
+    model.lp_.a_matrix_.num_col_ = model.lp_.num_col_;
+    model.lp_.a_matrix_.start_.clear();
+    model.lp_.a_matrix_.index_.clear();
+    model.lp_.a_matrix_.value_.clear();
+    model.lp_.a_matrix_.start_.reserve(total_vars + 1);
+    for (int ci = 0; ci < total_vars; ++ci) {
+        model.lp_.a_matrix_.start_.push_back((int) model.lp_.a_matrix_.index_.size());
+        for (const auto & [ri, val] : cols[ci]) {
+            model.lp_.a_matrix_.index_.push_back(ri);
+            model.lp_.a_matrix_.value_.push_back(val);
+        }
+    }
+    model.lp_.a_matrix_.start_.push_back((int) model.lp_.a_matrix_.index_.size());
+
+    const int64_t t0 = ggml_time_us();
+    const HighsStatus pass_status = highs.passModel(model);
+    if (pass_status == HighsStatus::kError) {
+        res.error = "HiGHS passModel failed";
+        return res;
+    }
+    const HighsStatus status = highs.run();
+    res.solve_time_s = (ggml_time_us() - t0) * 1e-6;
+
+    const HighsModelStatus mstat = highs.getModelStatus();
+    if (status == HighsStatus::kError ||
+        (mstat != HighsModelStatus::kOptimal && mstat != HighsModelStatus::kTimeLimit)) {
+        res.error = "HiGHS infeasible or failed (" + highs.modelStatusToString(mstat) + ")";
+        return res;
+    }
+
+    const auto & sol = highs.getSolution().col_value;
+    if ((int) sol.size() != total_vars) {
+        res.error = "HiGHS returned no feasible primal solution";
+        return res;
+    }
+
+    res.ok         = true;
+    res.optimal    = (mstat == HighsModelStatus::kOptimal);
+    res.slack_p95  = std::max(0.0, sol[slack_p95_var]);
+    res.slack_top1 = std::max(0.0, sol[slack_top1_var]);
+
+    auto & rec = res.recipe;
+    rec.version            = 1;
+    rec.model_name         = inv.model_name;
+    rec.target_host        = hw.hostname;
+    rec.anchor_used        = anchor ? anchor->name : "";
+    rec.imatrix_blend_hash = sens.imatrix_blend_hash;
+    rec.workload           = opts.workload;
+    rec.kv_type_k          = kv_k;
+    rec.kv_type_v          = kv_v;
+    rec.n_ctx              = opts.n_ctx;
+    rec.n_slots            = opts.n_slots;
+    rec.n_ubatch           = ubatch;
+    rec.flash_attn         = 1;
+    rec.use_mtp            = use_mtp;
+    rec.mtp_draft_n        = mtp_depth;
+    rec.mtp_accept         = wl.mtp_accept;
+    rec.mtp_decay          = wl.mtp_decay;
+
+    size_t total_bytes     = 0;
+    double total_req_us    = 0.0;
+    double total_step_us   = 0.0;
+    double pred_kld        = base_kld + kv_q.mean_kld;
+    double pred_p95        = base_p95 + kv_q.p95_kld;
+    double pred_top1       = base_top1 + kv_q.top1_drop;
+
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        for (const int vid : group_vars[gi]) {
+            if (sol[vid] > 0.5) {
+                const auto & co = vars[vid];
+                const auto & g  = inv.groups[gi];
+                rec.group_types[g.id]   = ggml_type_name(co.q);
+                rec.group_devices[g.id] = hw.devices[co.d_idx].buft;
+                total_bytes   += co.bytes;
+                total_req_us  += co.req_us;
+                total_step_us += co.gen_step_us;
+                pred_kld      += co.qual.mean_kld;
+                pred_p95      += co.qual.p95_kld;
+                pred_top1     += co.qual.top1_drop;
+                break;
+            }
+        }
+    }
+
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        for (size_t d = 0; d < n_dev; ++d) {
+            const int col = layer_var_base + (int) (il * n_dev + d);
+            if (sol[col] > 0.5) {
+                rec.layer_homes[il] = hw.devices[d].buft;
+                total_req_us  += layer_kv_req_us[il * n_dev + d];
+                total_step_us += layer_kv_step_us[il * n_dev + d];
+                break;
+            }
+        }
+    }
+
+    const int64_t total_elems = inv.total_elements();
+    rec.predicted_bytes      = total_bytes;
+    rec.predicted_bpw        = total_elems > 0 ? (8.0 * (double) total_bytes / (double) total_elems) : 0.0;
+    rec.predicted_request_us = total_req_us;
+    rec.predicted_gen_tps    = total_step_us > 0.0 ? (tok_step * (double) wl.concurrency) / (total_step_us * 1e-6) : 0.0;
+    const double pp_us       = std::max(1.0, total_req_us - total_step_us * (double) n_gen_steps);
+    rec.predicted_prompt_tps = (double) wl.prompt_tokens / (pp_us * 1e-6);
+
+    rec.predicted_metrics.mean_kld  = std::max(0.0, pred_kld);
+    rec.predicted_metrics.p95_kld   = std::max(0.0, pred_p95);
+    rec.predicted_metrics.top1_drop = std::clamp(pred_top1, 0.0, 1.0);
+
+    quant_advisor_format_recipe_outputs(inv, hw, opts, rec);
+    return res;
+}
+
+} // namespace
+
+void quant_advisor_format_recipe_outputs(const quant_advisor_inventory & inv,
+                                         const quant_advisor_hardware & hw,
+                                         const quant_advisor_solve_options & opts,
+                                         quant_advisor_recipe & recipe) {
+    (void) hw;
+    recipe.tensor_types.clear();
+    for (const auto & g : inv.groups) {
+        const auto it = recipe.group_types.find(g.id);
+        if (it == recipe.group_types.end()) {
+            continue;
+        }
+        const ggml_type req = quant_advisor_parse_type(it->second);
+        if (req == GGML_TYPE_COUNT) {
+            continue;
+        }
+        for (const size_t ti : g.tensor_indices) {
+            const auto & td = inv.tensors[ti];
+            if (!td.quantizable) {
+                continue;
+            }
+            const ggml_type eff = quant_advisor_effective_type(td.ne, td.quantizable, td.fixed_type, req);
+            recipe.tensor_types[td.name] = ggml_type_name(eff);
+        }
+    }
+    recipe.quantize_cmd = build_quantize_cmd(recipe, opts);
+    recipe.server_ini   = build_server_ini(recipe, opts);
+}
+
+quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & inv,
+                                               const quant_advisor_sensitivity & sens,
+                                               const quant_advisor_hardware & hw,
+                                               const quant_advisor_solve_options & opts) {
+    // Estimate target feasible bpw for anchor selection
+    int64_t total_usable = 0;
+    for (const auto & d : hw.devices) {
+        const int64_t pad = d.is_cpu ? (2048ll * MB) : (512ll * MB);
+        total_usable += std::max<int64_t>(0, d.free_memory - d.margin - pad);
+    }
+    const int64_t ne = std::max<int64_t>(1, inv.total_elements());
+    const double est_bpw = std::clamp(8.0 * (double) total_usable / (double) ne, 1.5, 8.5);
+
+    const quant_advisor_anchor * anchor = nullptr;
+    if (!opts.anchor_name.empty()) {
+        for (const auto & a : sens.anchors) {
+            if (a.name == opts.anchor_name) {
+                anchor = &a;
+                break;
+            }
+        }
+    }
+    if (!anchor) {
+        anchor = sens.closest_anchor(est_bpw);
+    }
+
+    quant_advisor_solve_result best;
+    double best_obj = std::numeric_limits<double>::infinity();
+
+    const std::vector<bool> mtp_choices = (opts.allow_mtp && inv.n_layer_nextn > 0)
+        ? std::vector<bool>{ false, true }
+        : std::vector<bool>{ false };
+
+    for (const auto & [tk, tv] : opts.kv_opts) {
+        for (const uint32_t ub : opts.ubatch_opts) {
+            for (const bool use_mtp : mtp_choices) {
+                auto r = solve_single_key(inv, sens, hw, opts, tk, tv, ub, use_mtp, anchor);
+                if (!r.ok) {
+                    if (best.error.empty()) {
+                        best.error = r.error;
+                    }
+                    continue;
+                }
+                const double q_score = r.recipe.predicted_metrics.mean_kld
+                    + opts.p95_kld_penalty * r.slack_p95
+                    + opts.top1_drop_penalty * r.slack_top1;
+                double obj = q_score;
+                if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
+                    obj = r.recipe.predicted_request_us * 1e-6 + 1e-3 * q_score;
+                } else if (opts.mode == QUANT_ADVISOR_MODE_WEIGHTED) {
+                    obj = q_score + opts.time_weight * (r.recipe.predicted_request_us * 1e-6);
+                }
+                if (obj < best_obj) {
+                    best_obj = obj;
+                    best     = std::move(r);
+                }
+            }
+        }
+    }
+    return best;
+}
+
+std::vector<quant_advisor_solve_result> quant_advisor_solve_pareto(const quant_advisor_inventory & inv,
+                                                                   const quant_advisor_sensitivity & sens,
+                                                                   const quant_advisor_hardware & hw,
+                                                                   const quant_advisor_solve_options & opts,
+                                                                   int n_points) {
+    std::vector<quant_advisor_solve_result> out;
+    const int n = std::max(2, n_points);
+
+    // 1. Find max-quality endpoint (unconstrained speed)
+    quant_advisor_solve_options o_qual = opts;
+    o_qual.mode          = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+    o_qual.min_gen_tps   = 0.0;
+    o_qual.max_request_s = 0.0;
+    auto r_qual = quant_advisor_solve(inv, sens, hw, o_qual);
+    if (!r_qual.ok) {
+        return out;
+    }
+
+    // 2. Find max-speed endpoint (generous KLD ceiling)
+    quant_advisor_solve_options o_fast = opts;
+    o_fast.mode    = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+    o_fast.max_kld = 1e6;
+    auto r_fast = quant_advisor_solve(inv, sens, hw, o_fast);
+
+    out.push_back(r_qual);
+    if (!r_fast.ok || r_fast.recipe.predicted_gen_tps <= r_qual.recipe.predicted_gen_tps * 1.01) {
+        return out;
+    }
+
+    const double tps_lo = r_qual.recipe.predicted_gen_tps;
+    const double tps_hi = r_fast.recipe.predicted_gen_tps;
+    std::set<std::string> seen_hashes;
+    seen_hashes.insert(r_qual.recipe.hash());
+
+    for (int i = 1; i < n - 1; ++i) {
+        const double frac = (double) i / (double) (n - 1);
+        quant_advisor_solve_options oi = opts;
+        oi.mode        = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+        oi.min_gen_tps = tps_lo + frac * (tps_hi - tps_lo);
+        auto ri = quant_advisor_solve(inv, sens, hw, oi);
+        if (ri.ok && seen_hashes.insert(ri.recipe.hash()).second) {
+            out.push_back(std::move(ri));
+        }
+    }
+
+    if (seen_hashes.insert(r_fast.recipe.hash()).second) {
+        out.push_back(std::move(r_fast));
+    }
+    return out;
+}

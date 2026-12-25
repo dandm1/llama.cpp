@@ -111,10 +111,14 @@ struct fit_advisor_device_measurements {
 
     bool has_matmul(ggml_type type) const { return matmul.count(ggml_type_name(type)) > 0; }
     bool has_matmul_curve(ggml_type type, const std::vector<int> & batches) const; // measured at every batch in the list
-    bool has_moe(ggml_type type, int n_expert, int n_expert_used, const std::vector<int> & batches) const;
+    bool has_moe(ggml_type type, int n_expert, int n_expert_used, const std::vector<int> & batches, int64_t k = 0, int64_t m = 0) const;
+    const fit_advisor_moe_rate * find_moe(ggml_type type, int n_expert, int n_expert_used, int64_t k = 0, int64_t m = 0) const;
     bool has_attn(int head_size, int head_size_v, ggml_type type_kv) const;
     fit_advisor_copy_rate copy;
 };
+
+// canonical map key for a device's MoE measurement entry (allows multiple MoE geometries to coexist in one cache)
+std::string fit_advisor_moe_key(ggml_type type, int n_expert, int n_expert_used, int64_t k, int64_t m);
 
 struct fit_advisor_measure_options {
     std::vector<ggml_type> weight_types = { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16 };

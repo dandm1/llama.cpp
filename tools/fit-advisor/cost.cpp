@@ -228,11 +228,10 @@ double tensor_us(const fit_advisor_inventory & inv, const fit_advisor_tensor & t
     if (use.is_matmul && t.kind == FIT_ADVISOR_TENSOR_FFN_EXPS) {
         // measured through mul_mat_id with this model's routing: seconds per stack byte for the whole ubatch,
         // interpolated per token in the batch, so the routed fraction and the gather/sort work are inside the number
-        const auto it = dev->meas->moe.find(ggml_type_name(t.type));
-        if (it != dev->meas->moe.end() && it->second.supported && it->second.n_expert == (int) inv.n_expert
-            && it->second.n_expert_used == (int) inv.n_expert_used && !it->second.points.empty()) {
+        const fit_advisor_moe_rate * mr = dev->meas->find_moe(t.type, (int) inv.n_expert, (int) inv.n_expert_used, (int64_t) inv.n_embd, (int64_t) inv.n_ff_exp);
+        if (mr && mr->supported && !mr->points.empty()) {
             const uint32_t b = std::max<uint32_t>(1, batch);
-            return copy_us + t.nbytes * interp_per_token(it->second.points, b) * b * 1e6;
+            return copy_us + t.nbytes * interp_per_token(mr->points, b) * b * 1e6;
         }
     }
     if (use.is_matmul) {

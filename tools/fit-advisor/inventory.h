@@ -60,10 +60,11 @@ struct fit_advisor_tensor {
 };
 
 struct fit_advisor_layer {
-    size_t attn     = 0;
-    size_t ffn      = 0;
-    size_t ffn_exps = 0;
-    size_t other    = 0;
+    size_t   attn       = 0;
+    size_t   ffn        = 0;
+    size_t   ffn_exps   = 0;
+    size_t   other      = 0;
+    uint32_t exec_count = 1; // forward-pass executions per token (>1 for shared Loop Transformer blocks)
 
     size_t total() const { return attn + ffn + ffn_exps + other; }
     size_t dense() const { return attn + ffn + other; } // everything except MoE experts

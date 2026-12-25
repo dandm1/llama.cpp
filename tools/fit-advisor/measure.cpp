@@ -448,9 +448,10 @@ fit_advisor_device_measurements fit_advisor_measure_device(ggml_backend_dev_t de
             r.k = opts.moe_k;
             r.m = opts.moe_m;
             r.bytes_total = ggml_row_size(type, r.k) * (size_t) r.m * (size_t) r.n_expert;
+            const std::string mkey = fit_advisor_moe_key(type, r.n_expert, r.n_expert_used, r.k, r.m);
             if (dev_free > 0 && r.bytes_total > dev_free / 2) {
                 LOG_WRN("%s: moe %s not measurable: the expert stack needs %zu MiB\n", __func__, ggml_type_name(type), r.bytes_total / (1024 * 1024));
-                m.moe[ggml_type_name(type)] = r;
+                m.moe[mkey] = r;
                 continue;
             }
             std::vector<int> batches = opts.batches;
@@ -486,7 +487,7 @@ fit_advisor_device_measurements fit_advisor_measure_device(ggml_backend_dev_t de
                 LOG_INF("%s:   moe %-6s tg %7.1f GB/s over the %d used experts;%s (%.1f s)\n", __func__, ggml_type_name(type),
                     touched / (r.points[1] * r.bytes_total) / 1e9, r.n_expert_used, pts.c_str(), (ggml_time_us() - t_moe0) * 1e-6);
             }
-            m.moe[ggml_type_name(type)] = r;
+            m.moe[mkey] = r;
         }
     }
 
@@ -779,16 +780,43 @@ bool fit_advisor_device_measurements::has_matmul_curve(ggml_type type, const std
     return true;
 }
 
-bool fit_advisor_device_measurements::has_moe(ggml_type type, int n_expert, int n_expert_used, const std::vector<int> & batches) const {
+std::string fit_advisor_moe_key(ggml_type type, int n_expert, int n_expert_used, int64_t k, int64_t m) {
+    return std::string(ggml_type_name(type)) + "/e" + std::to_string(n_expert) + "x" + std::to_string(n_expert_used)
+        + "_" + std::to_string(k) + "x" + std::to_string(m);
+}
+
+const fit_advisor_moe_rate * fit_advisor_device_measurements::find_moe(ggml_type type, int n_expert, int n_expert_used, int64_t k, int64_t m) const {
+    if (k > 0 && m > 0) {
+        const auto it = moe.find(fit_advisor_moe_key(type, n_expert, n_expert_used, k, m));
+        if (it != moe.end()) {
+            return &it->second;
+        }
+    }
+    const std::string prefix = std::string(ggml_type_name(type)) + "/e" + std::to_string(n_expert) + "x" + std::to_string(n_expert_used) + "_";
+    for (const auto & [key, val] : moe) {
+        if (key.rfind(prefix, 0) == 0 && (k <= 0 || val.k == k) && (m <= 0 || val.m == m)) {
+            return &val;
+        }
+    }
+    // backwards-compatible fallback for legacy caches keyed only by type name
     const auto it = moe.find(ggml_type_name(type));
-    if (it == moe.end() || it->second.n_expert != n_expert || it->second.n_expert_used != n_expert_used) {
+    if (it != moe.end() && it->second.n_expert == n_expert && it->second.n_expert_used == n_expert_used
+        && (k <= 0 || it->second.k == k) && (m <= 0 || it->second.m == m)) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+bool fit_advisor_device_measurements::has_moe(ggml_type type, int n_expert, int n_expert_used, const std::vector<int> & batches, int64_t k, int64_t m) const {
+    const fit_advisor_moe_rate * r = find_moe(type, n_expert, n_expert_used, k, m);
+    if (!r) {
         return false;
     }
-    if (!it->second.supported) {
+    if (!r->supported) {
         return true;
     }
     for (const int b : batches) {
-        if (it->second.points.count(b) == 0) {
+        if (r->points.count(b) == 0) {
             return false;
         }
     }
@@ -898,7 +926,7 @@ const fit_advisor_device_measurements & fit_advisor_measurements::ensure(ggml_ba
         }
         todo.moe_types.clear();
         for (const ggml_type type : opts.moe_types) {
-            if (!have.has_moe(type, opts.n_expert, opts.n_expert_used, batches)) {
+            if (!have.has_moe(type, opts.n_expert, opts.n_expert_used, batches, opts.moe_k, opts.moe_m)) {
                 todo.moe_types.push_back(type);
             }
         }
