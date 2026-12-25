@@ -285,7 +285,30 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     const std::vector<ggml_type> ladder = opts.ladder.empty() ? quant_advisor_default_ladder() : opts.ladder;
     const size_t n_groups = inv.groups.size();
     const uint32_t n_layers = inv.n_layer + (use_mtp ? inv.n_layer_nextn : 0u);
-    const int64_t kv_per_layer = kv_bytes_per_layer(inv, opts.n_ctx, kv_k, kv_v);
+    const int64_t kv_per_full_layer = kv_bytes_per_layer(inv, opts.n_ctx, kv_k, kv_v);
+
+    // Detect hybrid recurrent/linear-attention layers (e.g. Qwen3.5/3.8 DeltaNet, Jamba):
+    // layers with ssm_* tensors and no attn_k/attn_qkv use fixed recurrent state (~16 MiB/slot) instead of O(n_ctx) KV.
+    std::vector<int64_t> layer_kv_bytes(n_layers, kv_per_full_layer);
+    {
+        std::vector<bool> has_ssm(n_layers, false);
+        std::vector<bool> has_full_kv(n_layers, false);
+        for (const auto & td : inv.tensors) {
+            if (td.layer >= 0 && (uint32_t) td.layer < n_layers) {
+                if (td.name.find("ssm_") != std::string::npos) {
+                    has_ssm[(size_t) td.layer] = true;
+                }
+                if (td.name.find("attn_k.") != std::string::npos || td.name.find("attn_kv") != std::string::npos) {
+                    has_full_kv[(size_t) td.layer] = true;
+                }
+            }
+        }
+        for (uint32_t il = 0; il < n_layers; ++il) {
+            if (has_ssm[il] && !has_full_kv[il]) {
+                layer_kv_bytes[il] = 16ll * MB * (int64_t) std::max(1u, opts.n_slots);
+            }
+        }
+    }
 
     // Precompute candidate options per group
     struct cand_opt {
@@ -354,7 +377,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             const double bw = attn_bw > 0.0 ? attn_bw : (hw.devices[d].is_cpu ? 60e9 : 400e9);
             // Average KV read during generation is ~50% of n_ctx (or prompt + gen/2)
             const double avg_kv_frac = std::min(1.0, (double) (wl.prompt_tokens + wl.gen_tokens / 2) / (double) std::max(1u, opts.n_ctx));
-            const double step_us = ((double) kv_per_layer * avg_kv_frac / bw) * 1e6 * exec_mult;
+            const double step_us = ((double) layer_kv_bytes[il] * avg_kv_frac / bw) * 1e6 * exec_mult;
             layer_kv_step_us[il * n_dev + d] = step_us;
             layer_kv_req_us[il * n_dev + d]  = step_us * (double) n_gen_steps;
         }
@@ -451,7 +474,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             }
         }
         for (uint32_t il = 0; il < n_layers; ++il) {
-            r.emplace_back(layer_var_base + (int) (il * n_dev + d), (double) kv_per_layer / (double) MB);
+            r.emplace_back(layer_var_base + (int) (il * n_dev + d), (double) layer_kv_bytes[il] / (double) MB);
         }
         add_row(-kHighsInf, (double) avail_bytes / (double) MB, std::move(r));
     }

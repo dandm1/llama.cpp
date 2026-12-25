@@ -12,6 +12,7 @@ Zero intermediate BF16 or Q8_0 GGUF file is ever written to disk.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import gc
 import json
@@ -145,26 +146,45 @@ class StreamingQuantizedTensor:
             f32 = np.asarray(arr, dtype=np.float32)
         f32 = np.ascontiguousarray(f32.reshape(self.n_rows, self.ne0), dtype=np.float32)
 
-        # Quantize one expert slice (or 4096-row chunk) at a time to keep RAM tiny
+        # Quantize in parallel row slices (ctypes releases the GIL during ggml_quantize_chunk)
         dst = np.empty(self.row_bytes * self.n_rows, dtype=np.uint8)
         n_experts = max(1, self.n_rows // self.rows_per_expert)
         has_imat = self.imatrix is not None and len(self.imatrix) == self.ne0 * n_experts
 
+        n_threads = min(16, max(1, (os.cpu_count() or 4) - 1))
+        rows_per_job = 128
+        jobs: list[tuple[int, int, int]] = []
         for exp in range(n_experts):
-            r0 = exp * self.rows_per_expert
-            nr = min(self.rows_per_expert, self.n_rows - r0)
-            src_slice = np.ascontiguousarray(f32[r0 : r0 + nr], dtype=np.float32)
-            dst_off = r0 * self.row_bytes
-            dst_ptr = ctypes.c_void_p(dst.ctypes.data + dst_off)
-            src_ptr = src_slice.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            e_start = exp * self.rows_per_expert
+            e_end = min(e_start + self.rows_per_expert, self.n_rows)
+            for r0 in range(e_start, e_end, rows_per_job):
+                jobs.append((exp, r0, min(rows_per_job, e_end - r0)))
+
+        def _quant_job(job: tuple[int, int, int]) -> None:
+            exp, r0, nr = job
+            src_ptr = ctypes.c_void_p(f32.ctypes.data + r0 * self.ne0 * 4)
+            dst_ptr = ctypes.c_void_p(dst.ctypes.data + r0 * self.row_bytes)
             if has_imat:
-                im_slice = self.imatrix[exp * self.ne0 : (exp + 1) * self.ne0]
-                im_ptr = im_slice.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                im_ptr = ctypes.c_void_p(self.imatrix.ctypes.data + exp * self.ne0 * 4)
             else:
-                im_ptr = ctypes.POINTER(ctypes.c_float)()
+                im_ptr = ctypes.c_void_p(0)
             self.ggml_lib.ggml_quantize_chunk(
-                self.qtype_id, src_ptr, dst_ptr, 0, nr, self.ne0, im_ptr
+                self.qtype_id,
+                ctypes.cast(src_ptr, ctypes.POINTER(ctypes.c_float)),
+                dst_ptr,
+                0,
+                nr,
+                self.ne0,
+                ctypes.cast(im_ptr, ctypes.POINTER(ctypes.c_float)),
             )
+
+        if len(jobs) > 1 and n_threads > 1:
+            with ThreadPoolExecutor(max_workers=n_threads) as ex:
+                for _ in ex.map(_quant_job, jobs):
+                    pass
+        else:
+            for j in jobs:
+                _quant_job(j)
 
         dst.tofile(fout)
         self.src_lazy = None
