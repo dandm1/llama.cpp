@@ -673,6 +673,19 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
         }
 
         const ggml_type eff_type = quant_advisor_effective_type(st->ne, true, st->type, req_type);
+        // Q8_0 is imatrix-independent: if every loaded copy is already Q8_0, no-op swap saves VRAM & time
+        if (eff_type == GGML_TYPE_Q8_0) {
+            bool all_same = true;
+            for (ggml_tensor * t : copies) {
+                if (t->type != GGML_TYPE_Q8_0) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                continue;
+            }
+        }
         const int64_t n_per_row       = st->ne[0];
         const int64_t rows_per_expert = st->ne[1];
         const int64_t n_rows          = st->ne[1] * st->ne[2] * st->ne[3];
@@ -760,7 +773,48 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(sv.orig_buffer);
                 const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
                 const size_t need_size  = std::max(alloc_size, q_total_bytes + 256);
-                ggml_backend_buffer_t tmp_buf = ggml_backend_buft_alloc_buffer(buft, need_size);
+
+                // Leave headroom on GPUs so compute graph / KV allocation never OOMs during whole-model verify
+                constexpr size_t gpu_reserve = 512ull * 1024 * 1024;
+                ggml_backend_buffer_t tmp_buf = nullptr;
+                ggml_backend_dev_t orig_dev   = ggml_backend_buft_get_device(buft);
+                bool orig_has_room = true;
+                if (orig_dev && ggml_backend_dev_type(orig_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    size_t free_b = 0, total_b = 0;
+                    ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
+                    if (free_b < need_size + gpu_reserve) {
+                        orig_has_room = false;
+                    }
+                }
+                if (orig_has_room) {
+                    tmp_buf = ggml_backend_buft_alloc_buffer(buft, need_size);
+                }
+                if (!tmp_buf) {
+                    for (size_t di = 0; di < ggml_backend_dev_count() && !tmp_buf; ++di) {
+                        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || dev == orig_dev) {
+                            continue;
+                        }
+                        size_t free_b = 0, total_b = 0;
+                        ggml_backend_dev_memory(dev, &free_b, &total_b);
+                        if (free_b >= need_size + gpu_reserve) {
+                            ggml_backend_buffer_type_t alt_buft = ggml_backend_dev_buffer_type(dev);
+                            const size_t alt_size = std::max(ggml_backend_buft_get_alloc_size(alt_buft, t), q_total_bytes + 256);
+                            tmp_buf = ggml_backend_buft_alloc_buffer(alt_buft, alt_size);
+                            if (tmp_buf) {
+                                types_changed = true;
+                            }
+                        }
+                    }
+                }
+                if (!tmp_buf) {
+                    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+                    const size_t cpu_size = std::max(ggml_backend_buft_get_alloc_size(cpu_buft, t), q_total_bytes + 256);
+                    tmp_buf = ggml_backend_buft_alloc_buffer(cpu_buft, cpu_size);
+                    if (tmp_buf) {
+                        types_changed = true;
+                    }
+                }
                 if (!tmp_buf) {
                     t->type = sv.orig_type;
                     for (int d = 0; d < 4; ++d) {

@@ -641,19 +641,40 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         if (g.pinned) {
             continue;
         }
+        bool group_updated = false;
         for (const ggml_type q : ladder) {
+            if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
+                continue;
+            }
             std::map<std::string, ggml_type> ov;
+            bool any_loaded = false;
+            bool all_noop_q8 = true;
             for (const size_t ti : g.tensor_indices) {
                 if (inv.tensors[ti].quantizable) {
-                    ov[inv.tensors[ti].name] = q;
+                    const std::string & tname = inv.tensors[ti].name;
+                    ov[tname] = q;
+                    const auto copies = llama_quant_get_tensors(sess.model, tname.c_str());
+                    if (!copies.empty()) {
+                        any_loaded = true;
+                        const ggml_type eff = quant_advisor_effective_type(inv.tensors[ti].ne, true, inv.tensors[ti].fixed_type, q);
+                        for (const ggml_tensor * ct : copies) {
+                            if (!(eff == GGML_TYPE_Q8_0 && ct->type == GGML_TYPE_Q8_0)) {
+                                all_noop_q8 = false;
+                            }
+                        }
+                    }
                 }
             }
             if (ov.empty()) {
                 continue;
             }
             quant_advisor_metrics cand_m;
-            if (!sess.evaluate_overrides(ov, cand_m, err)) {
-                return false;
+            if (!any_loaded || all_noop_q8) {
+                cand_m = anchor->base_metrics;
+            } else {
+                if (!sess.evaluate_overrides(ov, cand_m, err)) {
+                    return false;
+                }
             }
             quant_advisor_probe_entry pe;
             if (const auto * existing = anchor->find(g.id, q)) {
@@ -666,11 +687,17 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
             pe.kld_probed = true;
             pe.delta      = subtract_metrics(cand_m, anchor->base_metrics);
             anchor->upsert(pe);
+            group_updated = true;
 
-            LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f (%zu MiB)\n",
+            LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f (%zu MiB)%s\n",
                 __func__, g.id.c_str(), ggml_type_name(q),
                 pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
-                pe.delta.overall.top1_drop, pe.bytes / (1024 * 1024));
+                pe.delta.overall.top1_drop, pe.bytes / (1024 * 1024),
+                (!any_loaded ? " [unused-in-decode]" : (all_noop_q8 ? " [already-q8_0]" : "")));
+        }
+        if (group_updated && !opts.sensitivity_path.empty()) {
+            std::string save_err;
+            out.save(opts.sensitivity_path, save_err);
         }
     }
 
