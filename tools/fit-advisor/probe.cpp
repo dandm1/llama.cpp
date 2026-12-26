@@ -328,7 +328,7 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
         uint32_t hp_nct = 0;
         uint32_t hp_nex = 0;
         common_device_memory_data_vec dmds = common_get_device_memory_data(
-            p.model.get_paths(), &mparams, &cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            p.model.get_paths(), &mparams, &cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level);
 
         // with drafting the server creates a second context for the draft: for the MTP layer(s) on the main model's
         // weights, or for a draft model given with -md; its KV cache and compute buffers (and a draft model's weights)
@@ -363,7 +363,7 @@ const fit_advisor_projection & fit_advisor_probe::run(const fit_advisor_candidat
                     compute_shared = dmds_dft.back().compute_shareable;
                 } else {
                     dmds_dft = common_get_device_memory_data(
-                        p_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nsk_dft, nct_dft, nex_dft, log_level);
+                        p_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft, ngl_dft, nsk_dft, nct_dft, nex_dft, nullptr, log_level);
                     // as common_fit_apply: the server pairs the draft context with the target
                     compute_shared = devs_dft == devs && dmds.back().compute_shareable && dmds_dft.back().compute_shareable &&
                         mparams.split_mode != LLAMA_SPLIT_MODE_TENSOR;
