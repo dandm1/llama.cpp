@@ -207,6 +207,7 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--parse-special")               { opts.parse_special    = true; }
         else if (a == "--save-ref-logits" && i + 1 < argc) { opts.save_ref_logits_path = argv[++i]; }
         else if (a == "--load-ref-logits" && i + 1 < argc) { opts.load_ref_logits_path = argv[++i]; }
+        else if ((a == "-ot" || a == "--override-tensor") && i + 1 < argc) { opts.tensor_buft_overrides.push_back(argv[++i]); }
         else if (a == "--python" && i + 1 < argc)      { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")             { opts.source_opts.no_merge_shared = true; }
         else if (a == "--lora" && i + 1 < argc)        { opts.source_opts.lora_path = argv[++i]; }
@@ -368,6 +369,7 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--parse-special")                 { opts.parse_special = true; }
         else if (a == "--save-ref-logits" && i + 1 < argc) { opts.save_ref_logits_path = argv[++i]; }
         else if (a == "--load-ref-logits" && i + 1 < argc) { opts.load_ref_logits_path = argv[++i]; }
+        else if ((a == "-ot" || a == "--override-tensor") && i + 1 < argc) { opts.tensor_buft_overrides.push_back(argv[++i]); }
         else if (a == "--python" && i + 1 < argc)        { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")               { opts.source_opts.no_merge_shared = true; }
         else if (a == "--lora" && i + 1 < argc)          { opts.source_opts.lora_path = argv[++i]; }
@@ -415,6 +417,7 @@ int cmd_eval_gguf(int argc, char ** argv) {
         else if (a == "--kv-k" && i + 1 < argc)                   { opts.type_k = quant_advisor_parse_type(argv[++i]); }
         else if (a == "--kv-v" && i + 1 < argc)                   { opts.type_v = quant_advisor_parse_type(argv[++i]); }
         else if (a == "--parse-special")                          { opts.parse_special = true; }
+        else if ((a == "-ot" || a == "--override-tensor") && i + 1 < argc) { opts.tensor_buft_overrides.push_back(argv[++i]); }
         else if ((a == "-o" || a == "--out") && i + 1 < argc)     { out_json = argv[++i]; }
     }
     if (!corpora_spec.empty()) {

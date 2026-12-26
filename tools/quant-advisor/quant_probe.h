@@ -73,7 +73,8 @@ struct quant_advisor_eval_session {
               const quant_advisor_source_options & source_opts = {},
               bool parse_special = false,
               const std::string & save_ref_logits_path = "",
-              const std::string & load_ref_logits_path = "");
+              const std::string & load_ref_logits_path = "",
+              const std::vector<std::string> & tensor_buft_overrides = {});
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -117,6 +118,7 @@ struct quant_advisor_profile_options {
     bool    parse_special = false; // tokenize special chat control tags (<think>, <|assistant|>, etc.)
     std::string save_ref_logits_path;
     std::string load_ref_logits_path;
+    std::vector<std::string> tensor_buft_overrides; // e.g. "blk\\.(3|4)\\.ffn_.*_exps\\.weight=CPU"
     quant_advisor_source_options source_opts;
 };
 
@@ -138,6 +140,7 @@ struct quant_advisor_eval_gguf_options {
     ggml_type type_k        = GGML_TYPE_F16;
     ggml_type type_v        = GGML_TYPE_F16;
     bool      parse_special = false;
+    std::vector<std::string> tensor_buft_overrides;
 };
 
 bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,

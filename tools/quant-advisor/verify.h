@@ -39,6 +39,7 @@ struct quant_advisor_verify_options {
     bool    parse_special        = false;
     std::string save_ref_logits_path;
     std::string load_ref_logits_path;
+    std::vector<std::string> tensor_buft_overrides;
     quant_advisor_source_options source_opts;
 };
 

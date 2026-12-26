@@ -73,7 +73,8 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, res.error, opts.source_opts,
-                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path)) {
+                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
+                   opts.tensor_buft_overrides)) {
         return res;
     }
 

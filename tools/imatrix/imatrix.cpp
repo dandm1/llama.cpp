@@ -672,22 +672,54 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         const int64_t n_tokens = src1->ne[2];
         const bool has_act = !e.activations.empty();
 
-        // single pass over the routing ids
+        // single pass over the routing ids -> bucket by expert so independent experts accumulate in parallel
         std::vector<uint8_t> touched(n_as, 0);
+        std::vector<std::vector<std::pair<int64_t, int64_t>>> by_expert(n_as);
         for (int64_t idx = 0; idx < n_ids; ++idx) {
+            const int64_t i11 = idx % src1->ne[1];
             for (int64_t row = 0; row < n_tokens; ++row) {
                 const int32_t ex = *(const int32_t *) (m_ids.data() + row * ids->nb[1] + idx * ids->nb[0]);
                 GGML_ASSERT(ex >= 0 && ex < n_as);  // sanity check
-                const int64_t i11 = idx % src1->ne[1];
-                const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);
-                float * acc = e.values.data() + ex * ne0;
-                float * act = has_act ? e.activations.data() + ex * ne0 : nullptr; // legacy imatrix tensors do not have activation sums
-
+                by_expert[ex].emplace_back(i11, row);
                 e.counts[ex]++;
                 touched[ex] = 1;
-                for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
-                if (act) {
-                    for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
+            }
+        }
+
+        const int n_acc_threads = std::min<int>((int) n_as, std::max(1, std::min(16, (int) std::thread::hardware_concurrency())));
+        if (n_acc_threads > 1 && n_tokens * n_ids >= 64) {
+            std::vector<std::thread> workers;
+            workers.reserve(n_acc_threads);
+            for (int t_idx = 0; t_idx < n_acc_threads; ++t_idx) {
+                workers.emplace_back([&, t_idx]() {
+                    for (int64_t ex = t_idx; ex < n_as; ex += n_acc_threads) {
+                        const auto & items = by_expert[ex];
+                        if (items.empty()) { continue; }
+                        float * acc = e.values.data() + ex * ne0;
+                        float * act = has_act ? e.activations.data() + ex * ne0 : nullptr;
+                        for (const auto & [i11, row] : items) {
+                            const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);
+                            for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
+                            if (act) {
+                                for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto & w : workers) { w.join(); }
+        } else {
+            for (int64_t ex = 0; ex < n_as; ++ex) {
+                const auto & items = by_expert[ex];
+                if (items.empty()) { continue; }
+                float * acc = e.values.data() + ex * ne0;
+                float * act = has_act ? e.activations.data() + ex * ne0 : nullptr;
+                for (const auto & [i11, row] : items) {
+                    const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);
+                    for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
+                    if (act) {
+                        for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
+                    }
                 }
             }
         }

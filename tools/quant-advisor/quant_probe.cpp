@@ -425,6 +425,62 @@ bool quant_advisor_eval_session::rebuild_context(ggml_type type_k, ggml_type typ
     return true;
 }
 
+namespace {
+
+bool build_tensor_buft_overrides(const std::vector<std::string> & specs,
+                                 std::vector<std::string> & owned_patterns,
+                                 std::vector<llama_model_tensor_buft_override> & out,
+                                 std::string & err) {
+    owned_patterns.clear();
+    out.clear();
+    if (specs.empty()) {
+        return true;
+    }
+
+    std::map<std::string, ggml_backend_buffer_type_t> bufts;
+    bufts["CPU"] = ggml_backend_cpu_buffer_type();
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        ggml_backend_buffer_type_t bt = ggml_backend_dev_buffer_type(dev);
+        if (bt) {
+            bufts[ggml_backend_buft_name(bt)] = bt;
+        }
+    }
+
+    std::vector<std::pair<std::string, ggml_backend_buffer_type_t>> parsed;
+    for (const auto & spec : specs) {
+        std::stringstream ss(spec);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) { continue; }
+            const size_t eq = item.rfind('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= item.size()) {
+                err = "invalid -ot/--override-tensor entry (expected pattern=BUFT): " + item;
+                return false;
+            }
+            const std::string pat   = item.substr(0, eq);
+            const std::string bname = item.substr(eq + 1);
+            const auto it = bufts.find(bname);
+            if (it == bufts.end()) {
+                err = "unknown buffer type in -ot/--override-tensor: " + bname;
+                return false;
+            }
+            parsed.emplace_back(pat, it->second);
+        }
+    }
+
+    owned_patterns.reserve(parsed.size());
+    out.reserve(parsed.size() + 1);
+    for (const auto & [pat, bt] : parsed) {
+        owned_patterns.push_back(pat);
+        out.push_back({ owned_patterns.back().c_str(), bt });
+    }
+    out.push_back({ nullptr, nullptr });
+    return true;
+}
+
+} // namespace
+
 bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       const std::string & source_gguf_path,
                                       const std::string & ref_model_path,
@@ -438,7 +494,8 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       const quant_advisor_source_options & source_opts,
                                       bool parse_special,
                                       const std::string & save_ref_logits_path,
-                                      const std::string & load_ref_logits_path) {
+                                      const std::string & load_ref_logits_path,
+                                      const std::vector<std::string> & tensor_buft_overrides) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -460,8 +517,17 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
         has_imatrix = true;
     }
 
+    std::vector<std::string> owned_ot_patterns;
+    std::vector<llama_model_tensor_buft_override> ot_entries;
+    if (!build_tensor_buft_overrides(tensor_buft_overrides, owned_ot_patterns, ot_entries, err)) {
+        return false;
+    }
+
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers       = n_gpu_layers;
+    if (!ot_entries.empty()) {
+        mparams.tensor_buft_overrides = ot_entries.data();
+    }
 
     int32_t eff_ctx = std::max(n_ctx, 64);
 
@@ -806,7 +872,8 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, err, opts.source_opts,
-                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path)) {
+                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
+                   opts.tensor_buft_overrides)) {
         return false;
     }
 
@@ -956,7 +1023,8 @@ bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
     if (!sess.init(opts.model_path, /*source_gguf_path=*/"", opts.ref_model_path,
                    /*imatrix_sources=*/{}, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, err, {},
-                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path)) {
+                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
+                   opts.tensor_buft_overrides)) {
         return false;
     }
     if (opts.type_k != GGML_TYPE_F16 || opts.type_v != GGML_TYPE_F16) {

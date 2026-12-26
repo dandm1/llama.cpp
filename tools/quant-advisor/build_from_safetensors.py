@@ -215,6 +215,10 @@ def main() -> int:
     parser.add_argument("--lora", type=Path, default=None, help="optional PEFT LoRA adapter dir or adapter_model.safetensors")
     parser.add_argument("--lora-scale", type=float, default=1.0, help="LoRA merge scale multiplier (default: 1.0)")
     parser.add_argument("--default-type", type=str, default="", help="optional fallback type for 2D/3D weights not in recipe")
+    parser.add_argument("--backbone-type", type=str, default="", help="optional fallback type for non-expert 2D weights (attn/shexp/dense/embed/output)")
+    parser.add_argument("--split-max-gib", type=float, default=0.0, help="if >0, split output GGUF into shards of at most this many GiB")
+    parser.add_argument("--spill-dir", type=Path, default=None, help="optional second directory for shards >= --spill-after (symlinked into out dir)")
+    parser.add_argument("--spill-after", type=int, default=0, help="1-based shard index starting at which shards are stored in --spill-dir")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -276,9 +280,13 @@ def main() -> int:
         for shard in model.gguf_writer.tensors:
             for name, ti in shard.items():
                 req = tensor_types.get(name)
-                if req is None and args.default_type and len(ti.shape) >= 2 and name.endswith(".weight"):
-                    if not any(k in name for k in ("_norm", "ssm_conv1d", "ssm_alpha", "ssm_beta", "loop_gate_", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm")):
-                        req = args.default_type
+                if req is None and len(ti.shape) >= 2 and name.endswith(".weight"):
+                    if not any(k in name for k in ("_norm", "ssm_conv1d", "ssm_alpha", "ssm_beta", "loop_gate_", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm", "indexer.")):
+                        is_routed_exp = "_exps." in name
+                        if not is_routed_exp and args.backbone_type:
+                            req = args.backbone_type
+                        elif args.default_type:
+                            req = args.default_type
                 if req is not None:
                     qtype_id, qenum = resolve_gguf_qtype(req)
                     ne0 = int(ti.shape[-1])
@@ -298,6 +306,38 @@ def main() -> int:
                         n_replaced += 1
                 total_out_bytes += ti.nbytes
 
+        # Optional re-sharding by actual quantized tensor byte sizes (enables multi-drive split GGUFs!)
+        if args.split_max_gib > 0.0:
+            max_bytes = int(args.split_max_gib * (1024 ** 3))
+            all_items: list[tuple[str, Any]] = []
+            for shard in model.gguf_writer.tensors:
+                all_items.extend(shard.items())
+            new_shards: list[dict[str, Any]] = [{}]
+            cur_bytes = 0
+            for tname, ti in all_items:
+                if new_shards[-1] and cur_bytes + ti.nbytes > max_bytes:
+                    new_shards.append({})
+                    cur_bytes = 0
+                new_shards[-1][tname] = ti
+                cur_bytes += ti.nbytes
+            model.gguf_writer.tensors = new_shards
+            model.gguf_writer.split_max_size = max_bytes
+            shard_paths = model.gguf_writer.format_shard_names(args.out)
+            logging.info("Split into %d shard(s) (max %.1f GiB/shard):", len(shard_paths), args.split_max_gib)
+            for idx_s, (sp, sd) in enumerate(zip(shard_paths, new_shards), 1):
+                sb = sum(x.nbytes for x in sd.values()) / (1024 ** 3)
+                logging.info("  shard %02d/%02d: %s (%.2f GiB, %d tensors)", idx_s, len(shard_paths), sp.name, sb, len(sd))
+            if not args.dry_run and args.spill_dir is not None and args.spill_after > 0:
+                args.spill_dir.mkdir(parents=True, exist_ok=True)
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                for idx_s, sp in enumerate(shard_paths, 1):
+                    if idx_s >= args.spill_after:
+                        real_target = args.spill_dir / sp.name
+                        if sp.exists() or sp.is_symlink():
+                            sp.unlink()
+                        sp.symlink_to(real_target)
+                        logging.info("  symlinked shard %02d -> %s", idx_s, real_target)
+
         logging.info(
             "Streaming %d custom-quantized tensors to %s (projected size: %.2f GiB)",
             n_replaced,
@@ -307,6 +347,7 @@ def main() -> int:
         if args.dry_run:
             return 0
 
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         model.gguf_writer.write_header_to_file(path=args.out)
         model.gguf_writer.write_kv_data_to_file()
         model.gguf_writer.write_tensors_to_file(progress=True)
