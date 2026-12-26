@@ -36,6 +36,9 @@ struct quant_advisor_verify_options {
     int     initial_trust_radius = 8;   // max group changes K per step
     double  min_accept_rho       = 0.5; // minimum actual/predicted improvement ratio
     int     max_swap_polish      = 8;   // budget-neutral paired whole-model swaps to attempt
+    bool    parse_special        = false;
+    std::string save_ref_logits_path;
+    std::string load_ref_logits_path;
     quant_advisor_source_options source_opts;
 };
 

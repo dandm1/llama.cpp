@@ -273,7 +273,133 @@ std::vector<quant_advisor_corpus_file> quant_advisor_parse_corpora(const std::st
     return out;
 }
 
+bool quant_advisor_save_ref_logits(const std::vector<quant_advisor_ref_corpus> & ref_corpora,
+                                   const std::string & path,
+                                   std::string & err) {
+    const std::string tmp = path + ".tmp";
+    std::ofstream fout(tmp, std::ios::binary | std::ios::trunc);
+    if (!fout) {
+        err = "cannot open ref logits file for write: " + tmp;
+        return false;
+    }
+    const char magic[8] = { 'Q', 'A', 'R', 'F', 'L', 'O', 'G', '1' };
+    const uint32_t version = 1;
+    const uint32_t n_corp  = (uint32_t) ref_corpora.size();
+    fout.write(magic, 8);
+    fout.write(reinterpret_cast<const char *>(&version), sizeof(version));
+    fout.write(reinterpret_cast<const char *>(&n_corp), sizeof(n_corp));
+
+    for (const auto & rc : ref_corpora) {
+        const uint32_t lbl_len = (uint32_t) rc.label.size();
+        fout.write(reinterpret_cast<const char *>(&lbl_len), sizeof(lbl_len));
+        if (lbl_len > 0) {
+            fout.write(rc.label.data(), lbl_len);
+        }
+        fout.write(reinterpret_cast<const char *>(&rc.n_ctx), sizeof(rc.n_ctx));
+        fout.write(reinterpret_cast<const char *>(&rc.n_chunks), sizeof(rc.n_chunks));
+        fout.write(reinterpret_cast<const char *>(&rc.first_tok), sizeof(rc.first_tok));
+        fout.write(reinterpret_cast<const char *>(&rc.n_scored), sizeof(rc.n_scored));
+        fout.write(reinterpret_cast<const char *>(&rc.n_vocab), sizeof(rc.n_vocab));
+
+        const uint64_t n_tok  = rc.tokens.size();
+        const uint64_t n_logp = rc.base_logp.size();
+        const uint64_t n_top1 = rc.ref_top1.size();
+        fout.write(reinterpret_cast<const char *>(&n_tok), sizeof(n_tok));
+        if (n_tok > 0) {
+            fout.write(reinterpret_cast<const char *>(rc.tokens.data()), (std::streamsize) (n_tok * sizeof(llama_token)));
+        }
+        fout.write(reinterpret_cast<const char *>(&n_logp), sizeof(n_logp));
+        if (n_logp > 0) {
+            fout.write(reinterpret_cast<const char *>(rc.base_logp.data()), (std::streamsize) (n_logp * sizeof(uint16_t)));
+        }
+        fout.write(reinterpret_cast<const char *>(&n_top1), sizeof(n_top1));
+        if (n_top1 > 0) {
+            fout.write(reinterpret_cast<const char *>(rc.ref_top1.data()), (std::streamsize) (n_top1 * sizeof(int32_t)));
+        }
+    }
+    fout.flush();
+    if (!fout.good()) {
+        err = "write error saving ref logits to " + tmp;
+        return false;
+    }
+    fout.close();
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        err = "failed renaming ref logits file to " + path + ": " + ec.message();
+        return false;
+    }
+    LOG_INF("%s: saved %zu reference corpora to %s\n", __func__, ref_corpora.size(), path.c_str());
+    return true;
+}
+
+bool quant_advisor_load_ref_logits(const std::string & path,
+                                   std::vector<quant_advisor_ref_corpus> & ref_corpora,
+                                   std::string & err) {
+    std::ifstream fin(path, std::ios::binary);
+    if (!fin) {
+        err = "cannot open ref logits file: " + path;
+        return false;
+    }
+    char magic[8] = {};
+    uint32_t version = 0, n_corp = 0;
+    fin.read(magic, 8);
+    fin.read(reinterpret_cast<char *>(&version), sizeof(version));
+    fin.read(reinterpret_cast<char *>(&n_corp), sizeof(n_corp));
+    if (!fin.good() || std::memcmp(magic, "QARFLOG1", 8) != 0 || version != 1) {
+        err = "invalid or unsupported ref logits file: " + path;
+        return false;
+    }
+
+    ref_corpora.clear();
+    ref_corpora.reserve(n_corp);
+    for (uint32_t i = 0; i < n_corp; ++i) {
+        quant_advisor_ref_corpus rc;
+        uint32_t lbl_len = 0;
+        fin.read(reinterpret_cast<char *>(&lbl_len), sizeof(lbl_len));
+        if (!fin.good() || lbl_len > 4096) {
+            err = "corrupt label length in ref logits file: " + path;
+            return false;
+        }
+        rc.label.resize(lbl_len);
+        if (lbl_len > 0) {
+            fin.read(rc.label.data(), lbl_len);
+        }
+        fin.read(reinterpret_cast<char *>(&rc.n_ctx), sizeof(rc.n_ctx));
+        fin.read(reinterpret_cast<char *>(&rc.n_chunks), sizeof(rc.n_chunks));
+        fin.read(reinterpret_cast<char *>(&rc.first_tok), sizeof(rc.first_tok));
+        fin.read(reinterpret_cast<char *>(&rc.n_scored), sizeof(rc.n_scored));
+        fin.read(reinterpret_cast<char *>(&rc.n_vocab), sizeof(rc.n_vocab));
+
+        uint64_t n_tok = 0, n_logp = 0, n_top1 = 0;
+        fin.read(reinterpret_cast<char *>(&n_tok), sizeof(n_tok));
+        rc.tokens.resize((size_t) n_tok);
+        if (n_tok > 0) {
+            fin.read(reinterpret_cast<char *>(rc.tokens.data()), (std::streamsize) (n_tok * sizeof(llama_token)));
+        }
+        fin.read(reinterpret_cast<char *>(&n_logp), sizeof(n_logp));
+        rc.base_logp.resize((size_t) n_logp);
+        if (n_logp > 0) {
+            fin.read(reinterpret_cast<char *>(rc.base_logp.data()), (std::streamsize) (n_logp * sizeof(uint16_t)));
+        }
+        fin.read(reinterpret_cast<char *>(&n_top1), sizeof(n_top1));
+        rc.ref_top1.resize((size_t) n_top1);
+        if (n_top1 > 0) {
+            fin.read(reinterpret_cast<char *>(rc.ref_top1.data()), (std::streamsize) (n_top1 * sizeof(int32_t)));
+        }
+        if (!fin.good()) {
+            err = "truncated ref logits file: " + path;
+            return false;
+        }
+        ref_corpora.push_back(std::move(rc));
+    }
+    LOG_INF("%s: loaded %zu reference corpora from %s\n", __func__, ref_corpora.size(), path.c_str());
+    return true;
+}
+
 quant_advisor_eval_session::~quant_advisor_eval_session() {
+    std::string ignore_err;
+    active_guard.restore(ignore_err);
     if (ctx) {
         llama_free(ctx);
         ctx = nullptr;
@@ -309,7 +435,10 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       int32_t n_gpu_layers,
                                       int     n_threads_in,
                                       std::string & err,
-                                      const quant_advisor_source_options & source_opts) {
+                                      const quant_advisor_source_options & source_opts,
+                                      bool parse_special,
+                                      const std::string & save_ref_logits_path,
+                                      const std::string & load_ref_logits_path) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -331,101 +460,146 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
         has_imatrix = true;
     }
 
-    const std::string actual_ref = ref_model_path.empty() ? work_model_path : ref_model_path;
-    const bool same_model = (actual_ref == work_model_path);
-
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers       = n_gpu_layers;
 
-    cparams                 = llama_context_default_params();
-    cparams.n_ctx           = (uint32_t) std::max(n_ctx, 64);
-    cparams.n_batch         = (uint32_t) std::min(n_batch, n_ctx);
-    cparams.n_ubatch        = cparams.n_batch;
-    cparams.n_threads       = n_threads;
-    cparams.n_threads_batch = n_threads;
-    cparams.type_k          = GGML_TYPE_F16;
-    cparams.type_v          = GGML_TYPE_F16;
+    int32_t eff_ctx = std::max(n_ctx, 64);
 
-    // 1. Load reference model & capture baseline log-probabilities for every corpus
-    llama_model * ref_model = llama_model_load_from_file(actual_ref.c_str(), mparams);
-    if (!ref_model) {
-        err = "failed to load reference model: " + actual_ref;
-        return false;
-    }
-    llama_context * ref_ctx = llama_init_from_model(ref_model, cparams);
-    if (!ref_ctx) {
-        llama_model_free(ref_model);
-        err = "failed to create reference context";
-        return false;
-    }
-
-    const llama_vocab * vocab = llama_model_get_vocab(ref_model);
-    const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
-
-    ref_corpora.clear();
-    for (const auto & cf : corpora) {
-        const std::string text = read_text_file(cf.path, err);
-        if (!err.empty()) {
-            llama_free(ref_ctx);
-            llama_model_free(ref_model);
+    if (!load_ref_logits_path.empty()) {
+        // Fast path: load pre-computed reference logits from disk (never loads ref_model!)
+        if (!quant_advisor_load_ref_logits(load_ref_logits_path, ref_corpora, err)) {
             return false;
         }
-        std::vector<llama_token> toks = common_tokenize(ref_ctx, text, true, false);
-        const int32_t avail_chunks = (int32_t) (toks.size() / (size_t) n_ctx);
-        const int32_t use_chunks   = std::min(cf.n_chunks, avail_chunks);
-        if (use_chunks < 1) {
-            llama_free(ref_ctx);
-            llama_model_free(ref_model);
-            err = "corpus '" + cf.label + "' has too few tokens (" + std::to_string(toks.size()) + ") for n_ctx=" + std::to_string(n_ctx);
-            return false;
+        for (const auto & rc : ref_corpora) {
+            eff_ctx = std::max(eff_ctx, rc.n_ctx);
         }
-        toks.resize((size_t) use_chunks * (size_t) n_ctx);
+        cparams                 = llama_context_default_params();
+        cparams.n_ctx           = (uint32_t) eff_ctx;
+        cparams.n_batch         = (uint32_t) std::min(n_batch, eff_ctx);
+        cparams.n_ubatch        = cparams.n_batch;
+        cparams.n_threads       = n_threads;
+        cparams.n_threads_batch = n_threads;
+        cparams.type_k          = GGML_TYPE_F16;
+        cparams.type_v          = GGML_TYPE_F16;
 
-        quant_advisor_ref_corpus rc;
-        rc.label     = cf.label;
-        rc.n_ctx     = n_ctx;
-        rc.n_chunks  = use_chunks;
-        rc.first_tok = n_ctx / 2;
-        rc.n_scored  = n_ctx - 1 - rc.first_tok;
-        rc.n_vocab   = n_vocab;
-        rc.tokens    = std::move(toks);
-        rc.base_logp.resize((size_t) rc.n_chunks * (size_t) rc.n_scored * (size_t) n_vocab);
-        rc.ref_top1.resize((size_t) rc.n_chunks * (size_t) rc.n_scored);
-
-        LOG_INF("%s: capturing reference logits for corpus '%s' (%d chunks x %d tokens)\n",
-            __func__, rc.label.c_str(), rc.n_chunks, rc.n_ctx);
-
-        const bool ok = decode_corpus_chunks(ref_ctx, rc.tokens, rc.n_ctx, rc.n_chunks, rc.first_tok,
-            [&](int32_t c, const float * logits) {
-                parallel_for_n(rc.n_scored, n_threads, [&](int i) {
-                    const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
-                    rc.ref_top1[idx] = compute_log_softmax_fp16(
-                        n_vocab,
-                        logits + (size_t) i * (size_t) n_vocab,
-                        rc.base_logp.data() + idx * (size_t) n_vocab);
-                });
-            }, err);
-        if (!ok) {
-            llama_free(ref_ctx);
-            llama_model_free(ref_model);
-            return false;
-        }
-        ref_corpora.push_back(std::move(rc));
-    }
-
-    if (same_model) {
-        model = ref_model;
-        ctx   = ref_ctx;
-    } else {
-        llama_free(ref_ctx);
-        llama_model_free(ref_model);
         model = llama_model_load_from_file(work_model_path.c_str(), mparams);
         if (!model) {
             err = "failed to load working model: " + work_model_path;
             return false;
         }
+        const int32_t model_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        for (const auto & rc : ref_corpora) {
+            if (rc.n_vocab != model_vocab) {
+                err = "ref logits vocab mismatch for corpus '" + rc.label + "' (" +
+                      std::to_string(rc.n_vocab) + " vs model " + std::to_string(model_vocab) + ")";
+                return false;
+            }
+        }
         if (!rebuild_context(GGML_TYPE_F16, GGML_TYPE_F16, err)) {
             return false;
+        }
+    } else {
+        const std::string actual_ref = ref_model_path.empty() ? work_model_path : ref_model_path;
+        const bool same_model = (actual_ref == work_model_path);
+
+        cparams                 = llama_context_default_params();
+        cparams.n_ctx           = (uint32_t) eff_ctx;
+        cparams.n_batch         = (uint32_t) std::min(n_batch, eff_ctx);
+        cparams.n_ubatch        = cparams.n_batch;
+        cparams.n_threads       = n_threads;
+        cparams.n_threads_batch = n_threads;
+        cparams.type_k          = GGML_TYPE_F16;
+        cparams.type_v          = GGML_TYPE_F16;
+
+        // 1. Load reference model & capture baseline log-probabilities for every corpus
+        llama_model * ref_model = llama_model_load_from_file(actual_ref.c_str(), mparams);
+        if (!ref_model) {
+            err = "failed to load reference model: " + actual_ref;
+            return false;
+        }
+        llama_context * ref_ctx = llama_init_from_model(ref_model, cparams);
+        if (!ref_ctx) {
+            llama_model_free(ref_model);
+            err = "failed to create reference context";
+            return false;
+        }
+
+        const llama_vocab * vocab = llama_model_get_vocab(ref_model);
+        const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
+
+        ref_corpora.clear();
+        for (const auto & cf : corpora) {
+            const std::string text = read_text_file(cf.path, err);
+            if (!err.empty()) {
+                llama_free(ref_ctx);
+                llama_model_free(ref_model);
+                return false;
+            }
+            std::vector<llama_token> toks = common_tokenize(ref_ctx, text, true, parse_special);
+            const int32_t avail_chunks = (int32_t) (toks.size() / (size_t) eff_ctx);
+            const int32_t use_chunks   = std::min(cf.n_chunks, avail_chunks);
+            if (use_chunks < 1) {
+                llama_free(ref_ctx);
+                llama_model_free(ref_model);
+                err = "corpus '" + cf.label + "' has too few tokens (" + std::to_string(toks.size()) + ") for n_ctx=" + std::to_string(eff_ctx);
+                return false;
+            }
+            toks.resize((size_t) use_chunks * (size_t) eff_ctx);
+
+            quant_advisor_ref_corpus rc;
+            rc.label     = cf.label;
+            rc.n_ctx     = eff_ctx;
+            rc.n_chunks  = use_chunks;
+            rc.first_tok = eff_ctx / 2;
+            rc.n_scored  = eff_ctx - 1 - rc.first_tok;
+            rc.n_vocab   = n_vocab;
+            rc.tokens    = std::move(toks);
+            rc.base_logp.resize((size_t) rc.n_chunks * (size_t) rc.n_scored * (size_t) n_vocab);
+            rc.ref_top1.resize((size_t) rc.n_chunks * (size_t) rc.n_scored);
+
+            LOG_INF("%s: capturing reference logits for corpus '%s' (%d chunks x %d tokens, parse_special=%d)\n",
+                __func__, rc.label.c_str(), rc.n_chunks, rc.n_ctx, parse_special ? 1 : 0);
+
+            const bool ok = decode_corpus_chunks(ref_ctx, rc.tokens, rc.n_ctx, rc.n_chunks, rc.first_tok,
+                [&](int32_t c, const float * logits) {
+                    parallel_for_n(rc.n_scored, n_threads, [&](int i) {
+                        const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
+                        rc.ref_top1[idx] = compute_log_softmax_fp16(
+                            n_vocab,
+                            logits + (size_t) i * (size_t) n_vocab,
+                            rc.base_logp.data() + idx * (size_t) n_vocab);
+                    });
+                }, err);
+            if (!ok) {
+                llama_free(ref_ctx);
+                llama_model_free(ref_model);
+                return false;
+            }
+            ref_corpora.push_back(std::move(rc));
+        }
+
+        if (!save_ref_logits_path.empty()) {
+            if (!quant_advisor_save_ref_logits(ref_corpora, save_ref_logits_path, err)) {
+                llama_free(ref_ctx);
+                llama_model_free(ref_model);
+                return false;
+            }
+        }
+
+        if (same_model) {
+            model = ref_model;
+            ctx   = ref_ctx;
+        } else {
+            llama_free(ref_ctx);
+            llama_model_free(ref_model);
+            model = llama_model_load_from_file(work_model_path.c_str(), mparams);
+            if (!model) {
+                err = "failed to load working model: " + work_model_path;
+                return false;
+            }
+            if (!rebuild_context(GGML_TYPE_F16, GGML_TYPE_F16, err)) {
+                return false;
+            }
         }
     }
 
@@ -498,6 +672,33 @@ bool quant_advisor_eval_session::evaluate_overrides(const std::map<std::string, 
         return false;
     }
     return true;
+}
+
+bool quant_advisor_eval_session::evaluate_overrides_incremental(const std::map<std::string, ggml_type> & overrides,
+                                                                quant_advisor_metrics & out,
+                                                                size_t & n_swapped,
+                                                                std::string & err) {
+    bool type_changed = false;
+    if (!active_guard.apply_delta(model, source, has_imatrix ? &imatrix : nullptr,
+                                  overrides, type_changed, n_swapped, err, n_threads)) {
+        return false;
+    }
+    if (type_changed) {
+        if (!rebuild_context(cparams.type_k, cparams.type_v, err)) {
+            return false;
+        }
+    }
+    return evaluate_current(out, err);
+}
+
+bool quant_advisor_eval_session::reset_incremental_swaps(std::string & err) {
+    const bool had_swaps = !active_guard.saved.empty();
+    const bool ok = active_guard.restore(err);
+    if (had_swaps && model) {
+        std::string rb_err;
+        rebuild_context(cparams.type_k, cparams.type_v, rb_err);
+    }
+    return ok;
 }
 
 bool quant_advisor_profile(const quant_advisor_profile_options & opts,
@@ -604,7 +805,8 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     quant_advisor_eval_session sess;
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
-                   opts.n_gpu_layers, opts.n_threads, err, opts.source_opts)) {
+                   opts.n_gpu_layers, opts.n_threads, err, opts.source_opts,
+                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path)) {
         return false;
     }
 
@@ -737,4 +939,30 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         }
     }
     return true;
+}
+
+bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
+                             quant_advisor_metrics & out,
+                             std::string & err) {
+    if (opts.model_path.empty()) {
+        err = "model_path is required for eval-gguf";
+        return false;
+    }
+    if (opts.load_ref_logits_path.empty() && opts.corpora.empty()) {
+        err = "eval-gguf requires either --load-ref-logits or --corpora";
+        return false;
+    }
+    quant_advisor_eval_session sess;
+    if (!sess.init(opts.model_path, /*source_gguf_path=*/"", opts.ref_model_path,
+                   /*imatrix_sources=*/{}, opts.corpora, opts.n_ctx, opts.n_batch,
+                   opts.n_gpu_layers, opts.n_threads, err, {},
+                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path)) {
+        return false;
+    }
+    if (opts.type_k != GGML_TYPE_F16 || opts.type_v != GGML_TYPE_F16) {
+        if (!sess.rebuild_context(opts.type_k, opts.type_v, err)) {
+            return false;
+        }
+    }
+    return sess.evaluate_current(out, err);
 }

@@ -233,6 +233,7 @@ quant_advisor_source_index::~quant_advisor_source_index() = default;
 void quant_advisor_source_index::close() {
     tensors.clear();
     is_safetensors = false;
+    has_lora       = false;
     if (bridge) {
         bridge->stop();
         bridge.reset();
@@ -275,6 +276,7 @@ bool quant_advisor_source_index::open(const std::string & path, std::string & er
             ::close(from_child[0]);
             ::close(from_child[1]);
 
+            std::string lora_scale_str;
             std::vector<const char *> argv;
             argv.push_back(py.c_str());
             argv.push_back(script.c_str());
@@ -284,6 +286,13 @@ bool quant_advisor_source_index::open(const std::string & path, std::string & er
             argv.push_back(repo.c_str());
             if (opts.no_merge_shared) {
                 argv.push_back("--no-merge-shared");
+            }
+            if (!opts.lora_path.empty()) {
+                lora_scale_str = std::to_string(opts.lora_scale);
+                argv.push_back("--lora");
+                argv.push_back(opts.lora_path.c_str());
+                argv.push_back("--lora-scale");
+                argv.push_back(lora_scale_str.c_str());
             }
             argv.push_back(nullptr);
             ::execvp(py.c_str(), const_cast<char * const *>(argv.data()));
@@ -298,6 +307,7 @@ bool quant_advisor_source_index::open(const std::string & path, std::string & er
         bridge->in_fd  = to_child[1];
         bridge->out_fd = from_child[0];
         is_safetensors = true;
+        has_lora       = !opts.lora_path.empty();
 
         const char cmd[] = "LIST\n";
         std::string line;
@@ -644,6 +654,224 @@ quant_advisor_swap_guard::~quant_advisor_swap_guard() {
     restore(ignore_err);
 }
 
+namespace {
+
+bool restore_saved_entry(quant_advisor_saved_tensor & sv,
+                         const quant_advisor_source_index * source,
+                         std::string & err) {
+    if (!sv.tensor) {
+        return true;
+    }
+    if (sv.in_place) {
+        if (source) {
+            const auto * st = source->find(sv.src_name);
+            if (st && !st->from_bridge) {
+                std::ifstream fin(st->path, std::ios::binary);
+                if (fin) {
+                    const int64_t n_rows     = st->ne[1] * st->ne[2] * st->ne[3];
+                    const size_t  row_bytes  = ggml_row_size(st->type, st->ne[0]);
+                    const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((64ull * 1024 * 1024) / std::max<size_t>(1, row_bytes)));
+                    std::vector<uint8_t> buf;
+                    for (int64_t r0 = 0; r0 < n_rows; r0 += slice_rows) {
+                        const int64_t nr = std::min(slice_rows, n_rows - r0);
+                        if (read_gguf_raw_rows(fin, *st, r0, nr, buf)) {
+                            ggml_backend_tensor_set(sv.tensor, buf.data(), (size_t) r0 * row_bytes, buf.size());
+                        } else {
+                            err = "swapper: failed restoring " + sv.src_name;
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        sv.tensor->type = sv.orig_type;
+        for (int d = 0; d < 4; ++d) {
+            sv.tensor->nb[d] = sv.orig_nb[d];
+        }
+        sv.tensor->data   = sv.orig_data;
+        sv.tensor->buffer = sv.orig_buffer;
+        if (sv.temp_buffer) {
+            ggml_backend_buffer_free(sv.temp_buffer);
+            sv.temp_buffer = nullptr;
+        }
+    }
+    return true;
+}
+
+bool swap_single_tensor(const llama_model * model,
+                        const quant_advisor_source_index & src,
+                        const quant_advisor_blended_imatrix * imat,
+                        const std::string & name,
+                        ggml_type eff_type,
+                        int nt,
+                        std::vector<quant_advisor_saved_tensor> & saved,
+                        bool & types_changed,
+                        std::string & err) {
+    const auto * st = src.find(name);
+    if (!st) {
+        err = "swapper: source tensor missing in index: " + name;
+        return false;
+    }
+    const std::vector<ggml_tensor *> copies = llama_quant_get_tensors(model, name.c_str());
+    if (copies.empty()) {
+        return true;
+    }
+
+    const int64_t n_per_row       = st->ne[0];
+    const int64_t rows_per_expert = st->ne[1];
+    const int64_t n_rows          = st->ne[1] * st->ne[2] * st->ne[3];
+    const size_t  q_row_bytes     = ggml_row_size(eff_type, n_per_row);
+    const size_t  q_total_bytes   = q_row_bytes * (size_t) n_rows;
+
+    std::vector<float> imp = imat ? imat->importance_for(name) : std::vector<float>{};
+    const float * imat_ptr = (!imp.empty() && imp.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) ? imp.data() : nullptr;
+
+    std::vector<uint8_t> quantized_all(q_total_bytes);
+    constexpr size_t slice_bytes   = 64ull * 1024 * 1024;
+    constexpr int64_t rows_per_job = 64;
+    const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
+
+    std::vector<float> f32_buf;
+
+    for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+        const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+        if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
+            return false;
+        }
+
+        std::vector<std::pair<int64_t, int64_t>> jobs;
+        for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
+            jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
+        }
+
+        uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
+        parallel_for_range((int) jobs.size(), nt, [&](int j) {
+            const int64_t r0 = jobs[j].first;
+            const int64_t r1 = jobs[j].second;
+            const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
+            ggml_quantize_chunk(eff_type, f32_buf.data(), dst_slice, (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
+        });
+    }
+
+    for (ggml_tensor * t : copies) {
+        const bool loaded_is_float = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
+        if (loaded_is_float && !st->from_bridge && st->type == t->type) {
+            // Path A: fake-quantize in-place on BF16/F16 GGUF
+            const size_t dst_row_bytes = ggml_row_size(t->type, n_per_row);
+            std::vector<uint8_t> staged;
+            const bool use_staged = !ggml_backend_buffer_is_host(t->buffer);
+            if (use_staged) {
+                staged.resize(ggml_nbytes(t));
+            }
+            std::vector<uint8_t> deq_slice;
+            for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+                const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+                const int64_t ne = nr * n_per_row;
+                f32_buf.resize((size_t) ne);
+                dequantize_to_f32(eff_type, quantized_all.data() + (size_t) row0 * q_row_bytes, f32_buf.data(), ne);
+                deq_slice.resize((size_t) nr * dst_row_bytes);
+                convert_from_f32(t->type, f32_buf.data(), deq_slice.data(), ne);
+                if (use_staged) {
+                    std::memcpy(staged.data() + (size_t) row0 * dst_row_bytes, deq_slice.data(), deq_slice.size());
+                } else {
+                    ggml_backend_tensor_set(t, deq_slice.data(), (size_t) row0 * dst_row_bytes, deq_slice.size());
+                }
+            }
+            if (use_staged) {
+                ggml_backend_tensor_set(t, staged.data(), 0, staged.size());
+            }
+
+            quant_advisor_saved_tensor sv;
+            sv.tensor   = t;
+            sv.in_place = true;
+            sv.src_name = name;
+            saved.push_back(std::move(sv));
+        } else {
+            // Path B: standalone backend buffer swap (handles quantized working models & safetensors sources!)
+            quant_advisor_saved_tensor sv;
+            sv.tensor      = t;
+            sv.in_place    = false;
+            sv.src_name    = name;
+            sv.orig_type   = t->type;
+            for (int d = 0; d < 4; ++d) {
+                sv.orig_nb[d] = t->nb[d];
+            }
+            sv.orig_data   = t->data;
+            sv.orig_buffer = t->buffer;
+
+            recompute_strides(t, eff_type);
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(sv.orig_buffer);
+            const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
+            const size_t need_size  = std::max(alloc_size, q_total_bytes + 256);
+
+            // Leave headroom on GPUs so compute graph / KV allocation never OOMs during whole-model verify
+            constexpr size_t gpu_reserve = 512ull * 1024 * 1024;
+            ggml_backend_buffer_t tmp_buf = nullptr;
+            ggml_backend_dev_t orig_dev   = ggml_backend_buft_get_device(buft);
+            bool orig_has_room = true;
+            if (orig_dev && ggml_backend_dev_type(orig_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
+                if (free_b < need_size + gpu_reserve) {
+                    orig_has_room = false;
+                }
+            }
+            if (orig_has_room) {
+                tmp_buf = ggml_backend_buft_alloc_buffer(buft, need_size);
+            }
+            if (!tmp_buf) {
+                for (size_t di = 0; di < ggml_backend_dev_count() && !tmp_buf; ++di) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || dev == orig_dev) {
+                        continue;
+                    }
+                    size_t free_b = 0, total_b = 0;
+                    ggml_backend_dev_memory(dev, &free_b, &total_b);
+                    if (free_b >= need_size + gpu_reserve) {
+                        ggml_backend_buffer_type_t alt_buft = ggml_backend_dev_buffer_type(dev);
+                        const size_t alt_size = std::max(ggml_backend_buft_get_alloc_size(alt_buft, t), q_total_bytes + 256);
+                        tmp_buf = ggml_backend_buft_alloc_buffer(alt_buft, alt_size);
+                        if (tmp_buf) {
+                            types_changed = true;
+                        }
+                    }
+                }
+            }
+            if (!tmp_buf) {
+                ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+                const size_t cpu_size = std::max(ggml_backend_buft_get_alloc_size(cpu_buft, t), q_total_bytes + 256);
+                tmp_buf = ggml_backend_buft_alloc_buffer(cpu_buft, cpu_size);
+                if (tmp_buf) {
+                    types_changed = true;
+                }
+            }
+            if (!tmp_buf) {
+                t->type = sv.orig_type;
+                for (int d = 0; d < 4; ++d) {
+                    t->nb[d] = sv.orig_nb[d];
+                }
+                err = "swapper: failed to allocate standalone buffer (" + std::to_string(need_size) + " bytes) on " + ggml_backend_buft_name(buft);
+                return false;
+            }
+            sv.temp_buffer = tmp_buf;
+
+            if (sv.orig_type != eff_type) {
+                types_changed = true;
+            }
+            t->buffer = tmp_buf;
+            t->data   = ggml_backend_buffer_get_base(tmp_buf);
+            ggml_backend_buffer_init_tensor(tmp_buf, t);
+            ggml_backend_tensor_set(t, quantized_all.data(), 0, q_total_bytes);
+
+            saved.push_back(std::move(sv));
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool quant_advisor_swap_guard::apply(const llama_model * model,
                                      const quant_advisor_source_index & src,
                                      const quant_advisor_blended_imatrix * imat,
@@ -673,8 +901,8 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
         }
 
         const ggml_type eff_type = quant_advisor_effective_type(st->ne, true, st->type, req_type);
-        // Q8_0 is imatrix-independent: if every loaded copy is already Q8_0, no-op swap saves VRAM & time
-        if (eff_type == GGML_TYPE_Q8_0) {
+        // Q8_0 is imatrix-independent (when no LoRA is merged): skip redundant Q8_0->Q8_0 swaps
+        if (eff_type == GGML_TYPE_Q8_0 && !src.has_lora) {
             bool all_same = true;
             for (ggml_tensor * t : copies) {
                 if (t->type != GGML_TYPE_Q8_0) {
@@ -686,157 +914,111 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
                 continue;
             }
         }
-        const int64_t n_per_row       = st->ne[0];
-        const int64_t rows_per_expert = st->ne[1];
-        const int64_t n_rows          = st->ne[1] * st->ne[2] * st->ne[3];
-        const size_t  q_row_bytes     = ggml_row_size(eff_type, n_per_row);
-        const size_t  q_total_bytes   = q_row_bytes * (size_t) n_rows;
 
-        std::vector<float> imp = imat ? imat->importance_for(name) : std::vector<float>{};
-        const float * imat_ptr = (!imp.empty() && imp.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) ? imp.data() : nullptr;
-
-        std::vector<uint8_t> quantized_all(q_total_bytes);
-        constexpr size_t slice_bytes   = 64ull * 1024 * 1024;
-        constexpr int64_t rows_per_job = 64;
-        const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
-
-        std::vector<float> f32_buf;
-
-        for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
-            const int64_t nr = std::min(rows_per_slice, n_rows - row0);
-            if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
-                restore(err);
-                return false;
-            }
-
-            std::vector<std::pair<int64_t, int64_t>> jobs;
-            for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
-                jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
-            }
-
-            uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
-            parallel_for_range((int) jobs.size(), nt, [&](int j) {
-                const int64_t r0 = jobs[j].first;
-                const int64_t r1 = jobs[j].second;
-                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
-                ggml_quantize_chunk(eff_type, f32_buf.data(), dst_slice, (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
-            });
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err)) {
+            restore(err);
+            return false;
         }
+        applied_types[name] = eff_type;
+    }
+    return true;
+}
 
-        for (ggml_tensor * t : copies) {
-            const bool loaded_is_float = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
-            if (loaded_is_float && !st->from_bridge && st->type == t->type) {
-                // Path A: fake-quantize in-place on BF16/F16 GGUF
-                const size_t dst_row_bytes = ggml_row_size(t->type, n_per_row);
-                std::vector<uint8_t> staged;
-                const bool use_staged = !ggml_backend_buffer_is_host(t->buffer);
-                if (use_staged) {
-                    staged.resize(ggml_nbytes(t));
-                }
-                std::vector<uint8_t> deq_slice;
-                for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
-                    const int64_t nr = std::min(rows_per_slice, n_rows - row0);
-                    const int64_t ne = nr * n_per_row;
-                    f32_buf.resize((size_t) ne);
-                    dequantize_to_f32(eff_type, quantized_all.data() + (size_t) row0 * q_row_bytes, f32_buf.data(), ne);
-                    deq_slice.resize((size_t) nr * dst_row_bytes);
-                    convert_from_f32(t->type, f32_buf.data(), deq_slice.data(), ne);
-                    if (use_staged) {
-                        std::memcpy(staged.data() + (size_t) row0 * dst_row_bytes, deq_slice.data(), deq_slice.size());
-                    } else {
-                        ggml_backend_tensor_set(t, deq_slice.data(), (size_t) row0 * dst_row_bytes, deq_slice.size());
-                    }
-                }
-                if (use_staged) {
-                    ggml_backend_tensor_set(t, staged.data(), 0, staged.size());
-                }
+bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
+                                           const quant_advisor_source_index & src,
+                                           const quant_advisor_blended_imatrix * imat,
+                                           const std::map<std::string, ggml_type> & target_overrides,
+                                           bool & any_type_changed,
+                                           size_t & n_tensors_swapped,
+                                           std::string & err,
+                                           int n_threads) {
+    any_type_changed  = false;
+    n_tensors_swapped = 0;
 
-                quant_advisor_saved_tensor sv;
-                sv.tensor   = t;
-                sv.in_place = true;
-                sv.src_name = name;
-                saved.push_back(std::move(sv));
-            } else {
-                // Path B: standalone backend buffer swap (handles quantized working models & safetensors sources!)
-                quant_advisor_saved_tensor sv;
-                sv.tensor      = t;
-                sv.in_place    = false;
-                sv.src_name    = name;
-                sv.orig_type   = t->type;
-                for (int d = 0; d < 4; ++d) {
-                    sv.orig_nb[d] = t->nb[d];
-                }
-                sv.orig_data   = t->data;
-                sv.orig_buffer = t->buffer;
+    if (source && source != &src && !saved.empty()) {
+        if (!restore(err)) {
+            return false;
+        }
+        any_type_changed = true;
+    }
+    source = &src;
 
-                recompute_strides(t, eff_type);
-                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(sv.orig_buffer);
-                const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
-                const size_t need_size  = std::max(alloc_size, q_total_bytes + 256);
+    const int nt = n_threads > 0 ? n_threads : std::max(1, (int) std::thread::hardware_concurrency() - 1);
 
-                // Leave headroom on GPUs so compute graph / KV allocation never OOMs during whole-model verify
-                constexpr size_t gpu_reserve = 512ull * 1024 * 1024;
-                ggml_backend_buffer_t tmp_buf = nullptr;
-                ggml_backend_dev_t orig_dev   = ggml_backend_buft_get_device(buft);
-                bool orig_has_room = true;
-                if (orig_dev && ggml_backend_dev_type(orig_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                    size_t free_b = 0, total_b = 0;
-                    ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
-                    if (free_b < need_size + gpu_reserve) {
-                        orig_has_room = false;
-                    }
+    // 1. Resolve effective target types for all loaded tensors in target_overrides
+    std::map<std::string, ggml_type> desired;
+    for (const auto & [name, req_type] : target_overrides) {
+        const auto * st = src.find(name);
+        if (!st) {
+            err = "swapper: source tensor missing in index: " + name;
+            return false;
+        }
+        const std::vector<ggml_tensor *> copies = llama_quant_get_tensors(model, name.c_str());
+        if (copies.empty()) {
+            continue;
+        }
+        const ggml_type eff_type = quant_advisor_effective_type(st->ne, true, st->type, req_type);
+        if (eff_type == GGML_TYPE_Q8_0 && !src.has_lora && applied_types.find(name) == applied_types.end()) {
+            bool all_same = true;
+            for (ggml_tensor * t : copies) {
+                if (t->type != GGML_TYPE_Q8_0) {
+                    all_same = false;
+                    break;
                 }
-                if (orig_has_room) {
-                    tmp_buf = ggml_backend_buft_alloc_buffer(buft, need_size);
+            }
+            if (all_same) {
+                continue;
+            }
+        }
+        desired[name] = eff_type;
+    }
+
+    // 2. Restore any previously swapped tensor that was removed or changed type (freeing its VRAM first!)
+    std::vector<std::string> to_restore;
+    for (const auto & [name, cur_type] : applied_types) {
+        const auto it = desired.find(name);
+        if (it == desired.end() || it->second != cur_type) {
+            to_restore.push_back(name);
+        }
+    }
+    if (!to_restore.empty()) {
+        std::vector<quant_advisor_saved_tensor> kept;
+        kept.reserve(saved.size());
+        for (auto & sv : saved) {
+            const bool drop = std::binary_search(to_restore.begin(), to_restore.end(), sv.src_name);
+            if (drop) {
+                if (!sv.in_place) {
+                    any_type_changed = true;
                 }
-                if (!tmp_buf) {
-                    for (size_t di = 0; di < ggml_backend_dev_count() && !tmp_buf; ++di) {
-                        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
-                        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || dev == orig_dev) {
-                            continue;
-                        }
-                        size_t free_b = 0, total_b = 0;
-                        ggml_backend_dev_memory(dev, &free_b, &total_b);
-                        if (free_b >= need_size + gpu_reserve) {
-                            ggml_backend_buffer_type_t alt_buft = ggml_backend_dev_buffer_type(dev);
-                            const size_t alt_size = std::max(ggml_backend_buft_get_alloc_size(alt_buft, t), q_total_bytes + 256);
-                            tmp_buf = ggml_backend_buft_alloc_buffer(alt_buft, alt_size);
-                            if (tmp_buf) {
-                                types_changed = true;
-                            }
-                        }
-                    }
-                }
-                if (!tmp_buf) {
-                    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-                    const size_t cpu_size = std::max(ggml_backend_buft_get_alloc_size(cpu_buft, t), q_total_bytes + 256);
-                    tmp_buf = ggml_backend_buft_alloc_buffer(cpu_buft, cpu_size);
-                    if (tmp_buf) {
-                        types_changed = true;
-                    }
-                }
-                if (!tmp_buf) {
-                    t->type = sv.orig_type;
-                    for (int d = 0; d < 4; ++d) {
-                        t->nb[d] = sv.orig_nb[d];
-                    }
-                    err = "swapper: failed to allocate standalone buffer (" + std::to_string(need_size) + " bytes) on " + ggml_backend_buft_name(buft);
-                    restore(err);
+                if (!restore_saved_entry(sv, source, err)) {
                     return false;
                 }
-                sv.temp_buffer = tmp_buf;
-
-                if (sv.orig_type != eff_type) {
-                    types_changed = true;
-                }
-                t->buffer = tmp_buf;
-                t->data   = ggml_backend_buffer_get_base(tmp_buf);
-                ggml_backend_buffer_init_tensor(tmp_buf, t);
-                ggml_backend_tensor_set(t, quantized_all.data(), 0, q_total_bytes);
-
-                saved.push_back(std::move(sv));
+            } else {
+                kept.push_back(std::move(sv));
             }
         }
+        saved = std::move(kept);
+        for (const auto & name : to_restore) {
+            applied_types.erase(name);
+        }
+    }
+
+    // 3. Swap only added or changed tensors
+    for (const auto & [name, eff_type] : desired) {
+        const auto it = applied_types.find(name);
+        if (it != applied_types.end() && it->second == eff_type) {
+            continue; // already loaded at exact target quant type!
+        }
+        bool local_changed = false;
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err)) {
+            return false;
+        }
+        if (local_changed) {
+            any_type_changed = true;
+            types_changed    = true;
+        }
+        applied_types[name] = eff_type;
+        ++n_tensors_swapped;
     }
     return true;
 }
@@ -844,46 +1026,12 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
 bool quant_advisor_swap_guard::restore(std::string & err) {
     bool all_ok = true;
     for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
-        auto & sv = *it;
-        if (!sv.tensor) {
-            continue;
-        }
-        if (sv.in_place) {
-            if (source) {
-                const auto * st = source->find(sv.src_name);
-                if (st && !st->from_bridge) {
-                    std::ifstream fin(st->path, std::ios::binary);
-                    if (fin) {
-                        const int64_t n_rows     = st->ne[1] * st->ne[2] * st->ne[3];
-                        const size_t  row_bytes  = ggml_row_size(st->type, st->ne[0]);
-                        const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((64ull * 1024 * 1024) / std::max<size_t>(1, row_bytes)));
-                        std::vector<uint8_t> buf;
-                        for (int64_t r0 = 0; r0 < n_rows; r0 += slice_rows) {
-                            const int64_t nr = std::min(slice_rows, n_rows - r0);
-                            if (read_gguf_raw_rows(fin, *st, r0, nr, buf)) {
-                                ggml_backend_tensor_set(sv.tensor, buf.data(), (size_t) r0 * row_bytes, buf.size());
-                            } else {
-                                err    = "swapper: failed restoring " + sv.src_name;
-                                all_ok = false;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            sv.tensor->type   = sv.orig_type;
-            for (int d = 0; d < 4; ++d) {
-                sv.tensor->nb[d] = sv.orig_nb[d];
-            }
-            sv.tensor->data   = sv.orig_data;
-            sv.tensor->buffer = sv.orig_buffer;
-            if (sv.temp_buffer) {
-                ggml_backend_buffer_free(sv.temp_buffer);
-                sv.temp_buffer = nullptr;
-            }
+        if (!restore_saved_entry(*it, source, err)) {
+            all_ok = false;
         }
     }
     saved.clear();
+    applied_types.clear();
     types_changed = false;
     return all_ok;
 }

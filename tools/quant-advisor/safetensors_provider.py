@@ -39,7 +39,12 @@ def setup_repo_imports(repo_root: Path) -> None:
     sys.path.insert(0, str(repo_root))
 
 
-def load_lazy_model(dir_model: Path, no_merge_shared: bool) -> dict[str, Any]:
+def load_lazy_model(
+    dir_model: Path,
+    no_merge_shared: bool,
+    lora_path: Path | None = None,
+    lora_scale: float = 1.0,
+) -> dict[str, Any]:
     import gguf
     from conversion import ModelBase, ModelType, get_model_architecture, get_model_class
 
@@ -60,6 +65,11 @@ def load_lazy_model(dir_model: Path, no_merge_shared: bool) -> dict[str, Any]:
         )
         if no_merge_shared and hasattr(model, "_SHARED_INPUT_MERGES"):
             model._SHARED_INPUT_MERGES = ()
+        if lora_path is not None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from lora_merge import attach_lazy_lora
+
+            attach_lazy_lora(model, lora_path, lora_scale=lora_scale)
         model.prepare_tensors()
 
         lazy_map: dict[str, Any] = {}
@@ -95,12 +105,14 @@ def main() -> int:
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--repo-root", required=True, type=Path)
     parser.add_argument("--no-merge-shared", action="store_true")
+    parser.add_argument("--lora", type=Path, default=None)
+    parser.add_argument("--lora-scale", type=float, default=1.0)
     args = parser.parse_args()
 
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="safetensors_provider: %(message)s")
     setup_repo_imports(args.repo_root)
 
-    lazy_map = load_lazy_model(args.model_dir, args.no_merge_shared)
+    lazy_map = load_lazy_model(args.model_dir, args.no_merge_shared, args.lora, args.lora_scale)
 
     # Single-tensor cache so consecutive row-slices of the same tensor only materialize once
     cached_name: str | None = None

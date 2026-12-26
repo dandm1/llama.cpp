@@ -72,13 +72,15 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
     quant_advisor_eval_session sess;
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
-                   opts.n_gpu_layers, opts.n_threads, res.error, opts.source_opts)) {
+                   opts.n_gpu_layers, opts.n_threads, res.error, opts.source_opts,
+                   opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path)) {
         return res;
     }
 
-    // 1. Measure true whole-model quality of the incoming recipe via simultaneous hot-swap
+    // 1. Measure true whole-model quality of the incoming recipe via incremental hot-swap
     quant_advisor_metrics cur_metrics;
-    if (!sess.evaluate_overrides(recipe_to_tensor_overrides(inv, rec.group_types), cur_metrics, res.error)) {
+    size_t n_swapped = 0;
+    if (!sess.evaluate_overrides_incremental(recipe_to_tensor_overrides(inv, rec.group_types), cur_metrics, n_swapped, res.error)) {
         return res;
     }
     double cur_score = composite_real_score(cur_metrics, opts.solve_opts);
@@ -87,8 +89,8 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
         ? (res.initial_real_kld / rec.predicted_metrics.mean_kld)
         : 1.0;
 
-    LOG_INF("%s: initial recipe real KLD=%.6e (predicted=%.6e, interaction_ratio=%.2fx, p95=%.6e, top1_drop=%.4f)\n",
-        __func__, res.initial_real_kld, rec.predicted_metrics.mean_kld, res.interaction_ratio,
+    LOG_INF("%s: initial recipe (swapped %zu tensors): real KLD=%.6e (predicted=%.6e, interaction_ratio=%.2fx, p95=%.6e, top1_drop=%.4f)\n",
+        __func__, n_swapped, res.initial_real_kld, rec.predicted_metrics.mean_kld, res.interaction_ratio,
         cur_metrics.overall.p95_kld, cur_metrics.overall.top1_drop);
 
     // 2. Trust-Region Sequential MILP: re-linearize locally around current recipe & verify every step on real KLD
@@ -111,9 +113,10 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
             break;
         }
 
-        // Measure REAL whole-model KLD of proposed step
+        // Measure REAL whole-model KLD of proposed step (delta swap: only changed groups!)
         quant_advisor_metrics prop_metrics;
-        if (!sess.evaluate_overrides(recipe_to_tensor_overrides(inv, prop.recipe.group_types), prop_metrics, res.error)) {
+        size_t tr_swapped = 0;
+        if (!sess.evaluate_overrides_incremental(recipe_to_tensor_overrides(inv, prop.recipe.group_types), prop_metrics, tr_swapped, res.error)) {
             return res;
         }
         const double prop_score = composite_real_score(prop_metrics, opts.solve_opts);
@@ -121,8 +124,8 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
         const double pred_imp   = std::max(1e-9, rec.predicted_metrics.mean_kld - prop.recipe.predicted_metrics.mean_kld);
         const double rho        = actual_imp / pred_imp;
 
-        LOG_INF("%s: TR iter %d (K=%d): real_score %.6e -> %.6e (actual_imp=%+.6e, rho=%.2f)\n",
-            __func__, iter, K, cur_score, prop_score, actual_imp, rho);
+        LOG_INF("%s: TR iter %d (K=%d, delta_swapped=%zu): real_score %.6e -> %.6e (actual_imp=%+.6e, rho=%.2f)\n",
+            __func__, iter, K, tr_swapped, cur_score, prop_score, actual_imp, rho);
 
         if (actual_imp > 0.0 && rho >= opts.min_accept_rho) {
             rec         = std::move(prop.recipe);
@@ -180,13 +183,14 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
             swaps_tried++;
 
             quant_advisor_metrics swap_m;
-            if (!sess.evaluate_overrides(recipe_to_tensor_overrides(inv, cand_types), swap_m, res.error)) {
+            size_t polish_swapped = 0;
+            if (!sess.evaluate_overrides_incremental(recipe_to_tensor_overrides(inv, cand_types), swap_m, polish_swapped, res.error)) {
                 return res;
             }
             const double swap_score = composite_real_score(swap_m, opts.solve_opts);
             if (swap_score < cur_score - 1e-7) {
-                LOG_INF("%s: accepted paired swap: %s (%s->%s) + %s (%s->%s), real_score %.6e -> %.6e\n",
-                    __func__, ga.id.c_str(), ggml_type_name(qa), ggml_type_name(qa_up),
+                LOG_INF("%s: accepted paired swap (delta_swapped=%zu): %s (%s->%s) + %s (%s->%s), real_score %.6e -> %.6e\n",
+                    __func__, polish_swapped, ga.id.c_str(), ggml_type_name(qa), ggml_type_name(qa_up),
                     gb.id.c_str(), ggml_type_name(qb), ggml_type_name(qb_dn), cur_score, swap_score);
                 rec.group_types = std::move(cand_types);
                 cur_metrics     = std::move(swap_m);
@@ -196,6 +200,10 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
             }
         }
     }
+
+    // Cleanly restore model tensors and release standalone swap buffers
+    std::string reset_err;
+    sess.reset_incremental_swaps(reset_err);
 
     // Finalize verified recipe & append record into sensitivity.json institutional memory
     rec.verified         = true;
@@ -257,6 +265,10 @@ bool quant_advisor_build(const quant_advisor_build_options & opts, std::string &
         }
         if (opts.source_opts.no_merge_shared) {
             cmd << " --no-merge-shared";
+        }
+        if (!opts.source_opts.lora_path.empty()) {
+            cmd << " --lora " << shell_quote(opts.source_opts.lora_path)
+                << " --lora-scale " << opts.source_opts.lora_scale;
         }
         if (opts.dry_run) {
             cmd << " --dry-run";

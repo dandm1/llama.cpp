@@ -11,6 +11,7 @@
 //      - Pareto frontier sweep monotonicity
 
 #include "imatrix_blend.h"
+#include "quant_probe.h"
 #include "quant_solve.h"
 #include "schema.h"
 
@@ -365,6 +366,49 @@ void test_glm_loop_exec_count_and_pinning() {
         looped_on_gpu, outer_on_gpu);
 }
 
+void test_ref_logits_binary_roundtrip() {
+    quant_advisor_ref_corpus c1;
+    c1.label     = "poetry";
+    c1.n_ctx     = 512;
+    c1.n_chunks  = 2;
+    c1.first_tok = 256;
+    c1.n_scored  = 4;
+    c1.n_vocab   = 8;
+    c1.tokens    = { 1, 2, 3, 4, 5, 6 };
+    c1.base_logp = { 100, 200, 300, 400, 500, 600, 700, 800 };
+    c1.ref_top1  = { 3, 7 };
+
+    quant_advisor_ref_corpus c2;
+    c2.label     = "long_ctx";
+    c2.n_ctx     = 4096;
+    c2.n_chunks  = 1;
+    c2.first_tok = 2048;
+    c2.n_scored  = 2;
+    c2.n_vocab   = 8;
+    c2.tokens    = { 9, 10, 11 };
+    c2.base_logp = { 42, 43, 44, 45 };
+    c2.ref_top1  = { 1 };
+
+    const std::string path = (std::filesystem::temp_directory_path() / "qa_test_ref_logits.bin").string();
+    std::string err;
+    CHECK(quant_advisor_save_ref_logits({ c1, c2 }, path, err));
+
+    std::vector<quant_advisor_ref_corpus> loaded;
+    CHECK(quant_advisor_load_ref_logits(path, loaded, err));
+    CHECK(loaded.size() == 2);
+    CHECK(loaded[0].label == "poetry");
+    CHECK(loaded[0].n_ctx == 512);
+    CHECK(loaded[0].tokens == c1.tokens);
+    CHECK(loaded[0].base_logp == c1.base_logp);
+    CHECK(loaded[0].ref_top1 == c1.ref_top1);
+    CHECK(loaded[1].label == "long_ctx");
+    CHECK(loaded[1].n_ctx == 4096);
+    CHECK(loaded[1].ref_top1 == c2.ref_top1);
+
+    std::filesystem::remove(path);
+    std::printf("[PASS] test_ref_logits_binary_roundtrip\n");
+}
+
 } // namespace
 
 int main() {
@@ -372,6 +416,7 @@ int main() {
     test_imatrix_blending_roundtrip();
     test_offline_solver_domain_weights_and_soft_gates();
     test_glm_loop_exec_count_and_pinning();
+    test_ref_logits_binary_roundtrip();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

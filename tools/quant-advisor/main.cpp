@@ -38,7 +38,8 @@ void print_help() {
         "  profile        Measure Tier-0 MSE + multi-corpus KLD/p95/Top-1 sensitivities via hot-swap\n"
         "  solve          Offline HiGHS joint (device, quant_type) MILP + Pareto frontier (no GPU/weights)\n"
         "  verify         Trust-Region real-KLD optimization + whole-model paired swap polish\n"
-        "  build          Invoke llama-quantize from a verified recipe_<host>.json\n\n"
+        "  eval-gguf      Read-only whole-model KLD/Top-1 evaluation of any GGUF (supports saved ref logits)\n"
+        "  build          Invoke llama-quantize or safetensors streamer from a verified recipe_<host>.json\n\n"
         "Run 'llama-quant-advisor <command> --help' for command-specific options.\n");
 }
 
@@ -203,8 +204,13 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--no-kv-probe")                 { opts.probe_kv         = false; }
         else if (a == "--mse-only")                    { opts.mse_only         = true; }
         else if (a == "--skip-mse")                    { opts.skip_mse         = true; }
+        else if (a == "--parse-special")               { opts.parse_special    = true; }
+        else if (a == "--save-ref-logits" && i + 1 < argc) { opts.save_ref_logits_path = argv[++i]; }
+        else if (a == "--load-ref-logits" && i + 1 < argc) { opts.load_ref_logits_path = argv[++i]; }
         else if (a == "--python" && i + 1 < argc)      { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")             { opts.source_opts.no_merge_shared = true; }
+        else if (a == "--lora" && i + 1 < argc)        { opts.source_opts.lora_path = argv[++i]; }
+        else if (a == "--lora-scale" && i + 1 < argc)  { opts.source_opts.lora_scale = std::stof(argv[++i]); }
     }
     if (opts.work_model_path.empty()) {
         opts.work_model_path = opts.source_gguf_path;
@@ -359,8 +365,13 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--ladder" && i + 1 < argc)        { opts.solve_opts.ladder = quant_advisor_parse_ladder(argv[++i]); }
         else if (a == "--min-gen-tps" && i + 1 < argc)   { opts.solve_opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.solve_opts.min_gen_tps = std::stod(argv[++i]); }
         else if (a == "--solve-ctx" && i + 1 < argc)     { opts.solve_opts.n_ctx = (uint32_t) std::stoul(argv[++i]); }
+        else if (a == "--parse-special")                 { opts.parse_special = true; }
+        else if (a == "--save-ref-logits" && i + 1 < argc) { opts.save_ref_logits_path = argv[++i]; }
+        else if (a == "--load-ref-logits" && i + 1 < argc) { opts.load_ref_logits_path = argv[++i]; }
         else if (a == "--python" && i + 1 < argc)        { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")               { opts.source_opts.no_merge_shared = true; }
+        else if (a == "--lora" && i + 1 < argc)          { opts.source_opts.lora_path = argv[++i]; }
+        else if (a == "--lora-scale" && i + 1 < argc)    { opts.source_opts.lora_scale = std::stof(argv[++i]); }
     }
     if (!imat_spec.empty()) {
         opts.imatrix_sources = quant_advisor_parse_imatrix_spec(imat_spec);
@@ -376,6 +387,74 @@ int cmd_verify(int argc, char ** argv) {
     std::printf("Verified recipe: real KLD %.6e -> %.6e (initial interaction=%.2fx, TR_steps=%d, swaps=%d)\n",
         res.initial_real_kld, res.final_real_kld, res.interaction_ratio,
         res.trust_iters_accepted, res.swaps_accepted);
+    return 0;
+}
+
+int cmd_eval_gguf(int argc, char ** argv) {
+    quant_advisor_eval_gguf_options opts;
+    int default_chunks = 4;
+    std::string corpora_spec, out_json;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            std::printf(
+                "usage: llama-quant-advisor eval-gguf -m <cand.gguf> [--ref-model <ref.gguf> --corpora ...]\n"
+                "         [--load-ref-logits ref.bin] [--save-ref-logits ref.bin] [--parse-special]\n"
+                "         [--ctx 512] [--batch 512] [--ngl -1] [--kv-k f16] [--kv-v f16] [-o metrics.json]\n");
+            return 0;
+        } else if ((a == "-m" || a == "--model") && i + 1 < argc) { opts.model_path = argv[++i]; }
+        else if (a == "--ref-model" && i + 1 < argc)              { opts.ref_model_path = argv[++i]; }
+        else if (a == "--save-ref-logits" && i + 1 < argc)        { opts.save_ref_logits_path = argv[++i]; }
+        else if (a == "--load-ref-logits" && i + 1 < argc)        { opts.load_ref_logits_path = argv[++i]; }
+        else if (a == "--corpora" && i + 1 < argc)                { corpora_spec = argv[++i]; }
+        else if (a == "--chunks" && i + 1 < argc)                 { default_chunks = std::stoi(argv[++i]); }
+        else if (a == "--ctx" && i + 1 < argc)                    { opts.n_ctx = std::stoi(argv[++i]); }
+        else if (a == "--batch" && i + 1 < argc)                  { opts.n_batch = std::stoi(argv[++i]); }
+        else if (a == "--ngl" && i + 1 < argc)                    { opts.n_gpu_layers = std::stoi(argv[++i]); }
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
+        else if (a == "--kv-k" && i + 1 < argc)                   { opts.type_k = quant_advisor_parse_type(argv[++i]); }
+        else if (a == "--kv-v" && i + 1 < argc)                   { opts.type_v = quant_advisor_parse_type(argv[++i]); }
+        else if (a == "--parse-special")                          { opts.parse_special = true; }
+        else if ((a == "-o" || a == "--out") && i + 1 < argc)     { out_json = argv[++i]; }
+    }
+    if (!corpora_spec.empty()) {
+        opts.corpora = quant_advisor_parse_corpora(corpora_spec, default_chunks);
+    }
+    quant_advisor_metrics m;
+    std::string err;
+    if (!quant_advisor_eval_gguf(opts, m, err)) {
+        std::fprintf(stderr, "eval-gguf failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("eval-gguf overall: mean_kld=%.6e p95_kld=%.6e max_kld=%.6e top1_drop=%.4f top5_drop=%.4f (n=%lld)\n",
+        m.overall.mean_kld, m.overall.p95_kld, m.overall.max_kld,
+        m.overall.top1_drop, m.overall.top5_drop, (long long) m.overall.n_tokens);
+    for (const auto & [lbl, cm] : m.by_corpus) {
+        std::printf("  %-14s mean_kld=%.6e p95_kld=%.6e top1_drop=%.4f (n=%lld)\n",
+            lbl.c_str(), cm.mean_kld, cm.p95_kld, cm.top1_drop, (long long) cm.n_tokens);
+    }
+    if (!out_json.empty()) {
+        std::ofstream fout(out_json);
+        fout << "{\n"
+             << "  \"overall\": {\"mean_kld\": " << m.overall.mean_kld
+             << ", \"p95_kld\": " << m.overall.p95_kld
+             << ", \"max_kld\": " << m.overall.max_kld
+             << ", \"top1_drop\": " << m.overall.top1_drop
+             << ", \"top5_drop\": " << m.overall.top5_drop
+             << ", \"n_tokens\": " << m.overall.n_tokens << "},\n"
+             << "  \"by_corpus\": {\n";
+        size_t idx = 0;
+        for (const auto & [lbl, cm] : m.by_corpus) {
+            fout << "    \"" << lbl << "\": {\"mean_kld\": " << cm.mean_kld
+                 << ", \"p95_kld\": " << cm.p95_kld
+                 << ", \"max_kld\": " << cm.max_kld
+                 << ", \"top1_drop\": " << cm.top1_drop
+                 << ", \"top5_drop\": " << cm.top5_drop
+                 << ", \"n_tokens\": " << cm.n_tokens << "}"
+                 << (++idx < m.by_corpus.size() ? "," : "") << "\n";
+        }
+        fout << "  }\n}\n";
+    }
     return 0;
 }
 
@@ -395,6 +474,8 @@ int cmd_build(int argc, char ** argv) {
         else if (a == "--dry-run")                        { opts.dry_run          = true; }
         else if (a == "--python" && i + 1 < argc)         { opts.source_opts.python_bin = argv[++i]; }
         else if (a == "--no-merge-shared")                { opts.source_opts.no_merge_shared = true; }
+        else if (a == "--lora" && i + 1 < argc)           { opts.source_opts.lora_path = argv[++i]; }
+        else if (a == "--lora-scale" && i + 1 < argc)     { opts.source_opts.lora_scale = std::stof(argv[++i]); }
     }
     std::string cmd_out, err;
     if (!quant_advisor_build(opts, cmd_out, err)) {
@@ -424,6 +505,7 @@ int main(int argc, char ** argv) {
     if (cmd == "profile")       { return cmd_profile(argc, argv); }
     if (cmd == "solve")         { return cmd_solve(argc, argv); }
     if (cmd == "verify")        { return cmd_verify(argc, argv); }
+    if (cmd == "eval-gguf")     { return cmd_eval_gguf(argc, argv); }
     if (cmd == "build")         { return cmd_build(argc, argv); }
 
     std::fprintf(stderr, "unknown command '%s'\n", cmd.c_str());

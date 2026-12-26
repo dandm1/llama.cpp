@@ -33,6 +33,8 @@ struct quant_advisor_source_options {
     std::string python_bin;            // empty = auto-detect (QUANT_ADVISOR_PYTHON / vllm / llamacpp / python3)
     std::string repo_root;             // empty = auto-detect llama.cpp repo containing conversion/
     bool        no_merge_shared = false;
+    std::string lora_path;             // optional PEFT LoRA adapter dir or adapter_model.safetensors
+    float       lora_scale      = 1.0f;
 };
 
 // Locate Python interpreter and llama.cpp repo root (shared by swapper & build)
@@ -45,6 +47,7 @@ struct quant_advisor_source_index {
 
     std::map<std::string, quant_advisor_source_tensor> tensors;
     bool                                               is_safetensors = false;
+    bool                                               has_lora       = false;
     std::unique_ptr<bridge_proc>                       bridge;
 
     quant_advisor_source_index();
@@ -95,6 +98,7 @@ struct quant_advisor_saved_tensor {
 struct quant_advisor_swap_guard {
     const quant_advisor_source_index *      source = nullptr;
     std::vector<quant_advisor_saved_tensor> saved;
+    std::map<std::string, ggml_type>        applied_types;
     bool                                    types_changed = false;
 
     quant_advisor_swap_guard() = default;
@@ -109,6 +113,17 @@ struct quant_advisor_swap_guard {
                const std::map<std::string, ggml_type> & overrides,
                std::string & err,
                int n_threads = 0);
+
+    // Incrementally transition active swaps to match `target_overrides`, restoring only
+    // removed/changed tensors and re-quantizing only added/changed tensors.
+    bool apply_delta(const llama_model * model,
+                     const quant_advisor_source_index & src,
+                     const quant_advisor_blended_imatrix * imat,
+                     const std::map<std::string, ggml_type> & target_overrides,
+                     bool & any_type_changed,
+                     size_t & n_tensors_swapped,
+                     std::string & err,
+                     int n_threads = 0);
 
     bool restore(std::string & err);
 };

@@ -212,6 +212,8 @@ def main() -> int:
     parser.add_argument("--imatrix", type=Path, default=None)
     parser.add_argument("--ggml-lib", type=Path, default=None)
     parser.add_argument("--no-merge-shared", action="store_true")
+    parser.add_argument("--lora", type=Path, default=None, help="optional PEFT LoRA adapter dir or adapter_model.safetensors")
+    parser.add_argument("--lora-scale", type=float, default=1.0, help="LoRA merge scale multiplier (default: 1.0)")
     parser.add_argument("--default-type", type=str, default="", help="optional fallback type for 2D/3D weights not in recipe")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -259,6 +261,11 @@ def main() -> int:
         )
         if args.no_merge_shared and hasattr(model, "_SHARED_INPUT_MERGES"):
             model._SHARED_INPUT_MERGES = ()
+        if args.lora is not None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from lora_merge import attach_lazy_lora
+
+            attach_lazy_lora(model, args.lora, lora_scale=args.lora_scale)
         model.set_vocab()
         model.set_gguf_parameters()
         model.prepare_tensors()

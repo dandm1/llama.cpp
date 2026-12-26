@@ -35,7 +35,15 @@ struct quant_advisor_ref_corpus {
     std::vector<int32_t>     ref_top1;  // [n_chunks * n_scored] argmax token id of reference model
 };
 
-// Reusable whole-model evaluator shared by `profile` and `verify` (Trust-Region + Swap Polish)
+// Binary persistence of captured reference logits (reusable across profile, verify, and offline eval-gguf)
+bool quant_advisor_save_ref_logits(const std::vector<quant_advisor_ref_corpus> & ref_corpora,
+                                   const std::string & path,
+                                   std::string & err);
+bool quant_advisor_load_ref_logits(const std::string & path,
+                                   std::vector<quant_advisor_ref_corpus> & ref_corpora,
+                                   std::string & err);
+
+// Reusable whole-model evaluator shared by `profile`, `verify`, and `eval-gguf`
 struct quant_advisor_eval_session {
     llama_model *                      model     = nullptr;
     llama_context *                    ctx       = nullptr;
@@ -44,13 +52,14 @@ struct quant_advisor_eval_session {
     quant_advisor_blended_imatrix      imatrix;
     bool                               has_imatrix = false;
     std::vector<quant_advisor_ref_corpus> ref_corpora;
+    quant_advisor_swap_guard           active_guard;
     int                                n_threads = 0;
 
     ~quant_advisor_eval_session();
 
     // Load working model, index source GGUF, optionally blend imatrix, and compute/load reference logits.
-    // If ref_model_path != work_model_path, reference logits are computed on ref_model_path first (then freed),
-    // then work_model_path is loaded for fast in-RAM+VRAM probing.
+    // If load_ref_logits_path is non-empty, skips loading ref_model completely and loads saved logits.
+    // If save_ref_logits_path is non-empty, writes captured reference logits to disk atomically.
     bool init(const std::string & work_model_path,
               const std::string & source_gguf_path,
               const std::string & ref_model_path,
@@ -61,7 +70,10 @@ struct quant_advisor_eval_session {
               int32_t n_gpu_layers,
               int     n_threads_in,
               std::string & err,
-              const quant_advisor_source_options & source_opts = {});
+              const quant_advisor_source_options & source_opts = {},
+              bool parse_special = false,
+              const std::string & save_ref_logits_path = "",
+              const std::string & load_ref_logits_path = "");
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -70,6 +82,15 @@ struct quant_advisor_eval_session {
     bool evaluate_overrides(const std::map<std::string, ggml_type> & overrides,
                             quant_advisor_metrics & out,
                             std::string & err);
+
+    // Incrementally transition active_guard to `overrides` (re-swapping only changed tensors) and evaluate.
+    bool evaluate_overrides_incremental(const std::map<std::string, ggml_type> & overrides,
+                                        quant_advisor_metrics & out,
+                                        size_t & n_swapped,
+                                        std::string & err);
+
+    // Restore any active incremental swaps and free temporary buffers.
+    bool reset_incremental_swaps(std::string & err);
 
     // Re-create llama_context (fast, <1s) after a Path B tensor type change or KV type change
     bool rebuild_context(ggml_type type_k, ggml_type type_v, std::string & err);
@@ -93,9 +114,32 @@ struct quant_advisor_profile_options {
     int32_t kv_eval_ctx   = 4096;
     bool    mse_only      = false; // Tier-0 CPU imatrix-MSE only (fast dry run, zero inference)
     bool    skip_mse      = false; // skip Tier-0 MSE and run direct GPU KLD probing only
+    bool    parse_special = false; // tokenize special chat control tags (<think>, <|assistant|>, etc.)
+    std::string save_ref_logits_path;
+    std::string load_ref_logits_path;
     quant_advisor_source_options source_opts;
 };
 
 bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                            quant_advisor_sensitivity & out,
                            std::string & err);
+
+// Read-only whole-model GGUF evaluation against saved reference logits or a reference GGUF
+struct quant_advisor_eval_gguf_options {
+    std::string model_path;
+    std::string ref_model_path;
+    std::string save_ref_logits_path;
+    std::string load_ref_logits_path;
+    std::vector<quant_advisor_corpus_file> corpora;
+    int32_t   n_ctx         = 512;
+    int32_t   n_batch       = 512;
+    int32_t   n_gpu_layers  = -1;
+    int       n_threads     = 0;
+    ggml_type type_k        = GGML_TYPE_F16;
+    ggml_type type_v        = GGML_TYPE_F16;
+    bool      parse_special = false;
+};
+
+bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
+                             quant_advisor_metrics & out,
+                             std::string & err);
