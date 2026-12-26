@@ -62,6 +62,38 @@ def setup_repo_imports(repo_root: Path) -> None:
     sys.path.insert(0, str(repo_root))
 
 
+def install_tokenizers_backend_compat() -> None:
+    """Allow transformers 4.x to load transformers 5.x `TokenizersBackend` checkpoints via PreTrainedTokenizerFast."""
+    import transformers
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    if hasattr(transformers, "TokenizersBackend"):
+        return
+    orig_from_pretrained = AutoTokenizer.from_pretrained.__func__
+
+    @classmethod  # type: ignore[misc]
+    def _patched_from_pretrained(cls: Any, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs)
+        except ValueError as exc:
+            if "TokenizersBackend" not in str(exc):
+                raise
+            p = Path(pretrained_model_name_or_path)
+            tok_file = p / "tokenizer.json"
+            if not tok_file.is_file():
+                raise
+            cfg_file = p / "tokenizer_config.json"
+            extra: dict[str, Any] = {}
+            if cfg_file.is_file():
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                for k in ("eos_token", "pad_token", "bos_token", "unk_token", "clean_up_tokenization_spaces"):
+                    if k in cfg and cfg[k] is not None:
+                        extra[k] = cfg[k]
+            return PreTrainedTokenizerFast(tokenizer_file=str(tok_file), **extra)
+
+    AutoTokenizer.from_pretrained = _patched_from_pretrained
+
+
 def load_ggml_lib(lib_path: Path) -> ctypes.CDLL:
     lib = ctypes.CDLL(str(lib_path))
     lib.ggml_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
@@ -224,6 +256,7 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="build_from_safetensors: %(message)s")
     setup_repo_imports(args.repo_root)
+    install_tokenizers_backend_compat()
 
     import gguf
     from conversion import ModelBase, ModelType, get_model_architecture, get_model_class
@@ -270,9 +303,8 @@ def main() -> int:
             from lora_merge import attach_lazy_lora
 
             attach_lazy_lora(model, args.lora, lora_scale=args.lora_scale)
-        model.set_vocab()
-        model.set_gguf_parameters()
         model.prepare_tensors()
+        model.prepare_metadata(vocab_only=False)
 
         # Replace every recipe-targeted tensor with a StreamingQuantizedTensor in-place
         n_replaced = 0
