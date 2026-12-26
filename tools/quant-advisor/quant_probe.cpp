@@ -495,7 +495,8 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       bool parse_special,
                                       const std::string & save_ref_logits_path,
                                       const std::string & load_ref_logits_path,
-                                      const std::vector<std::string> & tensor_buft_overrides) {
+                                      const std::vector<std::string> & tensor_buft_overrides,
+                                      bool skip_determinism_check) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -670,15 +671,17 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
     }
 
     // Determinism sanity check (two unmodified passes must match within tiny tolerance)
-    quant_advisor_metrics m1, m2;
-    if (!evaluate_current(m1, err) || !evaluate_current(m2, err)) {
-        return false;
-    }
-    if (std::abs(m1.overall.mean_kld - m2.overall.mean_kld) > 1e-6) {
-        LOG_WRN("%s: non-deterministic backend floor (%.6e vs %.6e)\n", __func__, m1.overall.mean_kld, m2.overall.mean_kld);
-    } else {
-        LOG_INF("%s: verified deterministic eval floor (mean_kld=%.6e, top1_drop=%.4f)\n",
-            __func__, m1.overall.mean_kld, m1.overall.top1_drop);
+    if (!skip_determinism_check) {
+        quant_advisor_metrics m1, m2;
+        if (!evaluate_current(m1, err) || !evaluate_current(m2, err)) {
+            return false;
+        }
+        if (std::abs(m1.overall.mean_kld - m2.overall.mean_kld) > 1e-6) {
+            LOG_WRN("%s: non-deterministic backend floor (%.6e vs %.6e)\n", __func__, m1.overall.mean_kld, m2.overall.mean_kld);
+        } else {
+            LOG_INF("%s: verified deterministic eval floor (mean_kld=%.6e, top1_drop=%.4f)\n",
+                __func__, m1.overall.mean_kld, m1.overall.top1_drop);
+        }
     }
     return true;
 }
@@ -1019,13 +1022,18 @@ bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
         err = "eval-gguf requires either --load-ref-logits or --corpora";
         return false;
     }
+    const bool capture_only = !opts.save_ref_logits_path.empty() && opts.ref_model_path.empty() && opts.load_ref_logits_path.empty();
     quant_advisor_eval_session sess;
     if (!sess.init(opts.model_path, /*source_gguf_path=*/"", opts.ref_model_path,
                    /*imatrix_sources=*/{}, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, err, {},
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
-                   opts.tensor_buft_overrides)) {
+                   opts.tensor_buft_overrides, /*skip_determinism_check=*/true)) {
         return false;
+    }
+    if (capture_only) {
+        out = quant_advisor_metrics{};
+        return true;
     }
     if (opts.type_k != GGML_TYPE_F16 || opts.type_v != GGML_TYPE_F16) {
         if (!sess.rebuild_context(opts.type_k, opts.type_v, err)) {

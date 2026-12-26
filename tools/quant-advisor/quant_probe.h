@@ -74,7 +74,8 @@ struct quant_advisor_eval_session {
               bool parse_special = false,
               const std::string & save_ref_logits_path = "",
               const std::string & load_ref_logits_path = "",
-              const std::vector<std::string> & tensor_buft_overrides = {});
+              const std::vector<std::string> & tensor_buft_overrides = {},
+              bool skip_determinism_check = false);
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
