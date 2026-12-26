@@ -211,7 +211,9 @@ std::string quant_advisor_classify_role(const std::string & name, fit_advisor_te
     if (name.find("_norm") != std::string::npos || name.find(".bias") != std::string::npos ||
         name.find("ssm_a") != std::string::npos || name.find("ssm_dt") != std::string::npos ||
         name.find("ssm_conv1d") != std::string::npos || name.find("enorm") != std::string::npos ||
-        name.find("hnorm") != std::string::npos) {
+        name.find("hnorm") != std::string::npos || name.rfind("loop_gate_", 0) == 0 ||
+        name.find(".loop_") != std::string::npos || name.find("indexer.k_proj") != std::string::npos ||
+        name.find("indexer.q_proj") != std::string::npos) {
         return "norm";
     }
     if (name.find("ssm_out") != std::string::npos) {

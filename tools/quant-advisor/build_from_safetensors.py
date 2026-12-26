@@ -270,7 +270,7 @@ def main() -> int:
             for name, ti in shard.items():
                 req = tensor_types.get(name)
                 if req is None and args.default_type and len(ti.shape) >= 2 and name.endswith(".weight"):
-                    if not any(k in name for k in ("_norm", "ssm_conv1d", "ssm_alpha", "ssm_beta", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm")):
+                    if not any(k in name for k in ("_norm", "ssm_conv1d", "ssm_alpha", "ssm_beta", "loop_gate_", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm")):
                         req = args.default_type
                 if req is not None:
                     qtype_id, qenum = resolve_gguf_qtype(req)

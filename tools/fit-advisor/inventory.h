@@ -75,7 +75,10 @@ struct fit_advisor_inventory {
     std::string arch;
 
     uint32_t n_layer       = 0; // regular transformer layers
-    uint32_t n_layer_nextn = 0; // MTP layers stored after the regular ones (blk.n_layer, ...)
+    uint32_t n_layer_nextn = 0;
+    uint32_t loop_start    = 0;
+    uint32_t loop_end      = 0;
+    uint32_t loop_count    = 1; // MTP layers stored after the regular ones (blk.n_layer, ...)
     uint32_t n_expert      = 0;
     uint32_t n_expert_used = 0; // experts read per token, 0 for dense models
     uint32_t n_ff_exp      = 0; // feed-forward width of one expert, 0 for dense models

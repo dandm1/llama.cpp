@@ -474,7 +474,8 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             }
         }
         for (uint32_t il = 0; il < n_layers; ++il) {
-            r.emplace_back(layer_var_base + (int) (il * n_dev + d), (double) layer_kv_bytes[il] / (double) MB);
+            const double exec_mult = (il < inv.layer_exec_count.size()) ? (double) std::max(1u, inv.layer_exec_count[il]) : 1.0;
+            r.emplace_back(layer_var_base + (int) (il * n_dev + d), (double) layer_kv_bytes[il] * exec_mult / (double) MB);
         }
         add_row(-kHighsInf, (double) avail_bytes / (double) MB, std::move(r));
     }

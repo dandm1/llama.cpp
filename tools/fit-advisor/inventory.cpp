@@ -157,6 +157,9 @@ static void add_shard(fit_advisor_inventory & inv, const std::string & path, boo
         inv.n_layer_nextn = (uint32_t) get_kv_uint(ctx, inv.arch + ".nextn_predict_layers", 0);
         inv.n_layer_nextn = std::min(inv.n_layer_nextn, n_layer_all);
         inv.n_layer       = n_layer_all - inv.n_layer_nextn;
+        inv.loop_start    = (uint32_t) get_kv_uint(ctx, inv.arch + ".loop.start", 0);
+        inv.loop_end      = (uint32_t) get_kv_uint(ctx, inv.arch + ".loop.end",   0);
+        inv.loop_count    = std::max<uint32_t>(1, (uint32_t) get_kv_uint(ctx, inv.arch + ".loop.count", 1));
         inv.n_expert      = (uint32_t) get_kv_uint(ctx, inv.arch + ".expert_count",         0);
         inv.n_expert_used = (uint32_t) get_kv_uint(ctx, inv.arch + ".expert_used_count",    0);
         inv.n_embd        = (uint32_t) get_kv_uint(ctx, inv.arch + ".embedding_length",     0);
@@ -247,6 +250,11 @@ fit_advisor_inventory fit_advisor_inventory_load(const std::vector<std::string> 
         inv.n_layer_nextn = n_layers_seen - inv.n_layer;
     }
     inv.layers.assign(inv.n_layer + inv.n_layer_nextn, {});
+    if (inv.loop_count > 1 && inv.loop_end > inv.loop_start) {
+        for (uint32_t il = inv.loop_start; il < inv.loop_end && il < inv.layers.size(); ++il) {
+            inv.layers[il].exec_count = inv.loop_count;
+        }
+    }
     inv.components[0].n_layer = n_layers_seen;
 
     for (const auto & t : inv.tensors) {
