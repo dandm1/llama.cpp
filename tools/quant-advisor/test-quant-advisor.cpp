@@ -306,12 +306,72 @@ void test_offline_solver_domain_weights_and_soft_gates() {
         pareto.size(), n_changed);
 }
 
+void test_glm_loop_exec_count_and_pinning() {
+    // 1. Verify GLM-5.4 loop gates & indexer projections classify as pinned norm
+    CHECK(quant_advisor_classify_role("loop_gate_0.weight", FIT_ADVISOR_TENSOR_LAYER_OTHER) == "norm");
+    CHECK(quant_advisor_classify_role("loop_gate_1.weight", FIT_ADVISOR_TENSOR_LAYER_OTHER) == "norm");
+    CHECK(quant_advisor_classify_role("blk.3.indexer.k_proj.weight", FIT_ADVISOR_TENSOR_ATTN) == "norm");
+    CHECK(quant_advisor_classify_role("blk.3.indexer.q_proj.weight", FIT_ADVISOR_TENSOR_ATTN) == "norm");
+
+    // 2. Verify looped core layers (exec_count=2) get prioritized onto fast GPU over exec_count=1 layers
+    auto inv = make_synthetic_inventory(4, true); // layers 1 & 2 have exec_count=2, layers 0 & 3 have exec_count=1
+    // Uniform sensitivity across all 4 layers so placement is driven purely by exec_count=2 speed/KV priority
+    quant_advisor_sensitivity sens;
+    sens.model_name = "glm-loop-test";
+    quant_advisor_anchor a;
+    a.name = "anchor_4bpw";
+    a.base_bpw = 4.0;
+    for (const auto & g : inv.groups) {
+        if (g.pinned) { continue; }
+        for (const ggml_type q : quant_advisor_default_ladder()) {
+            const double bpw = 8.0 * (double) ggml_type_size(q) / (double) ggml_blck_size(q);
+            quant_advisor_probe_entry pe;
+            pe.group_id = g.id;
+            pe.type     = q;
+            pe.bytes    = inv.group_bytes(g, q);
+            pe.kld_probed = true;
+            pe.delta.overall.mean_kld = std::pow(2.0, 4.5 - bpw) * 1e-3;
+            a.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(a);
+
+    // 1 fast GPU whose usable VRAM (~220 MiB after 512M margin + 512M compute pad) fits only ~2 of the 4 layers + 16 GiB CPU
+    auto hw = make_heterogeneous_ampere_hw(2, 0, 16);
+    hw.devices.erase(hw.devices.begin() + 1); // keep only CUDA0 and CPU
+    hw.devices[0].total_memory = 1244ll * 1024ll * 1024ll;
+    hw.devices[0].free_memory  = 1244ll * 1024ll * 1024ll;
+
+    quant_advisor_solve_options opts;
+    opts.mode    = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+    opts.max_kld = 0.20;
+    opts.ladder  = { GGML_TYPE_Q4_K }; // fix quant type to isolate device placement!
+    opts.n_ctx   = 4096;
+    auto res = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(res.ok);
+
+    // Count how many groups from looped layers (L01, L02) vs non-looped layers (L00, L03) landed on CUDA0
+    int looped_on_gpu = 0, outer_on_gpu = 0;
+    for (const auto & [gid, dev] : res.recipe.group_devices) {
+        if (dev != "CUDA0") { continue; }
+        if (gid.rfind("L01_", 0) == 0 || gid.rfind("L02_", 0) == 0) {
+            ++looped_on_gpu;
+        } else if (gid.rfind("L00_", 0) == 0 || gid.rfind("L03_", 0) == 0) {
+            ++outer_on_gpu;
+        }
+    }
+    CHECK(looped_on_gpu > outer_on_gpu);
+    std::printf("[PASS] test_glm_loop_exec_count_and_pinning (looped_on_gpu=%d vs outer_on_gpu=%d)\n",
+        looped_on_gpu, outer_on_gpu);
+}
+
 } // namespace
 
 int main() {
     test_ladder_and_fallbacks();
     test_imatrix_blending_roundtrip();
     test_offline_solver_domain_weights_and_soft_gates();
+    test_glm_loop_exec_count_and_pinning();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
