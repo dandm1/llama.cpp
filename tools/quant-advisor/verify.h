@@ -31,6 +31,9 @@ struct quant_advisor_verify_options {
     int32_t n_batch              = 512;
     int32_t n_gpu_layers         = -1;
     int     n_threads            = 0;
+    int     n_quant_threads      = 0;
+    int     pack_chunks          = 1;
+    bool    op_offload           = true;
 
     int     max_trust_iters      = 3;   // Trust-Region Sequential MILP iterations
     int     initial_trust_radius = 8;   // max group changes K per step

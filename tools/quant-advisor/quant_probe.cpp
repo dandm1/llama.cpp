@@ -496,14 +496,21 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       const std::string & save_ref_logits_path,
                                       const std::string & load_ref_logits_path,
                                       const std::vector<std::string> & tensor_buft_overrides,
-                                      bool skip_determinism_check) {
+                                      bool skip_determinism_check,
+                                      int  pack_chunks,
+                                      bool op_offload,
+                                      int  n_quant_threads_in) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 #endif
     ggml_backend_load_all();
 
-    n_threads = n_threads_in > 0 ? n_threads_in : std::max(1, (int) std::thread::hardware_concurrency() - 1);
+    const int hw_conc = std::max(1, (int) std::thread::hardware_concurrency());
+    n_threads         = n_threads_in > 0 ? n_threads_in : std::max(1, hw_conc - 1);
+    n_quant_threads   = n_quant_threads_in > 0 ? n_quant_threads_in : hw_conc;
+    active_pack       = 1;
+    seq_batch         = std::max(n_batch, 64);
 
     if (!source_gguf_path.empty()) {
         if (!source.open(source_gguf_path, err, source_opts)) {
@@ -537,17 +544,34 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
         if (!quant_advisor_load_ref_logits(load_ref_logits_path, ref_corpora, err)) {
             return false;
         }
+        bool uniform_ctx = !ref_corpora.empty();
+        int  total_chunks = 0;
         for (const auto & rc : ref_corpora) {
             eff_ctx = std::max(eff_ctx, rc.n_ctx);
+            total_chunks += rc.n_chunks;
+            if (rc.n_ctx != ref_corpora.front().n_ctx) {
+                uniform_ctx = false;
+            }
         }
-        cparams                 = llama_context_default_params();
-        cparams.n_ctx           = (uint32_t) eff_ctx;
-        cparams.n_batch         = (uint32_t) std::min(n_batch, eff_ctx);
-        cparams.n_ubatch        = cparams.n_batch;
-        cparams.n_threads       = n_threads;
-        cparams.n_threads_batch = n_threads;
-        cparams.type_k          = GGML_TYPE_F16;
-        cparams.type_v          = GGML_TYPE_F16;
+        seq_batch = std::min(n_batch, eff_ctx);
+        if (pack_chunks > 1 && uniform_ctx && total_chunks > 1) {
+            active_pack = std::min(pack_chunks, total_chunks);
+        }
+        cparams                       = llama_context_default_params();
+        cparams.n_ctx                 = (uint32_t) (eff_ctx * active_pack);
+        cparams.n_batch               = (uint32_t) (seq_batch * active_pack);
+        cparams.n_ubatch              = cparams.n_batch;
+        cparams.n_seq_max             = (uint32_t) active_pack;
+        cparams.n_outputs_max         = 0;
+        cparams.n_outputs_max_per_seq = 0;
+        cparams.n_threads             = n_threads;
+        cparams.n_threads_batch       = n_threads;
+        cparams.op_offload            = op_offload;
+        cparams.type_k                = GGML_TYPE_F16;
+        cparams.type_v                = GGML_TYPE_F16;
+
+        LOG_INF("%s: eval session configured (pack_chunks=%d, n_ctx=%u, n_batch=%u, op_offload=%d, t_eval=%d, t_quant=%d)\n",
+            __func__, active_pack, cparams.n_ctx, cparams.n_batch, op_offload ? 1 : 0, n_threads, n_quant_threads);
 
         model = llama_model_load_from_file(work_model_path.c_str(), mparams);
         if (!model) {
@@ -575,6 +599,7 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
         cparams.n_ubatch        = cparams.n_batch;
         cparams.n_threads       = n_threads;
         cparams.n_threads_batch = n_threads;
+        cparams.op_offload      = op_offload;
         cparams.type_k          = GGML_TYPE_F16;
         cparams.type_v          = GGML_TYPE_F16;
 
@@ -690,6 +715,101 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
     out = quant_advisor_metrics{};
     std::vector<token_score> all_scores;
 
+    if (active_pack > 1 && !ref_corpora.empty()) {
+        struct chunk_job {
+            size_t  ci;
+            int32_t chunk;
+        };
+        std::vector<chunk_job> jobs;
+        std::vector<std::vector<token_score>> per_corpus(ref_corpora.size());
+        for (size_t ci = 0; ci < ref_corpora.size(); ++ci) {
+            const auto & rc = ref_corpora[ci];
+            per_corpus[ci].resize((size_t) rc.n_chunks * (size_t) rc.n_scored);
+            for (int32_t c = 0; c < rc.n_chunks; ++c) {
+                jobs.push_back({ ci, c });
+            }
+        }
+
+        const int32_t n_ctx_seq = ref_corpora.front().n_ctx;
+        const int32_t step      = std::min(seq_batch, n_ctx_seq - 1);
+        llama_batch batch       = llama_batch_init(step * active_pack, 0, 1);
+
+        for (size_t j0 = 0; j0 < jobs.size(); j0 += (size_t) active_pack) {
+            const int B = (int) std::min<size_t>((size_t) active_pack, jobs.size() - j0);
+            llama_memory_clear(llama_get_memory(ctx), true);
+
+            for (int32_t pos = 0; pos < n_ctx_seq - 1; pos += step) {
+                const int32_t cur = std::min(step, (n_ctx_seq - 1) - pos);
+                batch.n_tokens = 0;
+
+                struct score_item {
+                    int32_t bi;
+                    size_t  ci;
+                    size_t  idx;
+                };
+                std::vector<score_item> to_score;
+                to_score.reserve((size_t) B * (size_t) cur);
+
+                for (int s = 0; s < B; ++s) {
+                    const auto & job = jobs[j0 + (size_t) s];
+                    const auto & rc  = ref_corpora[job.ci];
+                    const int32_t chunk_off = job.chunk * rc.n_ctx;
+                    for (int32_t i = 0; i < cur; ++i) {
+                        const int32_t p          = pos + i;
+                        const bool    want_logit = p >= rc.first_tok;
+                        const int32_t bi         = batch.n_tokens++;
+                        batch.token[bi]          = rc.tokens[(size_t) (chunk_off + p)];
+                        batch.pos[bi]            = p;
+                        batch.n_seq_id[bi]       = 1;
+                        batch.seq_id[bi][0]      = s;
+                        batch.logits[bi]         = want_logit ? 1 : 0;
+                        if (want_logit) {
+                            const size_t idx = (size_t) job.chunk * (size_t) rc.n_scored + (size_t) (p - rc.first_tok);
+                            to_score.push_back({ bi, job.ci, idx });
+                        }
+                    }
+                }
+
+                if (llama_decode(ctx, batch) != 0) {
+                    llama_batch_free(batch);
+                    err = "llama_decode failed during packed multi-sequence evaluation";
+                    return false;
+                }
+
+                if (!to_score.empty()) {
+                    bool null_logit = false;
+                    parallel_for_n((int) to_score.size(), n_threads, [&](int k) {
+                        const auto & it = to_score[(size_t) k];
+                        const float * lg = llama_get_logits_ith(ctx, it.bi);
+                        if (!lg) {
+                            null_logit = true;
+                            return;
+                        }
+                        const auto & rc = ref_corpora[it.ci];
+                        per_corpus[it.ci][it.idx] = score_token_logits(
+                            rc.n_vocab,
+                            lg,
+                            rc.base_logp.data() + it.idx * (size_t) rc.n_vocab,
+                            rc.ref_top1[it.idx]);
+                    });
+                    if (null_logit) {
+                        llama_batch_free(batch);
+                        err = "null logits from llama_get_logits_ith during packed evaluation";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        llama_batch_free(batch);
+        for (size_t ci = 0; ci < ref_corpora.size(); ++ci) {
+            out.by_corpus[ref_corpora[ci].label] = aggregate_scores(per_corpus[ci]);
+            all_scores.insert(all_scores.end(), per_corpus[ci].begin(), per_corpus[ci].end());
+        }
+        out.overall = aggregate_scores(all_scores);
+        return true;
+    }
+
     for (const auto & rc : ref_corpora) {
         std::vector<token_score> c_scores((size_t) rc.n_chunks * (size_t) rc.n_scored);
         const bool ok = decode_corpus_chunks(ctx, rc.tokens, rc.n_ctx, rc.n_chunks, rc.first_tok,
@@ -717,7 +837,7 @@ bool quant_advisor_eval_session::evaluate_overrides(const std::map<std::string, 
                                                     quant_advisor_metrics & out,
                                                     std::string & err) {
     quant_advisor_swap_guard guard;
-    if (!guard.apply(model, source, has_imatrix ? &imatrix : nullptr, overrides, err, n_threads)) {
+    if (!guard.apply(model, source, has_imatrix ? &imatrix : nullptr, overrides, err, n_quant_threads)) {
         return false;
     }
     const bool need_rebuild = guard.types_changed;
@@ -749,7 +869,7 @@ bool quant_advisor_eval_session::evaluate_overrides_incremental(const std::map<s
                                                                 std::string & err) {
     bool type_changed = false;
     if (!active_guard.apply_delta(model, source, has_imatrix ? &imatrix : nullptr,
-                                  overrides, type_changed, n_swapped, err, n_threads)) {
+                                  overrides, type_changed, n_swapped, err, n_quant_threads)) {
         return false;
     }
     if (type_changed) {
@@ -876,7 +996,8 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, err, opts.source_opts,
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
-                   opts.tensor_buft_overrides)) {
+                   opts.tensor_buft_overrides, /*skip_determinism_check=*/false,
+                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads)) {
         return false;
     }
 
@@ -1028,7 +1149,8 @@ bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
                    /*imatrix_sources=*/{}, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, err, {},
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
-                   opts.tensor_buft_overrides, /*skip_determinism_check=*/true)) {
+                   opts.tensor_buft_overrides, /*skip_determinism_check=*/true,
+                   opts.pack_chunks, opts.op_offload)) {
         return false;
     }
     if (capture_only) {

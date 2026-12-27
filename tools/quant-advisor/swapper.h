@@ -63,6 +63,9 @@ struct quant_advisor_source_index {
     // Read rows [row0, row0 + nr) of tensor `name` as contiguous FP32 (works identically for GGUF & safetensors).
     bool read_rows_f32(const std::string & name, int64_t row0, int64_t nr, std::vector<float> & f32_out, std::string & err) const;
 
+    // Hint the safetensors bridge to materialize `name` asynchronously on a background thread (no-op for GGUF).
+    void prefetch(const std::string & name) const;
+
     // Tier-0 CPU heuristic: compute imatrix-weighted quantization MSE for tensor `name` at `target_type`.
     bool compute_imatrix_mse(const std::string & name,
                              ggml_type target_type,

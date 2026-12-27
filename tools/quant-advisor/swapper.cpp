@@ -466,6 +466,26 @@ bool quant_advisor_source_index::read_rows_f32(const std::string & name, int64_t
     return true;
 }
 
+void quant_advisor_source_index::prefetch(const std::string & name) const {
+#ifndef _WIN32
+    if (!is_safetensors || !bridge || bridge->in_fd < 0 || bridge->out_fd < 0) {
+        return;
+    }
+    const auto * st = find(name);
+    if (!st || !st->from_bridge) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(bridge->mu);
+    const std::string req = "PREFETCH " + name + "\n";
+    std::string ack;
+    if (write_all(bridge->in_fd, req.data(), req.size())) {
+        (void) read_line(bridge->out_fd, ack);
+    }
+#else
+    (void) name;
+#endif
+}
+
 bool quant_advisor_source_index::compute_imatrix_mse(const std::string & name,
                                                      ggml_type target_type,
                                                      const std::vector<float> & importance,
@@ -707,7 +727,8 @@ bool swap_single_tensor(const llama_model * model,
                         int nt,
                         std::vector<quant_advisor_saved_tensor> & saved,
                         bool & types_changed,
-                        std::string & err) {
+                        std::string & err,
+                        const std::string & prefetch_next = "") {
     const auto * st = src.find(name);
     if (!st) {
         err = "swapper: source tensor missing in index: " + name;
@@ -728,7 +749,7 @@ bool swap_single_tensor(const llama_model * model,
     const float * imat_ptr = (!imp.empty() && imp.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) ? imp.data() : nullptr;
 
     std::vector<uint8_t> quantized_all(q_total_bytes);
-    constexpr size_t slice_bytes   = 64ull * 1024 * 1024;
+    constexpr size_t slice_bytes   = 256ull * 1024 * 1024;
     constexpr int64_t rows_per_job = 64;
     const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
 
@@ -738,6 +759,10 @@ bool swap_single_tensor(const llama_model * model,
         const int64_t nr = std::min(rows_per_slice, n_rows - row0);
         if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
             return false;
+        }
+        if (row0 == 0 && !prefetch_next.empty()) {
+            // Current tensor is now materialized in provider cache; overlap next tensor's MXFP8 dequant with C++ quantization!
+            src.prefetch(prefetch_next);
         }
 
         std::vector<std::pair<int64_t, int64_t>> jobs;
@@ -886,8 +911,10 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
     source        = &src;
     types_changed = false;
 
-    const int nt = n_threads > 0 ? n_threads : std::max(1, (int) std::thread::hardware_concurrency() - 1);
+    const int nt = n_threads > 0 ? n_threads : std::max(1, (int) std::thread::hardware_concurrency());
 
+    std::vector<std::pair<std::string, ggml_type>> to_swap;
+    to_swap.reserve(overrides.size());
     for (const auto & [name, req_type] : overrides) {
         const auto * st = src.find(name);
         if (!st) {
@@ -914,8 +941,13 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
                 continue;
             }
         }
+        to_swap.emplace_back(name, eff_type);
+    }
 
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err)) {
+    for (size_t i = 0; i < to_swap.size(); ++i) {
+        const auto & [name, eff_type] = to_swap[i];
+        const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, next_name)) {
             restore(err);
             return false;
         }
@@ -1003,14 +1035,20 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
         }
     }
 
-    // 3. Swap only added or changed tensors
+    // 3. Swap only added or changed tensors (with async prefetch of the next tensor)
+    std::vector<std::pair<std::string, ggml_type>> to_swap;
     for (const auto & [name, eff_type] : desired) {
         const auto it = applied_types.find(name);
         if (it != applied_types.end() && it->second == eff_type) {
             continue; // already loaded at exact target quant type!
         }
+        to_swap.emplace_back(name, eff_type);
+    }
+    for (size_t i = 0; i < to_swap.size(); ++i) {
+        const auto & [name, eff_type] = to_swap[i];
+        const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
         bool local_changed = false;
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err)) {
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, next_name)) {
             return false;
         }
         if (local_changed) {

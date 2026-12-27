@@ -201,6 +201,9 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--batch" && i + 1 < argc)       { opts.n_batch          = std::stoi(argv[++i]); }
         else if (a == "--ngl" && i + 1 < argc)         { opts.n_gpu_layers     = std::stoi(argv[++i]); }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
+        else if (a == "--quant-threads" && i + 1 < argc) { opts.n_quant_threads = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)   { opts.pack_chunks     = std::stoi(argv[++i]); }
+        else if (a == "--no-op-offload")                 { opts.op_offload      = false; }
         else if (a == "--no-kv-probe")                 { opts.probe_kv         = false; }
         else if (a == "--mse-only")                    { opts.mse_only         = true; }
         else if (a == "--skip-mse")                    { opts.skip_mse         = true; }
@@ -359,6 +362,10 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--chunks" && i + 1 < argc)        { default_chunks           = std::stoi(argv[++i]); }
         else if (a == "--ctx" && i + 1 < argc)           { opts.n_ctx               = std::stoi(argv[++i]); }
         else if (a == "--ngl" && i + 1 < argc)           { opts.n_gpu_layers        = std::stoi(argv[++i]); }
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads  = std::stoi(argv[++i]); }
+        else if (a == "--quant-threads" && i + 1 < argc) { opts.n_quant_threads     = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)   { opts.pack_chunks         = std::stoi(argv[++i]); }
+        else if (a == "--no-op-offload")                 { opts.op_offload          = false; }
         else if (a == "--trust-iters" && i + 1 < argc)   { opts.max_trust_iters     = std::stoi(argv[++i]); }
         else if (a == "--trust-radius" && i + 1 < argc)  { opts.initial_trust_radius = std::stoi(argv[++i]); }
         else if (a == "--swap-polish" && i + 1 < argc)   { opts.max_swap_polish     = std::stoi(argv[++i]); }
@@ -414,6 +421,8 @@ int cmd_eval_gguf(int argc, char ** argv) {
         else if (a == "--batch" && i + 1 < argc)                  { opts.n_batch = std::stoi(argv[++i]); }
         else if (a == "--ngl" && i + 1 < argc)                    { opts.n_gpu_layers = std::stoi(argv[++i]); }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)            { opts.pack_chunks = std::stoi(argv[++i]); }
+        else if (a == "--no-op-offload")                          { opts.op_offload  = false; }
         else if (a == "--kv-k" && i + 1 < argc)                   { opts.type_k = quant_advisor_parse_type(argv[++i]); }
         else if (a == "--kv-v" && i + 1 < argc)                   { opts.type_v = quant_advisor_parse_type(argv[++i]); }
         else if (a == "--parse-special")                          { opts.parse_special = true; }

@@ -12,6 +12,8 @@ Binary stdin/stdout protocol (stderr used for logging):
   GET <gguf_name> <row0> <nr>\n
     -> 8-byte little-endian uint64 byte_len, followed by byte_len raw float32 bytes
        (byte_len == 0 indicates error; details logged to stderr)
+  PREFETCH <gguf_name>\n
+    -> OK\n (immediately starts materializing <gguf_name> on a background thread)
   QUIT\n
     -> exits 0
 """
@@ -19,6 +21,7 @@ Binary stdin/stdout protocol (stderr used for logging):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 import gc
 import json
@@ -203,9 +206,31 @@ def main() -> int:
     # Single-tensor cache so consecutive row-slices of the same tensor only materialize once
     cached_name: str | None = None
     cached_f32: np.ndarray | None = None
+    # Single-slot async prefetch so the next MoE tensor dequantizes while C++ quantizes the current one
+    prefetch_pool = ThreadPoolExecutor(max_workers=1)
+    prefetch_name: str | None = None
+    prefetch_fut: Future[np.ndarray] | None = None
     # Only call malloc_trim for large tensors (>= 256 MiB); never call full gen-2 gc.collect()
     # because lazy_map holds ~600K+ LazyBase nodes and full GC scans take ~3.5s per call!
     TRIM_THRESHOLD_BYTES = 256 * 1024 * 1024
+
+    def _materialize_task(ti_obj: Any) -> np.ndarray:
+        with torch.inference_mode():
+            return materialize_f32(ti_obj)
+
+    def _drop_prefetch() -> None:
+        nonlocal prefetch_name, prefetch_fut
+        if prefetch_fut is not None:
+            try:
+                arr = prefetch_fut.result()
+                nbytes = arr.nbytes
+                del arr
+                if nbytes >= TRIM_THRESHOLD_BYTES:
+                    _malloc_trim()
+            except Exception:
+                pass
+            prefetch_fut = None
+            prefetch_name = None
 
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
@@ -219,6 +244,8 @@ def main() -> int:
             continue
 
         if line == "QUIT":
+            _drop_prefetch()
+            prefetch_pool.shutdown(wait=True)
             break
 
         if line == "LIST":
@@ -232,6 +259,19 @@ def main() -> int:
                 })
             payload = (json.dumps(entries) + "\n").encode("utf-8")
             stdout_buf.write(payload)
+            stdout_buf.flush()
+            continue
+
+        if line.startswith("PREFETCH "):
+            parts = line.split()
+            if len(parts) == 2:
+                pname = parts[1]
+                pti = lazy_map.get(pname)
+                if pti is not None and pname != cached_name and pname != prefetch_name:
+                    _drop_prefetch()
+                    prefetch_name = pname
+                    prefetch_fut = prefetch_pool.submit(_materialize_task, pti)
+            stdout_buf.write(b"OK\n")
             stdout_buf.flush()
             continue
 
@@ -258,8 +298,13 @@ def main() -> int:
                     cached_name = None
                     if prev_bytes >= TRIM_THRESHOLD_BYTES:
                         _malloc_trim()
-                    with torch.inference_mode():
-                        cached_f32 = materialize_f32(ti)
+                    if prefetch_name == name and prefetch_fut is not None:
+                        cached_f32 = prefetch_fut.result()
+                        prefetch_fut = None
+                        prefetch_name = None
+                    else:
+                        with torch.inference_mode():
+                            cached_f32 = materialize_f32(ti)
                     cached_name = name
                 ne0 = int(cached_f32.shape[-1])
                 rows_2d = cached_f32.reshape(-1, ne0)
@@ -285,6 +330,8 @@ def main() -> int:
 
         sys.stderr.write(f"safetensors_provider: unknown command: {line}\n")
 
+    _drop_prefetch()
+    prefetch_pool.shutdown(wait=False)
     return 0
 
 

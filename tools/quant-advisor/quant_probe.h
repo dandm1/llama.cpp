@@ -53,7 +53,10 @@ struct quant_advisor_eval_session {
     bool                               has_imatrix = false;
     std::vector<quant_advisor_ref_corpus> ref_corpora;
     quant_advisor_swap_guard           active_guard;
-    int                                n_threads = 0;
+    int                                n_threads       = 0;
+    int                                n_quant_threads = 0;
+    int                                active_pack     = 1;
+    int32_t                            seq_batch       = 512;
 
     ~quant_advisor_eval_session();
 
@@ -75,7 +78,10 @@ struct quant_advisor_eval_session {
               const std::string & save_ref_logits_path = "",
               const std::string & load_ref_logits_path = "",
               const std::vector<std::string> & tensor_buft_overrides = {},
-              bool skip_determinism_check = false);
+              bool skip_determinism_check = false,
+              int  pack_chunks = 1,
+              bool op_offload = true,
+              int  n_quant_threads_in = 0);
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -108,11 +114,14 @@ struct quant_advisor_profile_options {
     std::vector<quant_advisor_imatrix_source> imatrix_sources;
     std::vector<quant_advisor_corpus_file>    corpora;
     std::vector<ggml_type>                    ladder; // empty = v1 11-type ladder
-    int32_t n_ctx         = 512;
-    int32_t n_batch       = 512;
-    int32_t n_gpu_layers  = -1;
-    int     n_threads     = 0;
-    bool    probe_kv      = true;
+    int32_t n_ctx           = 512;
+    int32_t n_batch         = 512;
+    int32_t n_gpu_layers    = -1;
+    int     n_threads       = 0;
+    int     n_quant_threads = 0;     // 0 = hardware_concurrency() for CPU quantization
+    int     pack_chunks     = 1;     // >1 packs independent chunks as parallel seq_ids in one llama_decode
+    bool    op_offload      = true;  // false = run CPU-resident layers directly on CPU threads
+    bool    probe_kv        = true;
     int32_t kv_eval_ctx   = 4096;
     bool    mse_only      = false; // Tier-0 CPU imatrix-MSE only (fast dry run, zero inference)
     bool    skip_mse      = false; // skip Tier-0 MSE and run direct GPU KLD probing only
@@ -138,6 +147,8 @@ struct quant_advisor_eval_gguf_options {
     int32_t   n_batch       = 512;
     int32_t   n_gpu_layers  = -1;
     int       n_threads     = 0;
+    int       pack_chunks   = 1;
+    bool      op_offload    = true;
     ggml_type type_k        = GGML_TYPE_F16;
     ggml_type type_v        = GGML_TYPE_F16;
     bool      parse_special = false;
