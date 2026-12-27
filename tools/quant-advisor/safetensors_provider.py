@@ -170,8 +170,15 @@ def main() -> int:
                     cached_name = name
                 ne0 = int(cached_f32.shape[-1])
                 rows_2d = cached_f32.reshape(-1, ne0)
+                total_rows = rows_2d.shape[0]
                 view = np.ascontiguousarray(rows_2d[row0 : row0 + nr], dtype=np.float32)
                 raw = view.tobytes()
+                if row0 + nr >= total_rows:
+                    # Final slice of this tensor delivered -> free F32 buffer immediately to keep RAM low
+                    del rows_2d, view
+                    cached_f32 = None
+                    cached_name = None
+                    gc.collect()
                 stdout_buf.write(struct.pack("<Q", len(raw)))
                 stdout_buf.write(raw)
                 stdout_buf.flush()
