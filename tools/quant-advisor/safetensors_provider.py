@@ -19,6 +19,7 @@ Binary stdin/stdout protocol (stderr used for logging):
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
 import json
 import logging
@@ -30,6 +31,26 @@ from typing import Any
 
 import numpy as np
 import torch
+
+
+_LIBC: Any = None
+
+
+def _malloc_trim() -> None:
+    """Ask glibc to return freed anonymous arena pages to the OS immediately."""
+    global _LIBC
+    if sys.platform != "linux":
+        return
+    if _LIBC is None:
+        try:
+            _LIBC = ctypes.CDLL("libc.so.6")
+        except OSError:
+            _LIBC = False
+    if _LIBC:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
 
 
 def setup_repo_imports(repo_root: Path) -> None:
@@ -79,12 +100,77 @@ def load_lazy_model(
         return lazy_map
 
 
+def _eval_lazy_no_cache(obj: Any) -> Any:
+    """Evaluate a gguf.LazyBase tree WITHOUT mutating _t._data or _t._args.
+
+    gguf.LazyBase.to_eager() caches materialized tensors in-place on every node
+    in the lazy DAG (`_t._data = ...`, `_t._args = ...`). Because `lazy_map`
+    keeps every TensorInfo alive for the lifetime of the provider, calling
+    `to_eager()` permanently leaks every materialized tensor and intermediate
+    (150+ GiB on 256-expert MXFP8 MoE models). This evaluator uses a transient
+    per-call memo dict and clears any shared tuple-split caches on exit.
+    """
+    import gguf
+
+    memo: dict[int, Any] = {}
+    shared_memo: dict[int, list[Any]] = {}
+
+    def _recurse(o: Any) -> Any:
+        if isinstance(o, gguf.LazyBase):
+            if o._data is not None:
+                return o._data
+            oid = id(o)
+            if oid in memo:
+                return memo[oid]
+            assert o._func is not None
+            # Detect gguf.LazyBase._wrap_fn's shared_args = [args_tuple, None] pattern
+            if (
+                len(o._args) == 2
+                and isinstance(o._args[0], list)
+                and len(o._args[0]) == 2
+                and isinstance(o._args[1], int)
+            ):
+                shared = o._args[0]
+                sid = id(shared)
+                if sid not in shared_memo:
+                    eval_inner = _recurse(shared[0])
+                    shared_memo[sid] = [eval_inner, shared[1]]
+                res = o._func(shared_memo[sid], o._args[1], **o._kwargs)
+                memo[oid] = res
+                return res
+            eval_args = _recurse(o._args)
+            res = o._func(*eval_args, **o._kwargs)
+            memo[oid] = res
+            return res
+        if isinstance(o, tuple):
+            return tuple(_recurse(x) for x in o)
+        if isinstance(o, list):
+            return [_recurse(x) for x in o]
+        return o
+
+    try:
+        return _recurse(obj)
+    finally:
+        memo.clear()
+        shared_memo.clear()
+
+
 def materialize_f32(ti: Any) -> np.ndarray:
+    import gguf
+
     arr = ti.tensor
-    if hasattr(arr, "to_eager"):
+    if isinstance(arr, gguf.LazyBase):
+        arr = _eval_lazy_no_cache(arr)
+    elif hasattr(arr, "to_eager"):
         arr = type(arr).to_eager(arr)
     if isinstance(arr, torch.Tensor):
-        arr = arr.detach().to(torch.float32).cpu().numpy()
+        t = arr.detach()
+        if t.dtype != torch.float32:
+            t = t.to(torch.float32)
+        if t.device.type != "cpu":
+            t = t.cpu()
+        arr = t.contiguous().numpy()
+        del t
     else:
         arr = np.asarray(arr, dtype=np.float32)
     if not arr.flags["C_CONTIGUOUS"]:
@@ -165,8 +251,11 @@ def main() -> int:
             try:
                 if cached_name != name or cached_f32 is None:
                     cached_f32 = None
+                    cached_name = None
                     gc.collect()
-                    cached_f32 = materialize_f32(ti)
+                    _malloc_trim()
+                    with torch.inference_mode():
+                        cached_f32 = materialize_f32(ti)
                     cached_name = name
                 ne0 = int(cached_f32.shape[-1])
                 rows_2d = cached_f32.reshape(-1, ne0)
@@ -179,6 +268,7 @@ def main() -> int:
                     cached_f32 = None
                     cached_name = None
                     gc.collect()
+                    _malloc_trim()
                 stdout_buf.write(struct.pack("<Q", len(raw)))
                 stdout_buf.write(raw)
                 stdout_buf.flush()
