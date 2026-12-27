@@ -203,6 +203,9 @@ def main() -> int:
     # Single-tensor cache so consecutive row-slices of the same tensor only materialize once
     cached_name: str | None = None
     cached_f32: np.ndarray | None = None
+    # Only call malloc_trim for large tensors (>= 256 MiB); never call full gen-2 gc.collect()
+    # because lazy_map holds ~600K+ LazyBase nodes and full GC scans take ~3.5s per call!
+    TRIM_THRESHOLD_BYTES = 256 * 1024 * 1024
 
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
@@ -250,10 +253,11 @@ def main() -> int:
                 continue
             try:
                 if cached_name != name or cached_f32 is None:
+                    prev_bytes = cached_f32.nbytes if cached_f32 is not None else 0
                     cached_f32 = None
                     cached_name = None
-                    gc.collect()
-                    _malloc_trim()
+                    if prev_bytes >= TRIM_THRESHOLD_BYTES:
+                        _malloc_trim()
                     with torch.inference_mode():
                         cached_f32 = materialize_f32(ti)
                     cached_name = name
@@ -263,12 +267,13 @@ def main() -> int:
                 view = np.ascontiguousarray(rows_2d[row0 : row0 + nr], dtype=np.float32)
                 raw = view.tobytes()
                 if row0 + nr >= total_rows:
-                    # Final slice of this tensor delivered -> free F32 buffer immediately to keep RAM low
+                    # Final slice of this tensor delivered -> free F32 buffer immediately via refcount
+                    cur_bytes = cached_f32.nbytes
                     del rows_2d, view
                     cached_f32 = None
                     cached_name = None
-                    gc.collect()
-                    _malloc_trim()
+                    if cur_bytes >= TRIM_THRESHOLD_BYTES:
+                        _malloc_trim()
                 stdout_buf.write(struct.pack("<Q", len(raw)))
                 stdout_buf.write(raw)
                 stdout_buf.flush()
