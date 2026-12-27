@@ -1087,11 +1087,12 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
                 pe.delta.overall.top1_drop, pe.bytes / (1024 * 1024),
                 (!any_loaded ? " [unused-in-decode]" : (all_noop_q8 ? " [already-q8_0]" : "")));
+            if (!opts.sensitivity_path.empty()) {
+                std::string save_err;
+                out.save(opts.sensitivity_path, save_err);
+            }
         }
-        if (group_updated && !opts.sensitivity_path.empty()) {
-            std::string save_err;
-            out.save(opts.sensitivity_path, save_err);
-        }
+        (void) group_updated;
     }
 
     // Optional KV cache precision sweep on the current session

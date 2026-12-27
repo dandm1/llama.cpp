@@ -830,15 +830,24 @@ bool swap_single_tensor(const llama_model * model,
             const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
             const size_t need_size  = std::max(alloc_size, q_total_bytes + 256);
 
-            // Leave headroom on GPUs so compute graph / KV allocation never OOMs during whole-model verify
-            constexpr size_t gpu_reserve = 512ull * 1024 * 1024;
+            // Leave generous headroom on GPUs (especially CUDA0, which hosts packed compute + op_offload buffers)
+            constexpr size_t gpu_reserve = 4096ull * 1024 * 1024;
             ggml_backend_buffer_t tmp_buf = nullptr;
             ggml_backend_dev_t orig_dev   = ggml_backend_buft_get_device(buft);
+            ggml_backend_dev_t gpu0_dev   = nullptr;
+            for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                ggml_backend_dev_t d = ggml_backend_dev_get(di);
+                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    gpu0_dev = d;
+                    break;
+                }
+            }
             bool orig_has_room = true;
             if (orig_dev && ggml_backend_dev_type(orig_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 size_t free_b = 0, total_b = 0;
                 ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
-                if (free_b < need_size + gpu_reserve) {
+                const size_t res = (orig_dev == gpu0_dev) ? (12288ull * 1024 * 1024) : gpu_reserve;
+                if (free_b < need_size + res) {
                     orig_has_room = false;
                 }
             }
@@ -848,7 +857,7 @@ bool swap_single_tensor(const llama_model * model,
             if (!tmp_buf) {
                 for (size_t di = 0; di < ggml_backend_dev_count() && !tmp_buf; ++di) {
                     ggml_backend_dev_t dev = ggml_backend_dev_get(di);
-                    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || dev == orig_dev) {
+                    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || dev == orig_dev || dev == gpu0_dev) {
                         continue;
                     }
                     size_t free_b = 0, total_b = 0;
