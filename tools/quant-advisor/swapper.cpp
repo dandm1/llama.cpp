@@ -1,4 +1,5 @@
 #include "swapper.h"
+#include "cuda_quantize.h"
 
 #include "gguf.h"
 #include "llama-ext.h"
@@ -466,6 +467,89 @@ bool quant_advisor_source_index::read_rows_f32(const std::string & name, int64_t
     return true;
 }
 
+bool quant_advisor_source_index::read_rows_native(const std::string & name,
+                                                  int64_t row0,
+                                                  int64_t nr,
+                                                  int & fmt_out,
+                                                  std::vector<uint8_t> & data_out,
+                                                  std::vector<uint8_t> & scales_out,
+                                                  std::string & err) const {
+    const auto * st = find(name);
+    if (!st) {
+        err = "source tensor not found: " + name;
+        return false;
+    }
+    scales_out.clear();
+
+    if (st->from_bridge) {
+#ifdef _WIN32
+        err = "safetensors bridge unsupported on Windows";
+        return false;
+#else
+        if (!bridge || bridge->in_fd < 0 || bridge->out_fd < 0) {
+            err = "safetensors bridge is not open";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(bridge->mu);
+        const std::string req = "GET_NATIVE " + name + " " + std::to_string(row0) + " " + std::to_string(nr) + "\n";
+        struct __attribute__((packed)) native_hdr {
+            uint32_t fmt_id;
+            uint64_t data_bytes;
+            uint64_t scale_bytes;
+        } hdr{};
+        if (!write_all(bridge->in_fd, req.data(), req.size()) || !read_all(bridge->out_fd, &hdr, sizeof(hdr))) {
+            err = "safetensors bridge I/O error reading native " + name;
+            return false;
+        }
+        if (hdr.data_bytes == 0) {
+            err = "safetensors bridge returned empty native payload for " + name;
+            return false;
+        }
+        fmt_out = (int) hdr.fmt_id;
+        data_out.resize((size_t) hdr.data_bytes);
+        if (!read_all(bridge->out_fd, data_out.data(), (size_t) hdr.data_bytes)) {
+            err = "safetensors bridge truncated native data for " + name;
+            return false;
+        }
+        if (hdr.scale_bytes > 0) {
+            scales_out.resize((size_t) hdr.scale_bytes);
+            if (!read_all(bridge->out_fd, scales_out.data(), (size_t) hdr.scale_bytes)) {
+                err = "safetensors bridge truncated native scales for " + name;
+                return false;
+            }
+        }
+        return true;
+#endif
+    }
+
+    // Direct GGUF native fast path for F32 / BF16 / F16 (avoids CPU dequantization!)
+    if (st->type == GGML_TYPE_F32 || st->type == GGML_TYPE_BF16 || st->type == GGML_TYPE_F16) {
+        std::ifstream fin(st->path, std::ios::binary);
+        if (!fin) {
+            err = "cannot open source shard: " + st->path;
+            return false;
+        }
+        if (!read_gguf_raw_rows(fin, *st, row0, nr, data_out)) {
+            err = "failed reading native rows of " + name + " from " + st->path;
+            return false;
+        }
+        fmt_out = (st->type == GGML_TYPE_BF16) ? QA_CUDA_SRC_BF16
+                : (st->type == GGML_TYPE_F16)  ? QA_CUDA_SRC_F16
+                                               : QA_CUDA_SRC_F32;
+        return true;
+    }
+
+    // Fallback: dequantize non-float GGUF source (e.g. Q8_0) to F32
+    std::vector<float> f32_tmp;
+    if (!read_rows_f32(name, row0, nr, f32_tmp, err)) {
+        return false;
+    }
+    fmt_out = QA_CUDA_SRC_F32;
+    data_out.resize(f32_tmp.size() * sizeof(float));
+    std::memcpy(data_out.data(), f32_tmp.data(), data_out.size());
+    return true;
+}
+
 void quant_advisor_source_index::prefetch(const std::string & name) const {
 #ifndef _WIN32
     if (!is_safetensors || !bridge || bridge->in_fd < 0 || bridge->out_fd < 0) {
@@ -746,6 +830,7 @@ bool swap_single_tensor(const llama_model * model,
     const size_t  q_total_bytes   = q_row_bytes * (size_t) n_rows;
 
     std::vector<float> imp = imat ? imat->importance_for(name) : std::vector<float>{};
+    const int64_t n_experts = std::max<int64_t>(1, st->ne[2] * st->ne[3]);
     const float * imat_ptr = (!imp.empty() && imp.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) ? imp.data() : nullptr;
 
     std::vector<uint8_t> quantized_all(q_total_bytes);
@@ -755,28 +840,78 @@ bool swap_single_tensor(const llama_model * model,
 
     std::vector<float> f32_buf;
 
-    for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
-        const int64_t nr = std::min(rows_per_slice, n_rows - row0);
-        if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
-            return false;
-        }
-        if (row0 == 0 && !prefetch_next.empty()) {
-            // Current tensor is now materialized in provider cache; overlap next tensor's MXFP8 dequant with C++ quantization!
-            src.prefetch(prefetch_next);
-        }
-
-        std::vector<std::pair<int64_t, int64_t>> jobs;
-        for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
-            jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
+    // Phase 2 & 2b fast path: direct native (MXFP8/BF16/F16/F32) -> multi-GPU CUDA quantization
+    bool used_cuda = false;
+    if (qa_cuda_quant_available() > 0 && qa_cuda_quant_supports_type((int) eff_type)) {
+        // Align slice rows to rows_per_expert when n_experts > 1 so imatrix indexing per slice is exact
+        const int64_t target_rows_cuda = std::max<int64_t>(rows_per_slice, (int64_t) ((512ull * 1024 * 1024) / std::max<size_t>(1, (size_t) n_per_row)));
+        int64_t cuda_rows_per_slice = target_rows_cuda;
+        if (n_experts > 1 && rows_per_expert > 0) {
+            const int64_t exp_per_slice = std::max<int64_t>(1, target_rows_cuda / rows_per_expert);
+            cuda_rows_per_slice = exp_per_slice * rows_per_expert;
         }
 
-        uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
-        parallel_for_range((int) jobs.size(), nt, [&](int j) {
-            const int64_t r0 = jobs[j].first;
-            const int64_t r1 = jobs[j].second;
-            const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
-            ggml_quantize_chunk(eff_type, f32_buf.data(), dst_slice, (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
-        });
+        std::vector<uint8_t> nat_data;
+        std::vector<uint8_t> nat_scales;
+        used_cuda = true;
+        for (int64_t row0 = 0; row0 < n_rows; row0 += cuda_rows_per_slice) {
+            const int64_t nr = std::min(cuda_rows_per_slice, n_rows - row0);
+            int src_fmt = QA_CUDA_SRC_F32;
+            if (!src.read_rows_native(name, row0, nr, src_fmt, nat_data, nat_scales, err)) {
+                return false;
+            }
+            if (row0 == 0 && !prefetch_next.empty()) {
+                src.prefetch(prefetch_next);
+            }
+            const int64_t exp0   = (n_experts > 1) ? (row0 / rows_per_expert) : 0;
+            const float * im_sub = imat_ptr ? (imat_ptr + exp0 * n_per_row) : nullptr;
+            const int64_t im_exp = imat_ptr ? std::max<int64_t>(1, n_experts - exp0) : 0;
+            uint8_t * dst_slice  = quantized_all.data() + (size_t) row0 * q_row_bytes;
+
+            const int rc = qa_cuda_quantize_rows(
+                (int) eff_type,
+                src_fmt,
+                nat_data.data(),
+                nat_scales.empty() ? nullptr : nat_scales.data(),
+                dst_slice,
+                nr,
+                n_per_row,
+                rows_per_expert,
+                im_sub,
+                im_exp,
+                256);
+            if (rc != 0) {
+                // GPU headroom unavailable or runtime error -> cleanly fall back to CPU path for full tensor
+                used_cuda = false;
+                break;
+            }
+        }
+    }
+
+    if (!used_cuda) {
+        for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+            const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+            if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
+                return false;
+            }
+            if (row0 == 0 && !prefetch_next.empty()) {
+                // Current tensor is now materialized in provider cache; overlap next tensor's MXFP8 dequant with C++ quantization!
+                src.prefetch(prefetch_next);
+            }
+
+            std::vector<std::pair<int64_t, int64_t>> jobs;
+            for (int64_t r = row0; r < row0 + nr; r = jobs.back().second) {
+                jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
+            }
+
+            uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
+            parallel_for_range((int) jobs.size(), nt, [&](int j) {
+                const int64_t r0 = jobs[j].first;
+                const int64_t r1 = jobs[j].second;
+                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
+                ggml_quantize_chunk(eff_type, f32_buf.data(), dst_slice, (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
+            });
+        }
     }
 
     for (ggml_tensor * t : copies) {

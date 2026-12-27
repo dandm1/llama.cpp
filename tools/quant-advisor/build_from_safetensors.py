@@ -143,7 +143,9 @@ def load_imatrix_gguf(imatrix_path: Path) -> dict[str, np.ndarray]:
 
 
 class StreamingQuantizedTensor:
-    """Drop-in replacement for GGUFWriter's tensor object that quantizes 1 tensor in-flight on tofile()."""
+    """Drop-in replacement for GGUFWriter's tensor object that quantizes 1 tensor in-flight on tofile().
+    Uses Phase 2/2b native CUDA quantizers (with zero-dequant MXFP8/BF16/F16 fast path) when available,
+    falling back seamlessly to 32-thread CPU ggml_quantize_chunk otherwise."""
 
     def __init__(
         self,
@@ -153,6 +155,7 @@ class StreamingQuantizedTensor:
         qtype_id: int,
         ggml_lib: ctypes.CDLL,
         imatrix: np.ndarray | None,
+        cuda_quant: Any = None,
     ) -> None:
         self.name = name
         self.src_lazy = src_lazy
@@ -160,6 +163,7 @@ class StreamingQuantizedTensor:
         self.qtype_id = qtype_id
         self.ggml_lib = ggml_lib
         self.imatrix = imatrix
+        self.cuda_quant = cuda_quant
 
         self.ne0 = int(shape[-1])
         self.n_rows = int(np.prod(shape[:-1])) if len(shape) > 1 else 1
@@ -169,60 +173,110 @@ class StreamingQuantizedTensor:
         self.dtype = np.dtype(np.uint8)
 
     def tofile(self, fout: Any) -> None:
-        arr = self.src_lazy
-        if hasattr(arr, "to_eager"):
-            arr = type(arr).to_eager(arr)
-        if isinstance(arr, torch.Tensor):
-            f32 = arr.detach().to(torch.float32).cpu().numpy()
-        else:
-            f32 = np.asarray(arr, dtype=np.float32)
-        f32 = np.ascontiguousarray(f32.reshape(self.n_rows, self.ne0), dtype=np.float32)
+        from cuda_quant_bridge import (
+            QA_CUDA_SRC_F32,
+            extract_native_source,
+            read_native_rows,
+        )
+        from safetensors_provider import materialize_f32
 
-        # Quantize in parallel row slices (ctypes releases the GIL during ggml_quantize_chunk)
         dst = np.empty(self.row_bytes * self.n_rows, dtype=np.uint8)
         n_experts = max(1, self.n_rows // self.rows_per_expert)
         has_imat = self.imatrix is not None and len(self.imatrix) == self.ne0 * n_experts
+        im_arr = self.imatrix if has_imat else None
+        im_exp = n_experts if has_imat else 0
 
-        n_threads = min(32, max(1, os.cpu_count() or 16))
-        rows_per_job = 128
-        jobs: list[tuple[int, int, int]] = []
-        for exp in range(n_experts):
-            e_start = exp * self.rows_per_expert
-            e_end = min(e_start + self.rows_per_expert, self.n_rows)
-            for r0 in range(e_start, e_end, rows_per_job):
-                jobs.append((exp, r0, min(rows_per_job, e_end - r0)))
+        used_cuda = False
+        freed_bytes = 0
 
-        def _quant_job(job: tuple[int, int, int]) -> None:
-            exp, r0, nr = job
-            src_ptr = ctypes.c_void_p(f32.ctypes.data + r0 * self.ne0 * 4)
-            dst_ptr = ctypes.c_void_p(dst.ctypes.data + r0 * self.row_bytes)
-            if has_imat:
-                im_ptr = ctypes.c_void_p(self.imatrix.ctypes.data + exp * self.ne0 * 4)
-            else:
-                im_ptr = ctypes.c_void_p(0)
-            self.ggml_lib.ggml_quantize_chunk(
-                self.qtype_id,
-                ctypes.cast(src_ptr, ctypes.POINTER(ctypes.c_float)),
-                dst_ptr,
-                0,
-                nr,
-                self.ne0,
-                ctypes.cast(im_ptr, ctypes.POINTER(ctypes.c_float)),
-            )
+        # Fast path 1 (Phase 2b): Direct MXFP8 / BF16 / F16 pread -> multi-GPU CUDA quantization (zero Python dequant!)
+        if self.cuda_quant is not None and self.cuda_quant.supports_type(self.qtype_id):
+            nsrc = extract_native_source(self.src_lazy, self.shape)
+            if nsrc is not None:
+                w_arr, s_arr = read_native_rows(nsrc, 0, self.n_rows)
+                used_cuda = self.cuda_quant.quantize_rows(
+                    self.qtype_id,
+                    nsrc.fmt,
+                    w_arr,
+                    s_arr,
+                    dst,
+                    self.n_rows,
+                    self.ne0,
+                    self.rows_per_expert,
+                    im_arr,
+                    im_exp,
+                )
+                freed_bytes = w_arr.nbytes
+                del w_arr, s_arr
 
-        if len(jobs) > 1 and n_threads > 1:
-            with ThreadPoolExecutor(max_workers=n_threads) as ex:
-                for _ in ex.map(_quant_job, jobs):
-                    pass
-        else:
-            for j in jobs:
-                _quant_job(j)
+        if not used_cuda:
+            # Materialize F32 without mutating lazy DAG nodes (and drop safetensors page cache)
+            class _TiWrap:
+                def __init__(self, t: Any) -> None:
+                    self.tensor = t
+
+            f32 = materialize_f32(_TiWrap(self.src_lazy))
+            f32 = np.ascontiguousarray(f32.reshape(self.n_rows, self.ne0), dtype=np.float32)
+            freed_bytes = f32.nbytes
+
+            # Fast path 2 (Phase 2): F32 -> multi-GPU CUDA quantization
+            if self.cuda_quant is not None and self.cuda_quant.supports_type(self.qtype_id):
+                used_cuda = self.cuda_quant.quantize_rows(
+                    self.qtype_id,
+                    QA_CUDA_SRC_F32,
+                    f32,
+                    None,
+                    dst,
+                    self.n_rows,
+                    self.ne0,
+                    self.rows_per_expert,
+                    im_arr,
+                    im_exp,
+                )
+
+            if not used_cuda:
+                # Fallback: 32-thread CPU ggml_quantize_chunk (ctypes releases GIL)
+                n_threads = min(32, max(1, os.cpu_count() or 16))
+                rows_per_job = 128
+                jobs: list[tuple[int, int, int]] = []
+                for exp in range(n_experts):
+                    e_start = exp * self.rows_per_expert
+                    e_end = min(e_start + self.rows_per_expert, self.n_rows)
+                    for r0 in range(e_start, e_end, rows_per_job):
+                        jobs.append((exp, r0, min(rows_per_job, e_end - r0)))
+
+                def _quant_job(job: tuple[int, int, int]) -> None:
+                    exp, r0, nr = job
+                    src_ptr = ctypes.c_void_p(f32.ctypes.data + r0 * self.ne0 * 4)
+                    dst_ptr = ctypes.c_void_p(dst.ctypes.data + r0 * self.row_bytes)
+                    if has_imat and self.imatrix is not None:
+                        im_ptr = ctypes.c_void_p(self.imatrix.ctypes.data + exp * self.ne0 * 4)
+                    else:
+                        im_ptr = ctypes.c_void_p(0)
+                    self.ggml_lib.ggml_quantize_chunk(
+                        self.qtype_id,
+                        ctypes.cast(src_ptr, ctypes.POINTER(ctypes.c_float)),
+                        dst_ptr,
+                        0,
+                        nr,
+                        self.ne0,
+                        ctypes.cast(im_ptr, ctypes.POINTER(ctypes.c_float)),
+                    )
+
+                if len(jobs) > 1 and n_threads > 1:
+                    with ThreadPoolExecutor(max_workers=n_threads) as ex:
+                        for _ in ex.map(_quant_job, jobs):
+                            pass
+                else:
+                    for j in jobs:
+                        _quant_job(j)
+
+            del f32
 
         dst.tofile(fout)
-        f32_nbytes = f32.nbytes
         self.src_lazy = None
-        del f32, dst
-        if f32_nbytes >= 256 * 1024 * 1024:
+        del dst
+        if freed_bytes >= 256 * 1024 * 1024:
             try:
                 ctypes.CDLL("libc.so.6").malloc_trim(0)
             except Exception:
@@ -256,11 +310,13 @@ def main() -> int:
     parser.add_argument("--split-max-gib", type=float, default=0.0, help="if >0, split output GGUF into shards of at most this many GiB")
     parser.add_argument("--spill-dir", type=Path, default=None, help="optional second directory for shards >= --spill-after (symlinked into out dir)")
     parser.add_argument("--spill-after", type=int, default=0, help="1-based shard index starting at which shards are stored in --spill-dir")
+    parser.add_argument("--no-cuda", action="store_true", help="disable CUDA quantization accelerator (force CPU)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="build_from_safetensors: %(message)s")
     setup_repo_imports(args.repo_root)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     install_tokenizers_backend_compat()
 
     import gguf
@@ -279,6 +335,16 @@ def main() -> int:
         raise FileNotFoundError("libggml-base shared library not found; pass --ggml-lib")
 
     ggml_lib = load_ggml_lib(lib_path)
+
+    cuda_quant = None
+    if not args.no_cuda:
+        from cuda_quant_bridge import load_cuda_quantizer
+
+        cuda_quant = load_cuda_quantizer(args.repo_root, lib_path)
+        if cuda_quant is not None:
+            logging.info("CUDA quantization enabled across %d GPU(s) (direct MXFP8/BF16/F16/F32 -> GPU)", cuda_quant.n_gpus)
+        else:
+            logging.info("CUDA quantizer unavailable; using multi-threaded CPU ggml_quantize_chunk")
 
     with open(args.recipe, "r", encoding="utf-8") as f:
         recipe = json.load(f)
@@ -336,6 +402,7 @@ def main() -> int:
                             qtype_id=qtype_id,
                             ggml_lib=ggml_lib,
                             imatrix=imatrix_map.get(name),
+                            cuda_quant=cuda_quant,
                         )
                         ti.dtype = qenum
                         ti.nbytes = sq.nbytes

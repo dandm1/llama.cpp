@@ -12,6 +12,9 @@ Binary stdin/stdout protocol (stderr used for logging):
   GET <gguf_name> <row0> <nr>\n
     -> 8-byte little-endian uint64 byte_len, followed by byte_len raw float32 bytes
        (byte_len == 0 indicates error; details logged to stderr)
+  GET_NATIVE <gguf_name> <row0> <nr>\n
+    -> <uint32 fmt_id><uint64 data_bytes><uint64 scale_bytes> followed by raw data + scale bytes
+       (fmt_id: 0=F32, 1=BF16, 2=F16, 3=MXFP8; data_bytes == 0 indicates error)
   PREFETCH <gguf_name>\n
     -> OK\n (immediately starts materializing <gguf_name> on a background thread)
   QUIT\n
@@ -232,13 +235,30 @@ def main() -> int:
 
     lazy_map = load_lazy_model(args.model_dir, args.no_merge_shared, args.lora, args.lora_scale)
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from cuda_quant_bridge import (
+        QA_CUDA_SRC_F32,
+        NativeSource,
+        extract_native_source,
+        read_native_rows,
+    )
+
+    # Cache native MXFP8/BF16/F16 descriptors lazily per tensor name
+    native_desc_cache: dict[str, NativeSource | None] = {}
+
+    def _get_native_desc(name: str, ti_obj: Any) -> NativeSource | None:
+        if name not in native_desc_cache:
+            native_desc_cache[name] = extract_native_source(ti_obj.tensor, tuple(ti_obj.shape))
+        return native_desc_cache[name]
+
     # Single-tensor cache so consecutive row-slices of the same tensor only materialize once
     cached_name: str | None = None
     cached_f32: np.ndarray | None = None
-    # Single-slot async prefetch so the next MoE tensor dequantizes while C++ quantizes the current one
+    # Single-slot async prefetch (native bytes for MXFP8/BF16/F16, or F32 fallback)
     prefetch_pool = ThreadPoolExecutor(max_workers=1)
     prefetch_name: str | None = None
-    prefetch_fut: Future[np.ndarray] | None = None
+    prefetch_kind: str | None = None  # "f32" or "native"
+    prefetch_fut: Future[Any] | None = None
     # Only call malloc_trim for large tensors (>= 256 MiB); never call full gen-2 gc.collect()
     # because lazy_map holds ~600K+ LazyBase nodes and full GC scans take ~3.5s per call!
     TRIM_THRESHOLD_BYTES = 256 * 1024 * 1024
@@ -247,19 +267,28 @@ def main() -> int:
         with torch.inference_mode():
             return materialize_f32(ti_obj)
 
+    def _materialize_native_task(nsrc: NativeSource) -> tuple[int, np.ndarray, np.ndarray | None]:
+        total_rows = int(np.prod(nsrc.shape[:-1])) if len(nsrc.shape) > 1 else 1
+        w, s = read_native_rows(nsrc, 0, total_rows)
+        return (nsrc.fmt, w, s)
+
+    cached_native_name: str | None = None
+    cached_native_val: tuple[int, np.ndarray, np.ndarray | None] | None = None
+
     def _drop_prefetch() -> None:
-        nonlocal prefetch_name, prefetch_fut
+        nonlocal prefetch_name, prefetch_kind, prefetch_fut
         if prefetch_fut is not None:
             try:
-                arr = prefetch_fut.result()
-                nbytes = arr.nbytes
-                del arr
+                res = prefetch_fut.result()
+                nbytes = res.nbytes if isinstance(res, np.ndarray) else (res[1].nbytes if isinstance(res, tuple) else 0)
+                del res
                 if nbytes >= TRIM_THRESHOLD_BYTES:
                     _malloc_trim()
             except Exception:
                 pass
             prefetch_fut = None
             prefetch_name = None
+            prefetch_kind = None
 
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
@@ -296,12 +325,131 @@ def main() -> int:
             if len(parts) == 2:
                 pname = parts[1]
                 pti = lazy_map.get(pname)
-                if pti is not None and pname != cached_name and pname != prefetch_name:
+                if pti is not None and pname != cached_name and pname != cached_native_name and pname != prefetch_name:
                     _drop_prefetch()
                     prefetch_name = pname
-                    prefetch_fut = prefetch_pool.submit(_materialize_task, pti)
+                    nsrc = _get_native_desc(pname, pti)
+                    if nsrc is not None:
+                        prefetch_kind = "native"
+                        prefetch_fut = prefetch_pool.submit(_materialize_native_task, nsrc)
+                    else:
+                        prefetch_kind = "f32"
+                        prefetch_fut = prefetch_pool.submit(_materialize_task, pti)
             stdout_buf.write(b"OK\n")
             stdout_buf.flush()
+            continue
+
+        if line.startswith("GET_NATIVE "):
+            parts = line.split()
+            if len(parts) != 4:
+                sys.stderr.write(f"safetensors_provider: invalid GET_NATIVE command: {line}\n")
+                stdout_buf.write(struct.pack("<IQQ", 0, 0, 0))
+                stdout_buf.flush()
+                continue
+            name = parts[1]
+            row0 = int(parts[2])
+            nr = int(parts[3])
+            ti = lazy_map.get(name)
+            if ti is None:
+                sys.stderr.write(f"safetensors_provider: unknown tensor: {name}\n")
+                stdout_buf.write(struct.pack("<IQQ", 0, 0, 0))
+                stdout_buf.flush()
+                continue
+            try:
+                nsrc = _get_native_desc(name, ti)
+                if nsrc is not None:
+                    total_rows = int(np.prod(nsrc.shape[:-1])) if len(nsrc.shape) > 1 else 1
+                    elem_bytes = 1 if nsrc.fmt == 3 else 2
+                    row_bytes = nsrc.ne0 * elem_bytes
+                    scale_rb = (nsrc.ne0 // 32) if nsrc.fmt == 3 else 0
+
+                    # Use prefetched native buffer if available, else read only the requested [row0, row0+nr) rows directly!
+                    if cached_native_name == name and cached_native_val is not None:
+                        fmt_id, w_all, s_all = cached_native_val
+                        w_view = memoryview(w_all)[row0 * row_bytes : (row0 + nr) * row_bytes]
+                        s_view = memoryview(s_all)[row0 * scale_rb : (row0 + nr) * scale_rb] if s_all is not None else b""
+                        stdout_buf.write(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
+                        stdout_buf.write(w_view)
+                        if len(s_view):
+                            stdout_buf.write(s_view)
+                        stdout_buf.flush()
+                        if row0 + nr >= total_rows:
+                            cur_b = w_all.nbytes
+                            del w_view, s_view, w_all, s_all
+                            cached_native_val = None
+                            cached_native_name = None
+                            if cur_b >= TRIM_THRESHOLD_BYTES:
+                                _malloc_trim()
+                    elif prefetch_name == name and prefetch_kind == "native" and prefetch_fut is not None:
+                        cached_native_val = prefetch_fut.result()
+                        prefetch_fut = None
+                        prefetch_name = None
+                        prefetch_kind = None
+                        cached_native_name = name
+                        fmt_id, w_all, s_all = cached_native_val
+                        w_view = memoryview(w_all)[row0 * row_bytes : (row0 + nr) * row_bytes]
+                        s_view = memoryview(s_all)[row0 * scale_rb : (row0 + nr) * scale_rb] if s_all is not None else b""
+                        stdout_buf.write(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
+                        stdout_buf.write(w_view)
+                        if len(s_view):
+                            stdout_buf.write(s_view)
+                        stdout_buf.flush()
+                        if row0 + nr >= total_rows:
+                            cur_b = w_all.nbytes
+                            del w_view, s_view, w_all, s_all
+                            cached_native_val = None
+                            cached_native_name = None
+                            if cur_b >= TRIM_THRESHOLD_BYTES:
+                                _malloc_trim()
+                    else:
+                        w_arr, s_arr = read_native_rows(nsrc, row0, nr)
+                        w_mv = memoryview(w_arr)
+                        s_mv = memoryview(s_arr) if s_arr is not None else b""
+                        stdout_buf.write(struct.pack("<IQQ", nsrc.fmt, len(w_mv), len(s_mv)))
+                        stdout_buf.write(w_mv)
+                        if len(s_mv):
+                            stdout_buf.write(s_mv)
+                        stdout_buf.flush()
+                        cur_b = w_arr.nbytes
+                        del w_mv, s_mv, w_arr, s_arr
+                        if cur_b >= TRIM_THRESHOLD_BYTES:
+                            _malloc_trim()
+                else:
+                    # Fallback to F32 materialization (RoPE-permuted, LoRA-merged, non-MXFP8, etc.)
+                    if cached_name != name or cached_f32 is None:
+                        prev_bytes = cached_f32.nbytes if cached_f32 is not None else 0
+                        cached_f32 = None
+                        cached_name = None
+                        if prev_bytes >= TRIM_THRESHOLD_BYTES:
+                            _malloc_trim()
+                        if prefetch_name == name and prefetch_kind == "f32" and prefetch_fut is not None:
+                            cached_f32 = prefetch_fut.result()
+                            prefetch_fut = None
+                            prefetch_name = None
+                            prefetch_kind = None
+                        else:
+                            with torch.inference_mode():
+                                cached_f32 = materialize_f32(ti)
+                        cached_name = name
+                    ne0 = int(cached_f32.shape[-1])
+                    rows_2d = cached_f32.reshape(-1, ne0)
+                    total_rows = rows_2d.shape[0]
+                    view = np.ascontiguousarray(rows_2d[row0 : row0 + nr], dtype=np.float32)
+                    raw = view.tobytes()
+                    if row0 + nr >= total_rows:
+                        cur_bytes = cached_f32.nbytes
+                        del rows_2d, view
+                        cached_f32 = None
+                        cached_name = None
+                        if cur_bytes >= TRIM_THRESHOLD_BYTES:
+                            _malloc_trim()
+                    stdout_buf.write(struct.pack("<IQQ", QA_CUDA_SRC_F32, len(raw), 0))
+                    stdout_buf.write(raw)
+                    stdout_buf.flush()
+            except Exception as exc:
+                sys.stderr.write(f"safetensors_provider: error reading native {name}: {exc}\n")
+                stdout_buf.write(struct.pack("<IQQ", 0, 0, 0))
+                stdout_buf.flush()
             continue
 
         if line.startswith("GET "):
@@ -327,11 +475,14 @@ def main() -> int:
                     cached_name = None
                     if prev_bytes >= TRIM_THRESHOLD_BYTES:
                         _malloc_trim()
-                    if prefetch_name == name and prefetch_fut is not None:
+                    if prefetch_name == name and prefetch_kind == "f32" and prefetch_fut is not None:
                         cached_f32 = prefetch_fut.result()
                         prefetch_fut = None
                         prefetch_name = None
+                        prefetch_kind = None
                     else:
+                        if prefetch_name == name and prefetch_fut is not None:
+                            _drop_prefetch()
                         with torch.inference_mode():
                             cached_f32 = materialize_f32(ti)
                     cached_name = name

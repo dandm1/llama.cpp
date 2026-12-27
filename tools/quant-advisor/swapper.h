@@ -63,6 +63,16 @@ struct quant_advisor_source_index {
     // Read rows [row0, row0 + nr) of tensor `name` as contiguous FP32 (works identically for GGUF & safetensors).
     bool read_rows_f32(const std::string & name, int64_t row0, int64_t nr, std::vector<float> & f32_out, std::string & err) const;
 
+    // Read rows [row0, row0 + nr) in compact native format (MXFP8/BF16/F16/F32) for zero-dequant CUDA quantization.
+    // `fmt_out` uses qa_cuda_src_fmt values (0=F32, 1=BF16, 2=F16, 3=MXFP8).
+    bool read_rows_native(const std::string & name,
+                          int64_t row0,
+                          int64_t nr,
+                          int & fmt_out,
+                          std::vector<uint8_t> & data_out,
+                          std::vector<uint8_t> & scales_out,
+                          std::string & err) const;
+
     // Hint the safetensors bridge to materialize `name` asynchronously on a background thread (no-op for GGUF).
     void prefetch(const std::string & name) const;
 
