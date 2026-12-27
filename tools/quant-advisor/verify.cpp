@@ -134,6 +134,10 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
             cur_metrics = std::move(prop_metrics);
             cur_score   = prop_score;
             res.trust_iters_accepted++;
+            if (!opts.recipe_out_path.empty()) {
+                std::string ck_err;
+                rec.save(opts.recipe_out_path, ck_err);
+            }
         } else {
             // Destructive cross-layer interference detected -> reject and shrink trust region
             K /= 2;

@@ -842,8 +842,9 @@ bool swap_single_tensor(const llama_model * model,
                     break;
                 }
             }
-            bool orig_has_room = true;
-            if (orig_dev && ggml_backend_dev_type(orig_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            const bool orig_is_gpu = orig_dev && ggml_backend_dev_type(orig_dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            bool orig_has_room = orig_is_gpu;
+            if (orig_is_gpu) {
                 size_t free_b = 0, total_b = 0;
                 ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
                 const size_t res = (orig_dev == gpu0_dev) ? (12288ull * 1024 * 1024) : gpu_reserve;
@@ -854,7 +855,7 @@ bool swap_single_tensor(const llama_model * model,
             if (orig_has_room) {
                 tmp_buf = ggml_backend_buft_alloc_buffer(buft, need_size);
             }
-            if (!tmp_buf) {
+            if (!tmp_buf && orig_is_gpu) {
                 for (size_t di = 0; di < ggml_backend_dev_count() && !tmp_buf; ++di) {
                     ggml_backend_dev_t dev = ggml_backend_dev_get(di);
                     if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || dev == orig_dev || dev == gpu0_dev) {
@@ -888,6 +889,7 @@ bool swap_single_tensor(const llama_model * model,
                 err = "swapper: failed to allocate standalone buffer (" + std::to_string(need_size) + " bytes) on " + ggml_backend_buft_name(buft);
                 return false;
             }
+            ggml_backend_buffer_set_usage(tmp_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             sv.temp_buffer = tmp_buf;
 
             if (sv.orig_type != eff_type) {
@@ -999,10 +1001,10 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
             continue;
         }
         const ggml_type eff_type = quant_advisor_effective_type(st->ne, true, st->type, req_type);
-        if (eff_type == GGML_TYPE_Q8_0 && !src.has_lora && applied_types.find(name) == applied_types.end()) {
+        if (!src.has_lora && applied_types.find(name) == applied_types.end()) {
             bool all_same = true;
             for (ggml_tensor * t : copies) {
-                if (t->type != GGML_TYPE_Q8_0) {
+                if (t->type != eff_type) {
                     all_same = false;
                     break;
                 }

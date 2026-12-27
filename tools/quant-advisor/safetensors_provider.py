@@ -103,7 +103,27 @@ def load_lazy_model(
         return lazy_map
 
 
-def _eval_lazy_no_cache(obj: Any) -> Any:
+def _drop_file_page_cache(ranges_by_file: dict[Path, list[tuple[int, int]]]) -> None:
+    """Advise Linux to drop safetensors pages from OS page cache right after reading
+    so large MXFP8 reads never evict the mmap'd working anchor GGUF."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    for path, ranges in ranges_by_file.items():
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            for off, sz in ranges:
+                try:
+                    os.posix_fadvise(fd, off, sz, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+
+def _eval_lazy_no_cache(obj: Any, touched_ranges: dict[Path, list[tuple[int, int]]] | None = None) -> Any:
     """Evaluate a gguf.LazyBase tree WITHOUT mutating _t._data or _t._args.
 
     gguf.LazyBase.to_eager() caches materialized tensors in-place on every node
@@ -149,6 +169,10 @@ def _eval_lazy_no_cache(obj: Any) -> Any:
             return tuple(_recurse(x) for x in o)
         if isinstance(o, list):
             return [_recurse(x) for x in o]
+        if touched_ranges is not None:
+            dr = getattr(o, "data_range", None)
+            if dr is not None and hasattr(dr, "filename") and hasattr(dr, "offset") and hasattr(dr, "size"):
+                touched_ranges.setdefault(dr.filename, []).append((int(dr.offset), int(dr.size)))
         return o
 
     try:
@@ -161,24 +185,29 @@ def _eval_lazy_no_cache(obj: Any) -> Any:
 def materialize_f32(ti: Any) -> np.ndarray:
     import gguf
 
+    touched_ranges: dict[Path, list[tuple[int, int]]] = {}
     arr = ti.tensor
-    if isinstance(arr, gguf.LazyBase):
-        arr = _eval_lazy_no_cache(arr)
-    elif hasattr(arr, "to_eager"):
-        arr = type(arr).to_eager(arr)
-    if isinstance(arr, torch.Tensor):
-        t = arr.detach()
-        if t.dtype != torch.float32:
-            t = t.to(torch.float32)
-        if t.device.type != "cpu":
-            t = t.cpu()
-        arr = t.contiguous().numpy()
-        del t
-    else:
-        arr = np.asarray(arr, dtype=np.float32)
-    if not arr.flags["C_CONTIGUOUS"]:
-        arr = np.ascontiguousarray(arr, dtype=np.float32)
-    return arr
+    try:
+        if isinstance(arr, gguf.LazyBase):
+            arr = _eval_lazy_no_cache(arr, touched_ranges)
+        elif hasattr(arr, "to_eager"):
+            arr = type(arr).to_eager(arr)
+        if isinstance(arr, torch.Tensor):
+            t = arr.detach()
+            if t.dtype != torch.float32:
+                t = t.to(torch.float32)
+            if t.device.type != "cpu":
+                t = t.cpu()
+            arr = t.contiguous().numpy()
+            del t
+        else:
+            arr = np.asarray(arr, dtype=np.float32)
+        if not arr.flags["C_CONTIGUOUS"]:
+            arr = np.ascontiguousarray(arr, dtype=np.float32)
+        return arr
+    finally:
+        if touched_ranges:
+            _drop_file_page_cache(touched_ranges)
 
 
 def ggml_ne_from_shape(shape: tuple[int, ...]) -> list[int]:

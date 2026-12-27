@@ -183,7 +183,7 @@ class StreamingQuantizedTensor:
         n_experts = max(1, self.n_rows // self.rows_per_expert)
         has_imat = self.imatrix is not None and len(self.imatrix) == self.ne0 * n_experts
 
-        n_threads = min(16, max(1, (os.cpu_count() or 4) - 1))
+        n_threads = min(32, max(1, os.cpu_count() or 16))
         rows_per_job = 128
         jobs: list[tuple[int, int, int]] = []
         for exp in range(n_experts):
@@ -219,9 +219,14 @@ class StreamingQuantizedTensor:
                 _quant_job(j)
 
         dst.tofile(fout)
+        f32_nbytes = f32.nbytes
         self.src_lazy = None
         del f32, dst
-        gc.collect()
+        if f32_nbytes >= 256 * 1024 * 1024:
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
 
 
 def resolve_gguf_qtype(name: str) -> tuple[int, Any]:
