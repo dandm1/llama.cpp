@@ -169,9 +169,29 @@ quant_advisor_sensitivity make_synthetic_sensitivity(const quant_advisor_invento
 
 void test_ladder_and_fallbacks() {
     const auto ladder = quant_advisor_default_ladder();
-    CHECK(ladder.size() == 11);
+    CHECK(ladder.size() == 14);
+    CHECK(ladder[0] == GGML_TYPE_IQ1_S);
+    CHECK(ladder[1] == GGML_TYPE_IQ1_M);
+    CHECK(ladder[2] == GGML_TYPE_IQ2_XS);
+    CHECK(ladder[3] == GGML_TYPE_IQ2_S);
     CHECK(quant_advisor_parse_type("q4_k") == GGML_TYPE_Q4_K);
     CHECK(quant_advisor_parse_type("IQ3_S") == GGML_TYPE_IQ3_S);
+    CHECK(quant_advisor_parse_type("iq1_s") == GGML_TYPE_IQ1_S);
+    CHECK(quant_advisor_parse_type("iq1_m") == GGML_TYPE_IQ1_M);
+    CHECK(quant_advisor_parse_type("iq2_xs") == GGML_TYPE_IQ2_XS);
+
+    // Smoke-verify ggml_quantize_init + ggml_quantize_chunk on IQ1_S, IQ1_M, IQ2_XS, IQ2_S
+    std::vector<float> src(256);
+    std::vector<float> ones(256, 1.0f);
+    for (int i = 0; i < 256; ++i) {
+        src[i] = std::sin((float) i * 0.13f) * 0.5f;
+    }
+    for (ggml_type qt : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S }) {
+        ggml_quantize_init(qt);
+        std::vector<uint8_t> dst(ggml_row_size(qt, 256));
+        const size_t nb = ggml_quantize_chunk(qt, src.data(), dst.data(), 0, 1, 256, ones.data());
+        CHECK(nb == dst.size());
+    }
 
     int64_t ne256[4] = { 4096, 1024, 1, 1 };
     CHECK(quant_advisor_effective_type(ne256, true, GGML_TYPE_F16, GGML_TYPE_Q4_K) == GGML_TYPE_Q4_K);

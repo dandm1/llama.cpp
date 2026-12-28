@@ -298,6 +298,8 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
     }
 
     // Fallback: multi-threaded CPU ggml_quantize_chunk
+    ggml_quantize_init(target_type);
+    const std::vector<float> fallback_ones = imat_ptr ? std::vector<float>{} : std::vector<float>((size_t) n_per_row, 1.0f);
     const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((512ull * 1024 * 1024) / std::max<size_t>(1, (size_t) n_per_row * 4)));
     const int64_t rows_per_job = std::max<int64_t>(1, std::min<int64_t>(128, rows_per_expert));
     std::vector<float> f32_buf;
@@ -314,7 +316,7 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
         parallel_for_sl((int) jobs.size(), nt, [&](int j) {
             const int64_t j0 = jobs[(size_t) j].first;
             const int64_t j1 = jobs[(size_t) j].second;
-            const float * im = imat_ptr ? imat_ptr + (j0 / rows_per_expert) * n_per_row : nullptr;
+            const float * im = imat_ptr ? imat_ptr + (j0 / rows_per_expert) * n_per_row : fallback_ones.data();
             ggml_quantize_chunk(target_type, f32_buf.data(), dst_slice, (j0 - r0) * n_per_row, j1 - j0, n_per_row, im);
         });
     }

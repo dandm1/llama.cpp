@@ -100,6 +100,8 @@ def load_ggml_lib(lib_path: Path) -> ctypes.CDLL:
     lib.ggml_row_size.restype = ctypes.c_size_t
     lib.ggml_blck_size.argtypes = [ctypes.c_int]
     lib.ggml_blck_size.restype = ctypes.c_int64
+    lib.ggml_quantize_init.argtypes = [ctypes.c_int]
+    lib.ggml_quantize_init.restype = None
     lib.ggml_quantize_chunk.argtypes = [
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_float),
@@ -268,6 +270,8 @@ class StreamingQuantizedTensor:
 
             if not used_cuda:
                 # Fallback: 32-thread CPU ggml_quantize_chunk (ctypes releases GIL)
+                self.ggml_lib.ggml_quantize_init(self.qtype_id)
+                fallback_ones = None if has_imat else np.ones(self.ne0, dtype=np.float32)
                 n_threads = min(32, max(1, os.cpu_count() or 16))
                 rows_per_job = 128
                 jobs: list[tuple[int, int, int]] = []
@@ -283,6 +287,8 @@ class StreamingQuantizedTensor:
                     dst_ptr = ctypes.c_void_p(dst.ctypes.data + r0 * self.row_bytes)
                     if has_imat and self.imatrix is not None:
                         im_ptr = ctypes.c_void_p(self.imatrix.ctypes.data + exp * self.ne0 * 4)
+                    elif fallback_ones is not None:
+                        im_ptr = ctypes.c_void_p(fallback_ones.ctypes.data)
                     else:
                         im_ptr = ctypes.c_void_p(0)
                     self.ggml_lib.ggml_quantize_chunk(

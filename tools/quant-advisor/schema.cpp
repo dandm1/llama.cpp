@@ -116,6 +116,9 @@ std::string kind_to_key(fit_advisor_tensor_kind kind) {
 
 std::vector<ggml_type> quant_advisor_default_ladder() {
     return {
+        GGML_TYPE_IQ1_S,
+        GGML_TYPE_IQ1_M,
+        GGML_TYPE_IQ2_XS,
         GGML_TYPE_IQ2_S,
         GGML_TYPE_IQ3_XXS,
         GGML_TYPE_IQ3_S,

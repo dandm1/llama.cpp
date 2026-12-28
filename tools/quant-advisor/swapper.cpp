@@ -684,10 +684,12 @@ bool quant_advisor_source_index::compute_imatrix_mse(const std::string & name,
             jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
         }
 
+        ggml_quantize_init(eff);
+        const std::vector<float> fallback_ones = imat_ptr ? std::vector<float>{} : std::vector<float>((size_t) n_per_row, 1.0f);
         parallel_for_range((int) jobs.size(), nt, [&](int j) {
             const int64_t r0 = jobs[j].first;
             const int64_t r1 = jobs[j].second;
-            const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
+            const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : fallback_ones.data();
             ggml_quantize_chunk(eff, f32_orig.data(), q_buf.data(), (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
         });
 
@@ -783,12 +785,14 @@ bool quant_advisor_source_index::compute_imatrix_mse_multi(const std::string & n
             jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
         }
 
+        const std::vector<float> fallback_ones = imat_ptr ? std::vector<float>{} : std::vector<float>((size_t) n_per_row, 1.0f);
         for (size_t k = 0; k < n_types; ++k) {
+            ggml_quantize_init(effs[k]);
             q_buf.resize(q_row_bytes[k] * (size_t) nr);
             parallel_for_range((int) jobs.size(), nt, [&](int j) {
                 const int64_t r0 = jobs[j].first;
                 const int64_t r1 = jobs[j].second;
-                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
+                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : fallback_ones.data();
                 ggml_quantize_chunk(effs[k], f32_orig.data(), q_buf.data(), (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
             });
 
@@ -986,6 +990,8 @@ bool swap_single_tensor(const llama_model * model,
     }
 
     if (!used_cuda) {
+        ggml_quantize_init(eff_type);
+        const std::vector<float> fallback_ones = imat_ptr ? std::vector<float>{} : std::vector<float>((size_t) n_per_row, 1.0f);
         for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
             const int64_t nr = std::min(rows_per_slice, n_rows - row0);
             if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
@@ -1005,7 +1011,7 @@ bool swap_single_tensor(const llama_model * model,
             parallel_for_range((int) jobs.size(), nt, [&](int j) {
                 const int64_t r0 = jobs[j].first;
                 const int64_t r1 = jobs[j].second;
-                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : nullptr;
+                const float * im = imat_ptr ? imat_ptr + (r0 / rows_per_expert) * n_per_row : fallback_ones.data();
                 ggml_quantize_chunk(eff_type, f32_buf.data(), dst_slice, (r0 - row0) * n_per_row, r1 - r0, n_per_row, im);
             });
         }
