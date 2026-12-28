@@ -52,8 +52,44 @@ class NativeSource:
     scale_block_r: int = 1                  # row repeat factor for FP8 block scales (e.g. 128)
 
 
+_SHOULD_DROP_PAGE_CACHE: bool | None = None
+
+
+def _should_drop_page_cache() -> bool:
+    """Keep safetensors hot in Linux page cache on high-RAM hosts (>=512 GiB total and
+    >=256 GiB available, e.g. H200 pods with 1.9 TiB RAM) so repeated model loads read at
+    RAM speed (~30 GB/s). Always drop on <=256 GiB workstations like mlpc to protect mmap."""
+    global _SHOULD_DROP_PAGE_CACHE
+    env = os.environ.get("QA_KEEP_PAGE_CACHE", "").strip()
+    if env == "1":
+        return False
+    if env == "0":
+        return True
+    if _SHOULD_DROP_PAGE_CACHE is not None:
+        return _SHOULD_DROP_PAGE_CACHE
+    try:
+        mem_total_kb = 0
+        mem_avail_kb = 0
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail_kb = int(line.split()[1])
+        # High-RAM host: keep page cache as long as >=256 GiB remains available
+        if mem_total_kb >= 512 * 1024 * 1024:
+            return mem_avail_kb < 256 * 1024 * 1024
+        _SHOULD_DROP_PAGE_CACHE = True
+        return True
+    except OSError:
+        _SHOULD_DROP_PAGE_CACHE = True
+        return True
+
+
 def drop_file_page_cache(ranges_by_file: dict[Path, list[tuple[int, int]]]) -> None:
-    """Advise Linux to drop safetensors pages from OS page cache right after reading."""
+    """Advise Linux to drop safetensors pages from OS page cache on memory-constrained hosts."""
+    if not _should_drop_page_cache():
+        return
     if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
         return
     for path, ranges in ranges_by_file.items():
@@ -417,7 +453,7 @@ def read_native_rows(
     src: NativeSource,
     row0: int,
     nr: int,
-    io_threads: int = 8,
+    io_threads: int = 16,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Read raw [row0, row0 + nr) rows directly from safetensors files via pread()
     and immediately advise Linux to drop those file pages from OS page cache."""

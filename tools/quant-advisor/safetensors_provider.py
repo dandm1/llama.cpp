@@ -107,23 +107,11 @@ def load_lazy_model(
 
 
 def _drop_file_page_cache(ranges_by_file: dict[Path, list[tuple[int, int]]]) -> None:
-    """Advise Linux to drop safetensors pages from OS page cache right after reading
-    so large MXFP8 reads never evict the mmap'd working anchor GGUF."""
-    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
-        return
-    for path, ranges in ranges_by_file.items():
-        try:
-            fd = os.open(str(path), os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            for off, sz in ranges:
-                try:
-                    os.posix_fadvise(fd, off, sz, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-        finally:
-            os.close(fd)
+    """Advise Linux to drop safetensors pages from OS page cache on memory-constrained hosts
+    (skipped automatically on >=512 GiB RAM servers so the whole model stays hot in RAM)."""
+    from cuda_quant_bridge import drop_file_page_cache
+
+    drop_file_page_cache(ranges_by_file)
 
 
 def _eval_lazy_no_cache(obj: Any, touched_ranges: dict[Path, list[tuple[int, int]]] | None = None) -> Any:
