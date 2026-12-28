@@ -7,9 +7,11 @@
 #include "imatrix_blend.h"
 #include "llama.h"
 #include "schema.h"
+#include "stream_loader.h"
 #include "swapper.h"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,7 @@ struct quant_advisor_eval_session {
     llama_context *                    ctx       = nullptr;
     llama_context_params               cparams   = {};
     quant_advisor_source_index         source;
+    std::unique_ptr<quant_advisor_stream_model> stream_model; // non-null when working model was loaded zero-disk
     quant_advisor_blended_imatrix      imatrix;
     bool                               has_imatrix = false;
     std::vector<quant_advisor_ref_corpus> ref_corpora;
@@ -81,7 +84,8 @@ struct quant_advisor_eval_session {
               bool skip_determinism_check = false,
               int  pack_chunks = 1,
               bool op_offload = true,
-              int  n_quant_threads_in = 0);
+              int  n_quant_threads_in = 0,
+              const std::string & work_model_type = "");
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -130,11 +134,61 @@ struct quant_advisor_profile_options {
     std::string load_ref_logits_path;
     std::vector<std::string> tensor_buft_overrides; // e.g. "blk\\.(3|4)\\.ffn_.*_exps\\.weight=CPU"
     quant_advisor_source_options source_opts;
+
+    // Zero-disk working model type when work_model_path is a safetensors directory (e.g. "auto", "q4_K", "q2_K", "bf16")
+    std::string work_model_type;
+    // Sliding high-precision background window during profiling:
+    // "auto" (resolves to lossless source type: q8_0 for MXFP8, bf16/f16/f32 for float sources; auto-skips if anchor already matches),
+    // "none" (disabled), or explicit ggml_type ("q8_0", "bf16", "f16", "f32").
+    std::string window_bg      = "none";
+    double      window_mem_gib = 0.0; // 0 = auto-size (collapses 100% into VRAM when anchor + window fit in VRAM)
 };
+
+// Partition movable inventory groups into contiguous architectural windows fitting within `budget_bytes` delta.
+// Keeps paired groups sharing [layer_begin, layer_end) together whenever possible and respects layer_exec_count boundaries.
+std::vector<std::vector<size_t>> quant_advisor_partition_windows(
+    const quant_advisor_inventory & inv,
+    const std::map<std::string, std::string> & base_group_types,
+    ggml_type bg_type,
+    size_t budget_bytes);
 
 bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                            quant_advisor_sensitivity & out,
                            std::string & err);
+
+// Stage 1: Zero-disk baseline run (skeleton + inspect + per-domain & long_ctx imatrix + ref_probe/val/val_long logits)
+struct quant_advisor_baseline_options {
+    std::string source_path;          // safetensors directory OR GGUF file
+    std::string out_dir;              // output directory for skeleton.gguf, inventory.json, imatrices_base/, ref_*.bin
+    std::string baseline_type = "auto"; // "auto" | "bf16" | "f16" | "f32" | "q8_0"
+    int         layer_band_size = 8;
+
+    std::vector<quant_advisor_corpus_file> imatrix_corpora;
+    int32_t                                imatrix_ctx = 512;
+    std::string                            long_imatrix_path;
+    int32_t                                long_ctx    = 4096;
+    int                                    long_imatrix_chunks = 25;
+
+    std::vector<quant_advisor_corpus_file> probe_corpora;
+    int32_t                                probe_ctx   = 512;
+    std::vector<quant_advisor_corpus_file> val_corpora;
+    int32_t                                val_ctx     = 512;
+    std::vector<quant_advisor_corpus_file> val_long_corpora;
+    int32_t                                val_long_ctx = 4096;
+
+    int32_t n_gpu_layers    = 999;
+    int     n_threads       = 0;
+    int     n_quant_threads = 0;
+    int     pack_chunks     = 6;
+    bool    op_offload      = true;
+    bool    parse_special   = false;
+    bool    force_rerun     = false;
+    double  ram_reserve_gib = 16.0;
+    double  vram_reserve_gib = 4.0;
+    quant_advisor_source_options source_opts;
+};
+
+bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std::string & err);
 
 // Read-only whole-model GGUF evaluation against saved reference logits or a reference GGUF
 struct quant_advisor_eval_gguf_options {

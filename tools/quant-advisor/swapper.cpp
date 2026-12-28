@@ -232,6 +232,7 @@ quant_advisor_source_index::quant_advisor_source_index()  = default;
 quant_advisor_source_index::~quant_advisor_source_index() = default;
 
 void quant_advisor_source_index::close() {
+    clear_native_cache();
     tensors.clear();
     is_safetensors = false;
     has_lora       = false;
@@ -239,6 +240,45 @@ void quant_advisor_source_index::close() {
         bridge->stop();
         bridge.reset();
     }
+}
+
+void quant_advisor_source_index::clear_native_cache() const {
+    native_cache.clear();
+    native_cache_bytes = 0;
+}
+
+bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::string> & names,
+                                                      size_t max_bytes,
+                                                      std::string & err) const {
+    clear_native_cache();
+    if (max_bytes == 0) {
+        return true;
+    }
+    for (const auto & name : names) {
+        const auto * st = find(name);
+        if (!st) {
+            continue;
+        }
+        const int64_t total_rows = st->ne[1] * st->ne[2] * st->ne[3];
+        if (total_rows <= 0) {
+            continue;
+        }
+        native_cache_entry e;
+        e.n_rows = total_rows;
+        e.ne0    = st->ne[0];
+        if (!read_rows_native(name, 0, total_rows, e.fmt, e.data, e.scales, err)) {
+            clear_native_cache();
+            return false;
+        }
+        const size_t entry_bytes = e.data.size() + e.scales.size();
+        if (native_cache_bytes + entry_bytes > max_bytes) {
+            // Budget reached; stop caching remaining tensors without failing
+            break;
+        }
+        native_cache_bytes += entry_bytes;
+        native_cache[name] = std::move(e);
+    }
+    return true;
 }
 
 bool quant_advisor_source_index::open(const std::string & path, std::string & err, const quant_advisor_source_options & opts) {
@@ -480,6 +520,30 @@ bool quant_advisor_source_index::read_rows_native(const std::string & name,
         return false;
     }
     scales_out.clear();
+
+    // Fast path: serve directly from host-RAM raw native cache if present
+    if (const auto cit = native_cache.find(name); cit != native_cache.end() && cit->second.n_rows > 0) {
+        const auto & ce = cit->second;
+        if (row0 >= 0 && row0 + nr <= ce.n_rows) {
+            fmt_out = ce.fmt;
+            if (row0 == 0 && nr == ce.n_rows) {
+                data_out   = ce.data;
+                scales_out = ce.scales;
+            } else {
+                const size_t data_row_b  = ce.data.size() / (size_t) ce.n_rows;
+                const size_t scale_row_b = ce.scales.empty() ? 0 : (ce.scales.size() / (size_t) ce.n_rows);
+                data_out.assign(
+                    ce.data.begin() + (ptrdiff_t) ((size_t) row0 * data_row_b),
+                    ce.data.begin() + (ptrdiff_t) ((size_t) (row0 + nr) * data_row_b));
+                if (scale_row_b > 0) {
+                    scales_out.assign(
+                        ce.scales.begin() + (ptrdiff_t) ((size_t) row0 * scale_row_b),
+                        ce.scales.begin() + (ptrdiff_t) ((size_t) (row0 + nr) * scale_row_b));
+                }
+            }
+            return true;
+        }
+    }
 
     if (st->from_bridge) {
 #ifdef _WIN32
@@ -840,9 +904,42 @@ bool swap_single_tensor(const llama_model * model,
 
     std::vector<float> f32_buf;
 
-    // Phase 2 & 2b fast path: direct native (MXFP8/BF16/F16/F32) -> multi-GPU CUDA quantization
+    // Unquantized float fast path (F32 / BF16 / F16 — supports native float windows & baselines without forcing Q8_0!)
     bool used_cuda = false;
-    if (qa_cuda_quant_available() > 0 && qa_cuda_quant_supports_type((int) eff_type)) {
+    if (eff_type == GGML_TYPE_F32 || eff_type == GGML_TYPE_BF16 || eff_type == GGML_TYPE_F16) {
+        int src_fmt = QA_CUDA_SRC_F32;
+        std::vector<uint8_t> nat_data;
+        std::vector<uint8_t> nat_scales;
+        std::string nat_err;
+        const bool got_nat = src.read_rows_native(name, 0, n_rows, src_fmt, nat_data, nat_scales, nat_err);
+        const bool exact_match = got_nat && (
+            (eff_type == GGML_TYPE_F32  && src_fmt == QA_CUDA_SRC_F32)  ||
+            (eff_type == GGML_TYPE_BF16 && src_fmt == QA_CUDA_SRC_BF16) ||
+            (eff_type == GGML_TYPE_F16  && src_fmt == QA_CUDA_SRC_F16));
+        if (exact_match && nat_data.size() >= q_total_bytes) {
+            std::memcpy(quantized_all.data(), nat_data.data(), q_total_bytes);
+            if (!prefetch_next.empty()) {
+                src.prefetch(prefetch_next);
+            }
+            used_cuda = true;
+        } else {
+            for (int64_t row0 = 0; row0 < n_rows; row0 += rows_per_slice) {
+                const int64_t nr = std::min(rows_per_slice, n_rows - row0);
+                if (!src.read_rows_f32(name, row0, nr, f32_buf, err)) {
+                    return false;
+                }
+                if (row0 == 0 && !prefetch_next.empty()) {
+                    src.prefetch(prefetch_next);
+                }
+                uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
+                convert_from_f32(eff_type, f32_buf.data(), dst_slice, nr * n_per_row);
+            }
+            used_cuda = true;
+        }
+    }
+
+    // Phase 2 & 2b fast path: direct native (MXFP8/BF16/F16/F32) -> multi-GPU CUDA quantization
+    if (!used_cuda && qa_cuda_quant_available() > 0 && qa_cuda_quant_supports_type((int) eff_type)) {
         // Align slice rows to rows_per_expert when n_experts > 1 so imatrix indexing per slice is exact
         const int64_t target_rows_cuda = std::max<int64_t>(rows_per_slice, (int64_t) ((512ull * 1024 * 1024) / std::max<size_t>(1, (size_t) n_per_row)));
         int64_t cuda_rows_per_slice = target_rows_cuda;

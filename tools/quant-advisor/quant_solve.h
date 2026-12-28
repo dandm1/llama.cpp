@@ -53,6 +53,11 @@ struct quant_advisor_solve_options {
     std::string                   anchor_name;
     double                        time_limit_s = 5.0;
 
+    // Hosting coexistence constraints (play nicely with other processes / shared workstations)
+    std::vector<std::string>      allowed_gpus;          // empty = all GPUs; e.g. {"0","1"} or {"CUDA0","CUDA2"} or {"none"}
+    double                        reserve_ram_gib  = 0.0; // extra CPU RAM (GiB) kept strictly free for OS / other processes
+    double                        reserve_vram_gib = 0.0; // extra per-GPU VRAM (GiB) kept free (e.g. for display / desktop apps)
+
     // For emitted CLI commands
     std::string                   source_gguf_hint = "model-q8_0.gguf";
     std::string                   imatrix_hint     = "imatrix-blended.gguf";

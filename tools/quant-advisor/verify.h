@@ -44,6 +44,8 @@ struct quant_advisor_verify_options {
     std::string load_ref_logits_path;
     std::vector<std::string> tensor_buft_overrides;
     quant_advisor_source_options source_opts;
+    std::string work_model_type;       // optional zero-disk working anchor type when work_model_path is a safetensors dir
+    double      verify_mem_gib = 0.0;  // 0 = auto-detect host free memory; if candidate delta > budget, auto-fallback to section verify
 };
 
 struct quant_advisor_verify_result {
@@ -55,7 +57,17 @@ struct quant_advisor_verify_result {
     double               interaction_ratio = 1.0; // actual / predicted at start
     int                  trust_iters_accepted = 0;
     int                  swaps_accepted       = 0;
+    bool                 used_section_fallback = false;
+    int                  sections_verified     = 1;
 };
+
+// Partition movable groups into 1 global section when candidate delta fits in `budget_bytes`,
+// or automatically into contiguous architectural sections (respecting layer_exec_count boundaries) when oversized.
+std::vector<std::vector<size_t>> quant_advisor_partition_verify_sections(
+    const quant_advisor_inventory & inv,
+    const std::map<std::string, std::string> & work_group_types,
+    const std::map<std::string, std::string> & cand_group_types,
+    size_t budget_bytes);
 
 quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_options & opts);
 

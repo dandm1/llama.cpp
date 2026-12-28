@@ -44,11 +44,20 @@ std::string quant_advisor_detect_repo_root(const std::string & explicit_root);
 // Indexes a single/split GGUF OR a Hugging Face safetensors directory without loading all weights into RAM.
 struct quant_advisor_source_index {
     struct bridge_proc;
+    struct native_cache_entry {
+        int                  fmt    = 0;
+        int64_t              n_rows = 0;
+        int64_t              ne0    = 0;
+        std::vector<uint8_t> data;
+        std::vector<uint8_t> scales;
+    };
 
-    std::map<std::string, quant_advisor_source_tensor> tensors;
-    bool                                               is_safetensors = false;
-    bool                                               has_lora       = false;
-    std::unique_ptr<bridge_proc>                       bridge;
+    std::map<std::string, quant_advisor_source_tensor>       tensors;
+    bool                                                     is_safetensors = false;
+    bool                                                     has_lora       = false;
+    std::unique_ptr<bridge_proc>                             bridge;
+    mutable std::map<std::string, native_cache_entry>        native_cache;
+    mutable size_t                                           native_cache_bytes = 0;
 
     quant_advisor_source_index();
     ~quant_advisor_source_index();
@@ -59,6 +68,11 @@ struct quant_advisor_source_index {
     void close();
 
     const quant_advisor_source_tensor * find(const std::string & name) const;
+
+    // Cache full raw native bytes (MXFP8/BF16/F16/F32) of a band's tensors in host RAM
+    // so multi-quant sweeps read NVMe once per band instead of once per quant type.
+    bool cache_native_tensors(const std::vector<std::string> & names, size_t max_bytes, std::string & err) const;
+    void clear_native_cache() const;
 
     // Read rows [row0, row0 + nr) of tensor `name` as contiguous FP32 (works identically for GGUF & safetensors).
     bool read_rows_f32(const std::string & name, int64_t row0, int64_t nr, std::vector<float> & f32_out, std::string & err) const;

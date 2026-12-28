@@ -590,6 +590,16 @@ void quant_advisor_anchor::upsert(const quant_advisor_probe_entry & e) {
     entries.push_back(e);
 }
 
+void quant_advisor_anchor::upsert_window(const quant_advisor_window_record & w) {
+    for (auto & cur : windows) {
+        if (cur.window_id == w.window_id) {
+            cur = w;
+            return;
+        }
+    }
+    windows.push_back(w);
+}
+
 const quant_advisor_anchor * quant_advisor_sensitivity::closest_anchor(double target_bpw) const {
     if (anchors.empty()) {
         return nullptr;
@@ -636,13 +646,28 @@ bool quant_advisor_sensitivity::save(const std::string & path, std::string & err
                 { "delta",       metrics_to_json(e.delta) },
             });
         }
-        ja.push_back({
+        json jw = json::array();
+        for (const auto & w : a.windows) {
+            jw.push_back({
+                { "window_id",         w.window_id },
+                { "bg_type",           w.bg_type },
+                { "group_ids",         w.group_ids },
+                { "actual_gain_kld",   w.actual_gain_kld },
+                { "sum_single_kld",    w.sum_single_kld },
+                { "interaction_ratio", w.interaction_ratio },
+            });
+        }
+        json a_obj = {
             { "name",             a.name },
             { "base_bpw",         a.base_bpw },
             { "base_group_types", a.base_group_types },
             { "base_metrics",     metrics_to_json(a.base_metrics) },
             { "entries",          std::move(je) },
-        });
+        };
+        if (!jw.empty()) {
+            a_obj["windows"] = std::move(jw);
+        }
+        ja.push_back(std::move(a_obj));
     }
     j["anchors"] = std::move(ja);
 
@@ -728,6 +753,18 @@ bool quant_advisor_sensitivity::load(const std::string & path, std::string & err
                             e.delta = metrics_from_json(je.at("delta"));
                         }
                         a.entries.push_back(std::move(e));
+                    }
+                }
+                if (ja.contains("windows")) {
+                    for (const auto & jw : ja.at("windows")) {
+                        quant_advisor_window_record w;
+                        w.window_id         = jw.value("window_id", "");
+                        w.bg_type           = jw.value("bg_type", "");
+                        w.group_ids         = jw.value("group_ids", std::vector<std::string>{});
+                        w.actual_gain_kld   = jw.value("actual_gain_kld", 0.0);
+                        w.sum_single_kld    = jw.value("sum_single_kld", 0.0);
+                        w.interaction_ratio = jw.value("interaction_ratio", 1.0);
+                        a.windows.push_back(std::move(w));
                     }
                 }
                 anchors.push_back(std::move(a));

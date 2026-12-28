@@ -4059,3 +4059,9 @@ std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, co
 
     return res;
 }
+
+void llama_model_set_no_alloc(struct llama_model * model, bool value) {
+    if (model != nullptr) {
+        model->set_no_alloc(value);
+    }
+}

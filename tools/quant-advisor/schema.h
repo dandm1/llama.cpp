@@ -155,15 +155,26 @@ struct quant_advisor_probe_entry {
     quant_advisor_metrics delta;             // marginal delta relative to anchor base
 };
 
+struct quant_advisor_window_record {
+    std::string              window_id;
+    std::string              bg_type;           // e.g. "q8_0", "bf16"
+    std::vector<std::string> group_ids;
+    double                   actual_gain_kld    = 0.0; // anchor_base_kld - window_base_kld
+    double                   sum_single_kld     = 0.0; // sum over g in W of (cand(g->anchor|W) - window_base_kld)
+    double                   interaction_ratio  = 1.0; // actual_gain_kld / sum_single_kld
+};
+
 struct quant_advisor_anchor {
     std::string                        name;             // e.g. "anchor_3.1bpw"
     double                             base_bpw = 0.0;
     std::map<std::string, std::string> base_group_types; // group_id -> type_name
     quant_advisor_metrics              base_metrics;     // actual whole-model metrics of anchor vs BF16/Q8_0
-    std::vector<quant_advisor_probe_entry> entries;
+    std::vector<quant_advisor_probe_entry>   entries;
+    std::vector<quant_advisor_window_record> windows;    // optional per-window interaction records from --window-bg
 
     const quant_advisor_probe_entry * find(const std::string & group_id, ggml_type type) const;
     void upsert(const quant_advisor_probe_entry & e);
+    void upsert_window(const quant_advisor_window_record & w);
 };
 
 struct quant_advisor_kv_entry {

@@ -201,6 +201,25 @@ std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor
     ss << "cache-type-k = " << ggml_type_name(r.kv_type_k) << "\n";
     ss << "cache-type-v = " << ggml_type_name(r.kv_type_v) << "\n";
     ss << "flash-attn = " << (r.flash_attn ? "on" : "off") << "\n";
+    if (!opts.allowed_gpus.empty()) {
+        std::vector<std::string> gpu_list;
+        for (const auto & g : opts.allowed_gpus) {
+            if (g != "none" && g != "NONE") {
+                gpu_list.push_back(g);
+            }
+        }
+        if (!gpu_list.empty()) {
+            ss << "device = ";
+            for (size_t i = 0; i < gpu_list.size(); ++i) {
+                if (i > 0) { ss << ","; }
+                ss << gpu_list[i];
+            }
+            ss << "\n";
+        }
+    }
+    if (opts.reserve_ram_gib > 0.0 || opts.reserve_vram_gib > 0.0) {
+        ss << "; coexistence reserves: ram=" << opts.reserve_ram_gib << " GiB, vram=" << opts.reserve_vram_gib << " GiB/GPU\n";
+    }
     if (r.use_mtp && r.mtp_draft_n > 0) {
         ss << "spec-type = draft-mtp\n";
         ss << "draft-max = " << r.mtp_draft_n << "\n";
@@ -706,10 +725,66 @@ void quant_advisor_format_recipe_outputs(const quant_advisor_inventory & inv,
     recipe.server_ini   = build_server_ini(recipe, opts);
 }
 
+static quant_advisor_hardware apply_coexistence_constraints(const quant_advisor_hardware & hw,
+                                                            const quant_advisor_solve_options & opts) {
+    if (opts.allowed_gpus.empty() && opts.reserve_ram_gib <= 0.0 && opts.reserve_vram_gib <= 0.0) {
+        return hw;
+    }
+    auto to_lower = [](std::string s) {
+        for (char & c : s) {
+            if (c >= 'A' && c <= 'Z') { c = (char) (c - 'A' + 'a'); }
+        }
+        return s;
+    };
+
+    quant_advisor_hardware out = hw;
+    out.devices.clear();
+
+    const int64_t res_ram_b  = (int64_t) std::max(0.0, opts.reserve_ram_gib)  * 1024ll * MB;
+    const int64_t res_vram_b = (int64_t) std::max(0.0, opts.reserve_vram_gib) * 1024ll * MB;
+
+    int gpu_idx = 0;
+    for (auto d : hw.devices) {
+        if (d.is_cpu) {
+            if (res_ram_b > 0) {
+                d.free_memory = std::max<int64_t>(0, d.free_memory - res_ram_b);
+            }
+            out.devices.push_back(std::move(d));
+        } else {
+            const int cur_gpu_idx = gpu_idx++;
+            bool keep = opts.allowed_gpus.empty();
+            if (!keep) {
+                const std::string idx_str  = std::to_string(cur_gpu_idx);
+                const std::string name_lo  = to_lower(d.name);
+                const std::string buft_lo  = to_lower(d.buft);
+                for (const auto & tok : opts.allowed_gpus) {
+                    const std::string tlo = to_lower(tok);
+                    if (tlo == "none") {
+                        keep = false;
+                        break;
+                    }
+                    if (tlo == idx_str || tlo == name_lo || tlo == buft_lo) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if (keep) {
+                if (res_vram_b > 0) {
+                    d.free_memory = std::max<int64_t>(0, d.free_memory - res_vram_b);
+                }
+                out.devices.push_back(std::move(d));
+            }
+        }
+    }
+    return out;
+}
+
 quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & inv,
                                                const quant_advisor_sensitivity & sens,
-                                               const quant_advisor_hardware & hw,
+                                               const quant_advisor_hardware & hw_in,
                                                const quant_advisor_solve_options & opts) {
+    const quant_advisor_hardware hw = apply_coexistence_constraints(hw_in, opts);
     // Estimate target feasible bpw for anchor selection
     int64_t total_usable = 0;
     for (const auto & d : hw.devices) {

@@ -189,8 +189,40 @@ class StreamingQuantizedTensor:
         used_cuda = False
         freed_bytes = 0
 
+        # Fast path 0: unquantized target types (F32 / F16 / BF16) — avoid ggml_quantize_chunk
+        if self.qtype_id in (GGML_TYPE_IDS["f32"], GGML_TYPE_IDS["f16"], GGML_TYPE_IDS["bf16"]):
+            nsrc = extract_native_source(self.src_lazy, self.shape)
+            if nsrc is not None and (
+                (self.qtype_id == GGML_TYPE_IDS["f32"] and nsrc.fmt == 0)
+                or (self.qtype_id == GGML_TYPE_IDS["bf16"] and nsrc.fmt == 1)
+                or (self.qtype_id == GGML_TYPE_IDS["f16"] and nsrc.fmt == 2)
+            ):
+                w_arr, _ = read_native_rows(nsrc, 0, self.n_rows)
+                raw = np.ascontiguousarray(w_arr).view(np.uint8).reshape(-1)
+                dst[: len(raw)] = raw
+                freed_bytes = w_arr.nbytes
+                del w_arr, raw
+                used_cuda = True
+            else:
+                class _TiWrapFloat:
+                    def __init__(self, t: Any) -> None:
+                        self.tensor = t
+
+                f32 = materialize_f32(_TiWrapFloat(self.src_lazy))
+                f32 = np.ascontiguousarray(f32.reshape(self.n_rows, self.ne0), dtype=np.float32)
+                freed_bytes = f32.nbytes
+                if self.qtype_id == GGML_TYPE_IDS["f32"]:
+                    raw = f32.view(np.uint8).reshape(-1)
+                elif self.qtype_id == GGML_TYPE_IDS["f16"]:
+                    raw = f32.astype(np.float16).view(np.uint8).reshape(-1)
+                else:
+                    raw = torch.from_numpy(f32).to(torch.bfloat16).view(torch.uint16).numpy().view(np.uint8).reshape(-1)
+                dst[: len(raw)] = raw
+                del f32, raw
+                used_cuda = True
+
         # Fast path 1 (Phase 2b): Direct MXFP8 / BF16 / F16 pread -> multi-GPU CUDA quantization (zero Python dequant!)
-        if self.cuda_quant is not None and self.cuda_quant.supports_type(self.qtype_id):
+        if not used_cuda and self.cuda_quant is not None and self.cuda_quant.supports_type(self.qtype_id):
             nsrc = extract_native_source(self.src_lazy, self.shape)
             if nsrc is not None:
                 w_arr, s_arr = read_native_rows(nsrc, 0, self.n_rows)
@@ -294,19 +326,60 @@ def resolve_gguf_qtype(name: str) -> tuple[int, Any]:
     return tid, qenum
 
 
+def detect_auto_baseline_type(model: Any) -> str:
+    """Inspect source safetensors weights to pick lossless baseline type:
+    MXFP8/FP8 -> q8_0 (preserves 8-bit dynamic range without doubling memory),
+    BF16 -> bf16, F16 -> f16, F32 -> f32."""
+    from cuda_quant_bridge import (
+        QA_CUDA_SRC_BF16,
+        QA_CUDA_SRC_F16,
+        QA_CUDA_SRC_F32,
+        QA_CUDA_SRC_MXFP8,
+        extract_native_source,
+    )
+
+    for shard in model.gguf_writer.tensors:
+        for name, ti in shard.items():
+            if len(ti.shape) < 2 or not name.endswith(".weight"):
+                continue
+            if any(k in name for k in ("_norm", "embed", "embd", "output", "lm_head")):
+                continue
+            nsrc = extract_native_source(ti.tensor, tuple(ti.shape))
+            if nsrc is not None:
+                if nsrc.fmt == QA_CUDA_SRC_MXFP8:
+                    return "q8_0"
+                if nsrc.fmt == QA_CUDA_SRC_BF16:
+                    return "bf16"
+                if nsrc.fmt == QA_CUDA_SRC_F16:
+                    return "f16"
+                if nsrc.fmt == QA_CUDA_SRC_F32:
+                    return "f32"
+            dt = str(getattr(ti.tensor, "dtype", "")).lower()
+            if "f8" in dt or "float8" in dt or "uint8" in dt:
+                return "q8_0"
+            if "bfloat16" in dt or "bf16" in dt:
+                return "bf16"
+            if "float16" in dt or "f16" in dt:
+                return "f16"
+            if "float32" in dt or "f32" in dt:
+                return "f32"
+    return "q8_0"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--repo-root", required=True, type=Path)
-    parser.add_argument("--recipe", required=True, type=Path)
+    parser.add_argument("--recipe", type=Path, default=None, help="optional recipe.json (not required for --skeleton-only or uniform --default-type)")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--imatrix", type=Path, default=None)
     parser.add_argument("--ggml-lib", type=Path, default=None)
     parser.add_argument("--no-merge-shared", action="store_true")
     parser.add_argument("--lora", type=Path, default=None, help="optional PEFT LoRA adapter dir or adapter_model.safetensors")
     parser.add_argument("--lora-scale", type=float, default=1.0, help="LoRA merge scale multiplier (default: 1.0)")
-    parser.add_argument("--default-type", type=str, default="", help="optional fallback type for 2D/3D weights not in recipe")
-    parser.add_argument("--backbone-type", type=str, default="", help="optional fallback type for non-expert 2D weights (attn/shexp/dense/embed/output)")
+    parser.add_argument("--default-type", type=str, default="", help="fallback type for 2D/3D weights not in recipe (supports 'auto')")
+    parser.add_argument("--backbone-type", type=str, default="", help="fallback type for non-expert 2D weights (supports 'auto')")
+    parser.add_argument("--skeleton-only", action="store_true", help="write ~5 MB header+metadata+tensor-info skeleton GGUF with zero tensor payload")
     parser.add_argument("--split-max-gib", type=float, default=0.0, help="if >0, split output GGUF into shards of at most this many GiB")
     parser.add_argument("--spill-dir", type=Path, default=None, help="optional second directory for shards >= --spill-after (symlinked into out dir)")
     parser.add_argument("--spill-after", type=int, default=0, help="1-based shard index starting at which shards are stored in --spill-dir")
@@ -337,7 +410,7 @@ def main() -> int:
     ggml_lib = load_ggml_lib(lib_path)
 
     cuda_quant = None
-    if not args.no_cuda:
+    if not args.no_cuda and not args.skeleton_only:
         from cuda_quant_bridge import load_cuda_quantizer
 
         cuda_quant = load_cuda_quantizer(args.repo_root, lib_path)
@@ -346,11 +419,13 @@ def main() -> int:
         else:
             logging.info("CUDA quantizer unavailable; using multi-threaded CPU ggml_quantize_chunk")
 
-    with open(args.recipe, "r", encoding="utf-8") as f:
-        recipe = json.load(f)
-    tensor_types: dict[str, str] = recipe.get("tensor_types", {})
+    tensor_types: dict[str, str] = {}
+    if args.recipe is not None:
+        with open(args.recipe, "r", encoding="utf-8") as f:
+            recipe = json.load(f)
+        tensor_types = recipe.get("tensor_types", {})
 
-    imatrix_map = load_imatrix_gguf(args.imatrix) if args.imatrix else {}
+    imatrix_map = load_imatrix_gguf(args.imatrix) if (args.imatrix and not args.skeleton_only) else {}
 
     with torch.inference_mode():
         hparams = ModelBase.load_hparams(args.model_dir, is_mistral_format=False)
@@ -377,6 +452,13 @@ def main() -> int:
         model.prepare_tensors()
         model.prepare_metadata(vocab_only=False)
 
+        auto_type: str | None = None
+        if args.default_type.lower() == "auto" or args.backbone_type.lower() == "auto":
+            auto_type = detect_auto_baseline_type(model)
+            logging.info("Auto-detected lossless baseline type from source safetensors: %s", auto_type)
+        eff_default_type = auto_type if args.default_type.lower() == "auto" else args.default_type
+        eff_backbone_type = auto_type if args.backbone_type.lower() == "auto" else args.backbone_type
+
         # Replace every recipe-targeted tensor with a StreamingQuantizedTensor in-place
         n_replaced = 0
         total_out_bytes = 0
@@ -386,10 +468,10 @@ def main() -> int:
                 if req is None and len(ti.shape) >= 2 and name.endswith(".weight"):
                     if not any(k in name for k in ("_norm", "ssm_conv1d", "ssm_alpha", "ssm_beta", "loop_gate_", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm", "indexer.")):
                         is_routed_exp = "_exps." in name
-                        if not is_routed_exp and args.backbone_type:
-                            req = args.backbone_type
-                        elif args.default_type:
-                            req = args.default_type
+                        if not is_routed_exp and eff_backbone_type:
+                            req = eff_backbone_type
+                        elif eff_default_type:
+                            req = eff_default_type
                 if req is not None:
                     qtype_id, qenum = resolve_gguf_qtype(req)
                     ne0 = int(ti.shape[-1])
@@ -409,6 +491,26 @@ def main() -> int:
                         ti.tensor = sq
                         n_replaced += 1
                 total_out_bytes += ti.nbytes
+
+        if args.skeleton_only:
+            logging.info(
+                "Writing metadata-only skeleton GGUF to %s (%d targeted tensors, logical payload: %.2f GiB, 0 bytes tensor data written)",
+                args.out,
+                n_replaced,
+                total_out_bytes / (1024 ** 3),
+            )
+            if args.dry_run:
+                return 0
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            model.gguf_writer.write_header_to_file(path=args.out)
+            model.gguf_writer.write_kv_data_to_file()
+            model.gguf_writer.write_ti_data_to_file()
+            for fout in model.gguf_writer.fout or []:
+                model.gguf_writer.write_padding(fout, fout.tell())
+                fout.flush()
+            model.gguf_writer.close()
+            logging.info("Done: wrote skeleton %s", args.out)
+            return 0
 
         # Optional re-sharding by actual quantized tensor byte sizes (enables multi-drive split GGUFs!)
         if args.split_max_gib > 0.0:

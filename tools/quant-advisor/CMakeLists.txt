@@ -30,8 +30,10 @@ set(TARGET llama-quant-advisor-impl)
 set(QA_IMPL_SOURCES
     schema.cpp
     imatrix_blend.cpp
+    imatrix_collect.cpp
     inspect.cpp
     swapper.cpp
+    stream_loader.cpp
     bench.cpp
     quant_probe.cpp
     quant_solve.cpp

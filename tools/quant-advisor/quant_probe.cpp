@@ -1,6 +1,8 @@
 #include "quant_probe.h"
 
 #include "common.h"
+#include "imatrix_collect.h"
+#include "inspect.h"
 #include "llama-ext.h"
 #include "log.h"
 
@@ -427,7 +429,11 @@ quant_advisor_eval_session::~quant_advisor_eval_session() {
         llama_free(ctx);
         ctx = nullptr;
     }
-    if (model) {
+    if (stream_model) {
+        stream_model->close();
+        stream_model.reset();
+        model = nullptr;
+    } else if (model) {
         llama_model_free(model);
         model = nullptr;
     }
@@ -440,6 +446,9 @@ bool quant_advisor_eval_session::rebuild_context(ggml_type type_k, ggml_type typ
     }
     cparams.type_k = type_k;
     cparams.type_v = type_v;
+    if (stream_model) {
+        stream_model->attach_eval_callback(cparams);
+    }
     ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
         err = "failed to create llama_context";
@@ -522,7 +531,8 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       bool skip_determinism_check,
                                       int  pack_chunks,
                                       bool op_offload,
-                                      int  n_quant_threads_in) {
+                                      int  n_quant_threads_in,
+                                      const std::string & work_model_type) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -596,10 +606,32 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
         LOG_INF("%s: eval session configured (pack_chunks=%d, n_ctx=%u, n_batch=%u, op_offload=%d, t_eval=%d, t_quant=%d)\n",
             __func__, active_pack, cparams.n_ctx, cparams.n_batch, op_offload ? 1 : 0, n_threads, n_quant_threads);
 
-        model = llama_model_load_from_file(work_model_path.c_str(), mparams);
-        if (!model) {
-            err = "failed to load working model: " + work_model_path;
-            return false;
+        if (std::filesystem::is_directory(work_model_path)) {
+            if (!source.is_safetensors && source.tensors.empty()) {
+                if (!source.open(work_model_path, err, source_opts)) {
+                    return false;
+                }
+            }
+            stream_model = std::make_unique<quant_advisor_stream_model>();
+            quant_advisor_stream_options sopts;
+            sopts.source_path           = work_model_path;
+            sopts.baseline_type         = work_model_type.empty() ? "auto" : work_model_type;
+            sopts.n_gpu_layers          = n_gpu_layers;
+            sopts.n_quant_threads       = n_quant_threads;
+            sopts.tensor_buft_overrides = tensor_buft_overrides;
+            sopts.source_opts           = source_opts;
+            sopts.imatrix               = has_imatrix ? &imatrix : nullptr;
+            if (!stream_model->load(sopts, source, err)) {
+                stream_model.reset();
+                return false;
+            }
+            model = stream_model->model;
+        } else {
+            model = llama_model_load_from_file(work_model_path.c_str(), mparams);
+            if (!model) {
+                err = "failed to load working model: " + work_model_path;
+                return false;
+            }
         }
         const int32_t model_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
         for (const auto & rc : ref_corpora) {
@@ -796,9 +828,15 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
                     }
                 }
 
+                if (stream_model && !stream_model->prepare_decode_pass(err)) {
+                    llama_batch_free(batch);
+                    return false;
+                }
                 if (llama_decode(ctx, batch) != 0) {
                     llama_batch_free(batch);
-                    err = "llama_decode failed during packed multi-sequence evaluation";
+                    err = stream_model && !stream_model->stream_error.empty()
+                        ? stream_model->stream_error
+                        : "llama_decode failed during packed multi-sequence evaluation";
                     return false;
                 }
 
@@ -1027,7 +1065,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                    opts.n_gpu_layers, opts.n_threads, err, opts.source_opts,
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
                    opts.tensor_buft_overrides, /*skip_determinism_check=*/false,
-                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads)) {
+                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads, opts.work_model_type)) {
         return false;
     }
 
@@ -1060,69 +1098,331 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         __func__, anchor->name.c_str(), anchor->base_bpw,
         anchor->base_metrics.overall.mean_kld, anchor->base_metrics.overall.top1_drop);
 
-    for (const auto & g : inv.groups) {
-        if (g.pinned) {
-            continue;
+    // Helper: optionally cache one band's raw native bytes in host RAM when generous free RAM is available
+    auto try_cache_group_raw = [&](const quant_advisor_group_desc & g) {
+        std::vector<std::string> tnames;
+        size_t est_raw_bytes = 0;
+        for (const size_t ti : g.tensor_indices) {
+            const auto & td = inv.tensors[ti];
+            if (!td.quantizable) { continue; }
+            tnames.push_back(td.name);
+            // Conservative upper bound (~2 B/elem for BF16/F16, ~1.05 B/elem for MXFP8)
+            est_raw_bytes += (size_t) td.n_elements() * 2u;
         }
-        bool group_updated = false;
-        for (const ggml_type q : ladder) {
-            if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
+        const size_t free_ram = llama_get_memory_available();
+        constexpr size_t reserve = 16ull * 1024 * 1024 * 1024;
+        if (!tnames.empty() && free_ram > est_raw_bytes + reserve) {
+            std::string cache_err;
+            if (sess.source.cache_native_tensors(tnames, free_ram - reserve, cache_err)) {
+                LOG_INF("%s: cached raw native tensors for %s in host RAM (%.2f GiB)\n",
+                    __func__, g.id.c_str(), (double) sess.source.native_cache_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    };
+
+    // Determine whether sliding high-precision background window (--window-bg) is active
+    bool use_window_bg = false;
+    ggml_type window_bg_type = GGML_TYPE_COUNT;
+    if (!opts.window_bg.empty() && opts.window_bg != "none" && opts.window_bg != "off") {
+        window_bg_type = quant_advisor_resolve_baseline_type(opts.window_bg, sess.source);
+        // Auto-collapse: if every movable group is ALREADY at window_bg_type (e.g. Q8_0/BF16 on 8xH200), skip windowing!
+        bool any_below_bg = false;
+        for (const auto & g : inv.groups) {
+            if (g.pinned) { continue; }
+            const auto it_bt = anchor->base_group_types.find(g.id);
+            const ggml_type cur_t = it_bt != anchor->base_group_types.end() ? quant_advisor_parse_type(it_bt->second) : GGML_TYPE_Q4_K;
+            if (cur_t != window_bg_type) {
+                any_below_bg = true;
+                break;
+            }
+        }
+        if (any_below_bg) {
+            use_window_bg = true;
+        } else {
+            LOG_INF("%s: --window-bg=%s auto-collapsed to no-op (working anchor is already at %s)\n",
+                __func__, opts.window_bg.c_str(), ggml_type_name(window_bg_type));
+        }
+    }
+
+    if (use_window_bg) {
+        // Compute window memory budget (auto-collapses 100% into VRAM when working anchor is on GPU and VRAM has room!)
+        size_t window_budget = 0;
+        if (opts.window_mem_gib > 0.0) {
+            window_budget = (size_t) (opts.window_mem_gib * 1024.0 * 1024.0 * 1024.0);
+        } else {
+            bool all_weights_on_gpu = true;
+            for (const auto & g : inv.groups) {
+                if (g.pinned || g.tensor_indices.empty()) { continue; }
+                const auto copies = llama_quant_get_tensors(sess.model, inv.tensors[g.tensor_indices.front()].name.c_str());
+                for (const ggml_tensor * ct : copies) {
+                    if (ct->buffer && ggml_backend_buffer_is_host(ct->buffer)) {
+                        all_weights_on_gpu = false;
+                        break;
+                    }
+                }
+                if (!all_weights_on_gpu) { break; }
+            }
+
+            size_t avail_vram = 0;
+            bool first_gpu = true;
+            for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                size_t fb = 0, tb = 0;
+                ggml_backend_dev_memory(dev, &fb, &tb);
+                const size_t res = first_gpu ? (12ull * 1024 * 1024 * 1024) : (4ull * 1024 * 1024 * 1024);
+                if (fb > res) { avail_vram += (fb - res); }
+                first_gpu = false;
+            }
+            const size_t raw_ram   = llama_get_memory_available();
+            const size_t ram_res   = 16ull * 1024 * 1024 * 1024;
+            const size_t avail_ram = raw_ram > ram_res ? (raw_ram - ram_res) : 0;
+
+            // Find smallest single group delta to check if VRAM alone can host sliding windows (e.g. 4xH200!)
+            size_t min_group_delta = SIZE_MAX;
+            for (const auto & g : inv.groups) {
+                if (g.pinned) { continue; }
+                const auto it_bt = anchor->base_group_types.find(g.id);
+                const ggml_type cur_t = it_bt != anchor->base_group_types.end() ? quant_advisor_parse_type(it_bt->second) : GGML_TYPE_Q2_K;
+                const size_t b_bg  = inv.group_bytes(g, window_bg_type);
+                const size_t b_cur = inv.group_bytes(g, cur_t);
+                const size_t d_b   = b_bg > b_cur ? (b_bg - b_cur) : 0;
+                if (d_b > 0) { min_group_delta = std::min(min_group_delta, d_b); }
+            }
+            if (min_group_delta == SIZE_MAX) { min_group_delta = 0; }
+
+            if (all_weights_on_gpu && avail_vram >= min_group_delta) {
+                window_budget = avail_vram;
+                LOG_INF("%s: --window-bg=%s collapsed 100%% into VRAM (free_vram=%.2f GiB, zero CPU spillage)\n",
+                    __func__, ggml_type_name(window_bg_type), (double) window_budget / (1024.0 * 1024.0 * 1024.0));
+            } else {
+                window_budget = avail_vram + avail_ram;
+                LOG_INF("%s: --window-bg=%s auto-sized to %.2f GiB (avail_vram=%.2f GiB + avail_ram=%.2f GiB)\n",
+                    __func__, ggml_type_name(window_bg_type),
+                    (double) window_budget / (1024.0 * 1024.0 * 1024.0),
+                    (double) avail_vram / (1024.0 * 1024.0 * 1024.0),
+                    (double) avail_ram / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+
+        const auto windows = quant_advisor_partition_windows(inv, anchor->base_group_types, window_bg_type, window_budget);
+        LOG_INF("%s: partitioned movable groups into %zu high-precision (%s) window(s)\n",
+            __func__, windows.size(), ggml_type_name(window_bg_type));
+
+        for (size_t wi = 0; wi < windows.size(); ++wi) {
+            const auto & win_groups = windows[wi];
+            // Skip window completely if all (group, type) points in this window are already probed
+            bool any_pending = false;
+            for (const size_t gi : win_groups) {
+                const auto & g = inv.groups[gi];
+                for (const ggml_type q : ladder) {
+                    if (const auto * ex = anchor->find(g.id, q); !ex || !ex->kld_probed) {
+                        any_pending = true;
+                        break;
+                    }
+                }
+                if (any_pending) { break; }
+            }
+            if (!any_pending) {
                 continue;
             }
-            std::map<std::string, ggml_type> ov;
-            bool any_loaded = false;
-            bool all_noop_q8 = true;
-            for (const size_t ti : g.tensor_indices) {
-                if (inv.tensors[ti].quantizable) {
-                    const std::string & tname = inv.tensors[ti].name;
-                    ov[tname] = q;
-                    const auto copies = llama_quant_get_tensors(sess.model, tname.c_str());
-                    if (!copies.empty()) {
-                        any_loaded = true;
-                        const ggml_type eff = quant_advisor_effective_type(inv.tensors[ti].ne, true, inv.tensors[ti].fixed_type, q);
-                        for (const ggml_tensor * ct : copies) {
-                            if (!(eff == GGML_TYPE_Q8_0 && ct->type == GGML_TYPE_Q8_0)) {
-                                all_noop_q8 = false;
-                            }
-                        }
+
+            std::map<std::string, ggml_type> win_ov;
+            std::vector<std::string> win_gids;
+            for (const size_t gi : win_groups) {
+                const auto & g = inv.groups[gi];
+                win_gids.push_back(g.id);
+                for (const size_t ti : g.tensor_indices) {
+                    if (inv.tensors[ti].quantizable) {
+                        win_ov[inv.tensors[ti].name] = window_bg_type;
                     }
                 }
             }
-            if (ov.empty()) {
-                continue;
-            }
-            quant_advisor_metrics cand_m;
-            if (!any_loaded || all_noop_q8) {
-                cand_m = anchor->base_metrics;
-            } else {
-                if (!sess.evaluate_overrides(ov, cand_m, err)) {
-                    return false;
-                }
-            }
-            quant_advisor_probe_entry pe;
-            if (const auto * existing = anchor->find(g.id, q)) {
-                pe = *existing;
-            } else {
-                pe.group_id = g.id;
-                pe.type     = q;
-                pe.bytes    = inv.group_bytes(g, q);
-            }
-            pe.kld_probed = true;
-            pe.delta      = subtract_metrics(cand_m, anchor->base_metrics);
-            anchor->upsert(pe);
-            group_updated = true;
 
-            LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f (%zu MiB)%s\n",
-                __func__, g.id.c_str(), ggml_type_name(q),
-                pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
-                pe.delta.overall.top1_drop, pe.bytes / (1024 * 1024),
-                (!any_loaded ? " [unused-in-decode]" : (all_noop_q8 ? " [already-q8_0]" : "")));
+            quant_advisor_metrics win_base_m;
+            size_t n_win_swapped = 0;
+            LOG_INF("%s: [Window %zu/%zu] promoting %zu group(s) to %s...\n",
+                __func__, wi + 1, windows.size(), win_groups.size(), ggml_type_name(window_bg_type));
+            if (!sess.evaluate_overrides_incremental(win_ov, win_base_m, n_win_swapped, err)) {
+                return false;
+            }
+            LOG_INF("%s: [Window %zu/%zu] promoted (%zu tensors): mean_kld=%.6e (anchor=%.6e, gain=%+.6e)\n",
+                __func__, wi + 1, windows.size(), n_win_swapped,
+                win_base_m.overall.mean_kld, anchor->base_metrics.overall.mean_kld,
+                anchor->base_metrics.overall.mean_kld - win_base_m.overall.mean_kld);
+
+            double sum_single_kld = 0.0;
+            for (const size_t gi : win_groups) {
+                const auto & g = inv.groups[gi];
+                const auto it_bt = anchor->base_group_types.find(g.id);
+                const ggml_type g_anchor_type = it_bt != anchor->base_group_types.end()
+                    ? quant_advisor_parse_type(it_bt->second)
+                    : GGML_TYPE_Q2_K;
+
+                try_cache_group_raw(g);
+
+                // First obtain the anchor-level reference inside this window so deltas align cleanly to 0 at g_anchor_type
+                quant_advisor_metrics m_anchor_in_win = win_base_m;
+                bool has_anchor_in_win = (g_anchor_type == window_bg_type);
+                if (!has_anchor_in_win) {
+                    std::map<std::string, ggml_type> ref_ov = win_ov;
+                    for (const size_t ti : g.tensor_indices) {
+                        if (inv.tensors[ti].quantizable) {
+                            ref_ov[inv.tensors[ti].name] = g_anchor_type;
+                        }
+                    }
+                    size_t n_sw = 0;
+                    if (!sess.evaluate_overrides_incremental(ref_ov, m_anchor_in_win, n_sw, err)) {
+                        sess.source.clear_native_cache();
+                        return false;
+                    }
+                    has_anchor_in_win = true;
+                }
+                sum_single_kld += std::max(0.0, m_anchor_in_win.overall.mean_kld - win_base_m.overall.mean_kld);
+
+                for (const ggml_type q : ladder) {
+                    if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
+                        continue;
+                    }
+                    quant_advisor_metrics cand_m;
+                    if (q == window_bg_type) {
+                        cand_m = win_base_m;
+                    } else if (q == g_anchor_type) {
+                        cand_m = m_anchor_in_win;
+                    } else {
+                        std::map<std::string, ggml_type> cand_ov = win_ov;
+                        for (const size_t ti : g.tensor_indices) {
+                            if (inv.tensors[ti].quantizable) {
+                                cand_ov[inv.tensors[ti].name] = q;
+                            }
+                        }
+                        size_t n_sw = 0;
+                        if (!sess.evaluate_overrides_incremental(cand_ov, cand_m, n_sw, err)) {
+                            sess.source.clear_native_cache();
+                            return false;
+                        }
+                    }
+
+                    quant_advisor_probe_entry pe;
+                    if (const auto * existing = anchor->find(g.id, q)) {
+                        pe = *existing;
+                    } else {
+                        pe.group_id = g.id;
+                        pe.type     = q;
+                        pe.bytes    = inv.group_bytes(g, q);
+                    }
+                    pe.kld_probed = true;
+                    pe.delta      = subtract_metrics(cand_m, m_anchor_in_win);
+                    anchor->upsert(pe);
+
+                    LOG_INF("%s: [W%zu %s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB)\n",
+                        __func__, wi + 1, g.id.c_str(), ggml_type_name(q),
+                        pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
+                        pe.delta.overall.top1_drop, pe.delta.overall.delta_ppl,
+                        pe.bytes / (1024 * 1024));
+                    if (!opts.sensitivity_path.empty()) {
+                        std::string save_err;
+                        out.save(opts.sensitivity_path, save_err);
+                    }
+                }
+                sess.source.clear_native_cache();
+            }
+
+            // Record per-window interaction ratio (actual combined gain vs sum of single-band gains)
+            quant_advisor_window_record wr;
+            wr.window_id       = "W" + std::to_string(wi + 1) + "_" + win_gids.front();
+            wr.bg_type         = ggml_type_name(window_bg_type);
+            wr.group_ids       = std::move(win_gids);
+            wr.actual_gain_kld = anchor->base_metrics.overall.mean_kld - win_base_m.overall.mean_kld;
+            wr.sum_single_kld  = sum_single_kld;
+            wr.interaction_ratio = sum_single_kld > 1e-9 ? (wr.actual_gain_kld / sum_single_kld) : 1.0;
+            anchor->upsert_window(wr);
+            LOG_INF("%s: [Window %zu/%zu] interaction_ratio=%.2fx (actual_gain=%.6e vs sum_single=%.6e)\n",
+                __func__, wi + 1, windows.size(), wr.interaction_ratio, wr.actual_gain_kld, wr.sum_single_kld);
             if (!opts.sensitivity_path.empty()) {
                 std::string save_err;
                 out.save(opts.sensitivity_path, save_err);
             }
         }
-        (void) group_updated;
+
+        std::string reset_err;
+        sess.reset_incremental_swaps(reset_err);
+    } else {
+        for (const auto & g : inv.groups) {
+            if (g.pinned) {
+                continue;
+            }
+            bool any_pending = false;
+            for (const ggml_type q : ladder) {
+                if (const auto * ex = anchor->find(g.id, q); !ex || !ex->kld_probed) {
+                    any_pending = true;
+                    break;
+                }
+            }
+            if (!any_pending) {
+                continue;
+            }
+            try_cache_group_raw(g);
+            for (const ggml_type q : ladder) {
+                if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
+                    continue;
+                }
+                std::map<std::string, ggml_type> ov;
+                bool any_loaded = false;
+                bool all_match_cur = true;
+                for (const size_t ti : g.tensor_indices) {
+                    if (inv.tensors[ti].quantizable) {
+                        const std::string & tname = inv.tensors[ti].name;
+                        ov[tname] = q;
+                        const auto copies = llama_quant_get_tensors(sess.model, tname.c_str());
+                        if (!copies.empty()) {
+                            any_loaded = true;
+                            const ggml_type eff = quant_advisor_effective_type(inv.tensors[ti].ne, true, inv.tensors[ti].fixed_type, q);
+                            for (const ggml_tensor * ct : copies) {
+                                if (ct->type != eff) {
+                                    all_match_cur = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ov.empty()) {
+                    continue;
+                }
+                quant_advisor_metrics cand_m;
+                if (!any_loaded || all_match_cur) {
+                    cand_m = anchor->base_metrics;
+                } else {
+                    if (!sess.evaluate_overrides(ov, cand_m, err)) {
+                        sess.source.clear_native_cache();
+                        return false;
+                    }
+                }
+                quant_advisor_probe_entry pe;
+                if (const auto * existing = anchor->find(g.id, q)) {
+                    pe = *existing;
+                } else {
+                    pe.group_id = g.id;
+                    pe.type     = q;
+                    pe.bytes    = inv.group_bytes(g, q);
+                }
+                pe.kld_probed = true;
+                pe.delta      = subtract_metrics(cand_m, anchor->base_metrics);
+                anchor->upsert(pe);
+
+                LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB)%s\n",
+                    __func__, g.id.c_str(), ggml_type_name(q),
+                    pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
+                    pe.delta.overall.top1_drop, pe.delta.overall.delta_ppl,
+                    pe.bytes / (1024 * 1024),
+                    (!any_loaded ? " [unused-in-decode]" : (all_match_cur ? " [matches-anchor]" : "")));
+                if (!opts.sensitivity_path.empty()) {
+                    std::string save_err;
+                    out.save(opts.sensitivity_path, save_err);
+                }
+            }
+            sess.source.clear_native_cache();
+        }
     }
 
     // Optional KV cache precision sweep on the current session
@@ -1194,4 +1494,427 @@ bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
         }
     }
     return sess.evaluate_current(out, err);
+}
+
+std::vector<std::vector<size_t>> quant_advisor_partition_windows(
+        const quant_advisor_inventory & inv,
+        const std::map<std::string, std::string> & base_group_types,
+        ggml_type bg_type,
+        size_t budget_bytes) {
+    auto group_delta = [&](size_t gi) -> size_t {
+        const auto & g = inv.groups[gi];
+        const auto it = base_group_types.find(g.id);
+        const ggml_type bt = it != base_group_types.end() ? quant_advisor_parse_type(it->second) : GGML_TYPE_Q2_K;
+        const size_t b_bg  = inv.group_bytes(g, bg_type);
+        const size_t b_cur = inv.group_bytes(g, bt != GGML_TYPE_COUNT ? bt : GGML_TYPE_Q2_K);
+        return b_bg > b_cur ? (b_bg - b_cur) : 0;
+    };
+
+    auto group_exec_regime = [&](size_t gi) -> uint32_t {
+        const auto & g = inv.groups[gi];
+        if (g.layer_begin >= 0 && (size_t) g.layer_begin < inv.layer_exec_count.size()) {
+            return std::max(1u, inv.layer_exec_count[(size_t) g.layer_begin]);
+        }
+        return 1u;
+    };
+
+    // Group movable bands sharing the exact same [layer_begin, layer_end) so gate_up + down stay paired
+    struct atomic_span {
+        int32_t             layer_begin = -1;
+        int32_t             layer_end   = -1;
+        uint32_t            exec_regime = 1;
+        std::vector<size_t> group_indices;
+        size_t              delta_bytes = 0;
+    };
+    std::map<std::pair<int32_t, int32_t>, atomic_span> by_span;
+    for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
+        const auto & g = inv.groups[gi];
+        if (g.pinned) {
+            continue;
+        }
+        auto & sp = by_span[{ g.layer_begin, g.layer_end }];
+        sp.layer_begin = g.layer_begin;
+        sp.layer_end   = g.layer_end;
+        sp.exec_regime = group_exec_regime(gi);
+        sp.group_indices.push_back(gi);
+        sp.delta_bytes += group_delta(gi);
+    }
+
+    // Flatten spans; if a paired span alone exceeds budget_bytes, split it into single groups so we never OOM
+    std::vector<atomic_span> blocks;
+    for (auto & [_, sp] : by_span) {
+        if (budget_bytes > 0 && sp.delta_bytes > budget_bytes && sp.group_indices.size() > 1) {
+            for (const size_t gi : sp.group_indices) {
+                atomic_span single;
+                single.layer_begin   = sp.layer_begin;
+                single.layer_end     = sp.layer_end;
+                single.exec_regime   = sp.exec_regime;
+                single.group_indices = { gi };
+                single.delta_bytes   = group_delta(gi);
+                blocks.push_back(std::move(single));
+            }
+        } else {
+            blocks.push_back(std::move(sp));
+        }
+    }
+
+    std::vector<std::vector<size_t>> windows;
+    std::vector<size_t> cur_win;
+    size_t   cur_bytes  = 0;
+    uint32_t cur_regime = 0;
+
+    for (const auto & blk : blocks) {
+        const bool regime_switch = !cur_win.empty() && (blk.exec_regime != cur_regime);
+        const bool over_budget   = !cur_win.empty() && budget_bytes > 0 && (cur_bytes + blk.delta_bytes > budget_bytes);
+        if (regime_switch || over_budget) {
+            windows.push_back(std::move(cur_win));
+            cur_win.clear();
+            cur_bytes = 0;
+        }
+        if (cur_win.empty()) {
+            cur_regime = blk.exec_regime;
+        }
+        cur_win.insert(cur_win.end(), blk.group_indices.begin(), blk.group_indices.end());
+        cur_bytes += blk.delta_bytes;
+    }
+    if (!cur_win.empty()) {
+        windows.push_back(std::move(cur_win));
+    }
+    return windows;
+}
+
+bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std::string & err) {
+    if (opts.source_path.empty() || opts.out_dir.empty()) {
+        err = "baseline requires --source and --out-dir";
+        return false;
+    }
+#ifndef _WIN32
+    setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+#endif
+    ggml_backend_load_all();
+
+    std::error_code ec;
+    std::filesystem::create_directories(opts.out_dir, ec);
+    const std::filesystem::path out_dir(opts.out_dir);
+
+    quant_advisor_source_index src;
+    if (!src.open(opts.source_path, err, opts.source_opts)) {
+        return false;
+    }
+
+    const ggml_type resolved_type = quant_advisor_resolve_baseline_type(opts.baseline_type, src);
+    const std::string type_name   = ggml_type_name(resolved_type);
+    LOG_INF("%s: baseline resolved dtype=%s from source %s\n", __func__, type_name.c_str(), opts.source_path.c_str());
+
+    // 1. Metadata-only skeleton GGUF (~5 MB) + quant-invariant inventory.json
+    std::string skel_path;
+    if (std::filesystem::is_directory(opts.source_path)) {
+        skel_path = (out_dir / ("skeleton-" + type_name + ".gguf")).string();
+        if (!std::filesystem::is_regular_file(skel_path) || opts.force_rerun) {
+            if (!quant_advisor_generate_skeleton_gguf(opts.source_path, skel_path, type_name, type_name, opts.source_opts, err)) {
+                return false;
+            }
+        }
+    } else {
+        skel_path = opts.source_path;
+    }
+
+    quant_advisor_inventory inv;
+    const std::string inv_path = (out_dir / "inventory.json").string();
+    {
+        quant_advisor_inspect_options iopts;
+        iopts.model_path      = skel_path;
+        iopts.layer_band_size = opts.layer_band_size;
+        iopts.with_graph      = true;
+        if (!quant_advisor_inspect(iopts, inv, err)) {
+            return false;
+        }
+        if (!inv.save(inv_path, err)) {
+            return false;
+        }
+    }
+
+    // Build exact layer execution sequence from inv.layer_exec_count (handles looped blocks like blk.26..53)
+    std::vector<int32_t> exec_order;
+    if (!inv.layer_exec_count.empty()) {
+        size_t i = 0;
+        while (i < inv.layer_exec_count.size()) {
+            const uint32_t mult = std::max(1u, inv.layer_exec_count[i]);
+            if (mult == 1u) {
+                exec_order.push_back((int32_t) i);
+                ++i;
+            } else {
+                size_t j = i;
+                while (j < inv.layer_exec_count.size() && inv.layer_exec_count[j] == mult) {
+                    ++j;
+                }
+                for (uint32_t rep = 0; rep < mult; ++rep) {
+                    for (size_t k = i; k < j; ++k) {
+                        exec_order.push_back((int32_t) k);
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+
+    // 2. Load zero-disk baseline model (auto Tier A VRAM / Tier B VRAM+RAM / Tier C 2-slot Ring Stream)
+    quant_advisor_stream_model stream;
+    {
+        quant_advisor_stream_options sopts;
+        sopts.source_path        = opts.source_path;
+        sopts.skeleton_gguf_path = skel_path;
+        sopts.baseline_type      = type_name;
+        sopts.n_gpu_layers       = opts.n_gpu_layers;
+        sopts.n_quant_threads    = opts.n_quant_threads;
+        sopts.ram_reserve_gib    = opts.ram_reserve_gib;
+        sopts.vram_reserve_gib   = opts.vram_reserve_gib;
+        sopts.source_opts        = opts.source_opts;
+        sopts.layer_exec_order   = exec_order;
+        if (!stream.load(sopts, src, err)) {
+            return false;
+        }
+    }
+
+    const int hw_conc = std::max(1, (int) std::thread::hardware_concurrency());
+    const int nt      = opts.n_threads > 0 ? opts.n_threads : std::max(1, hw_conc - 1);
+    const llama_vocab * vocab = llama_model_get_vocab(stream.model);
+    const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
+
+    // Helper: create context with packed chunks + flash attention + stream/imatrix callback
+    auto make_ctx = [&](int32_t seq_ctx, int pack, quant_advisor_imatrix_collector * col) -> llama_context * {
+        stream.imatrix_collector = col;
+        llama_context_params cp  = llama_context_default_params();
+        const int p              = std::max(1, pack);
+        cp.n_ctx                 = (uint32_t) (seq_ctx * p);
+        cp.n_batch               = (uint32_t) (seq_ctx * p);
+        cp.n_ubatch              = cp.n_batch;
+        cp.n_seq_max             = (uint32_t) p;
+        cp.n_outputs_max         = 0;
+        cp.n_outputs_max_per_seq = 0;
+        cp.n_threads             = nt;
+        cp.n_threads_batch       = nt;
+        cp.op_offload            = opts.op_offload;
+        cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k                = GGML_TYPE_F16;
+        cp.type_v                = GGML_TYPE_F16;
+        stream.attach_eval_callback(cp);
+        return llama_init_from_model(stream.model, cp);
+    };
+
+    // Helper: run packed imatrix collection on one text file
+    auto collect_one_imatrix = [&](const std::string & label,
+                                   const std::string & text_path,
+                                   const std::string & out_imat_path,
+                                   int32_t seq_ctx,
+                                   int max_chunks,
+                                   int pack) -> bool {
+        if (!opts.force_rerun && std::filesystem::is_regular_file(out_imat_path)) {
+            LOG_INF("%s: reusing existing imatrix %s\n", __func__, out_imat_path.c_str());
+            return true;
+        }
+        const std::string text = read_text_file(text_path, err);
+        if (!err.empty()) {
+            return false;
+        }
+        quant_advisor_imatrix_collector collector;
+        collector.chunk_size    = seq_ctx;
+        collector.n_layer_nextn = (int32_t) inv.n_layer_nextn;
+
+        llama_context * lctx = make_ctx(seq_ctx, pack, &collector);
+        if (!lctx) {
+            err = "baseline: failed creating context for imatrix '" + label + "'";
+            return false;
+        }
+        std::vector<llama_token> toks = common_tokenize(lctx, text, true, opts.parse_special);
+        const int32_t avail_chunks = (int32_t) (toks.size() / (size_t) seq_ctx);
+        const int32_t use_chunks   = std::min(max_chunks, avail_chunks);
+        if (use_chunks < 1) {
+            llama_free(lctx);
+            err = "baseline: imatrix corpus '" + label + "' has too few tokens (" + std::to_string(toks.size()) + ") for ctx=" + std::to_string(seq_ctx);
+            return false;
+        }
+        const int active_p = std::min(std::max(1, pack), (int) use_chunks);
+        LOG_INF("%s: collecting %s imatrix '%s' (%d chunks x %d tokens, pack=%d)\n",
+            __func__, type_name.c_str(), label.c_str(), use_chunks, seq_ctx, active_p);
+
+        llama_batch batch = llama_batch_init(seq_ctx * active_p, 0, 1);
+        for (int32_t c0 = 0; c0 < use_chunks; c0 += active_p) {
+            const int B = std::min(active_p, (int) (use_chunks - c0));
+            llama_memory_clear(llama_get_memory(lctx), true);
+            batch.n_tokens = 0;
+            for (int s = 0; s < B; ++s) {
+                const int32_t off = (c0 + s) * seq_ctx;
+                for (int32_t i = 0; i < seq_ctx; ++i) {
+                    const int32_t bi = batch.n_tokens++;
+                    batch.token[bi]     = toks[(size_t) (off + i)];
+                    batch.pos[bi]       = i;
+                    batch.n_seq_id[bi]  = 1;
+                    batch.seq_id[bi][0] = s;
+                    batch.logits[bi]    = (i == seq_ctx - 1) ? 1 : 0;
+                }
+            }
+            if (!stream.prepare_decode_pass(err)) {
+                llama_batch_free(batch);
+                llama_free(lctx);
+                return false;
+            }
+            if (llama_decode(lctx, batch) != 0) {
+                llama_batch_free(batch);
+                llama_free(lctx);
+                err = !stream.stream_error.empty() ? stream.stream_error : ("llama_decode failed during imatrix '" + label + "'");
+                return false;
+            }
+        }
+        llama_batch_free(batch);
+        llama_free(lctx);
+        stream.imatrix_collector = nullptr;
+
+        return collector.save_gguf(out_imat_path, text_path, use_chunks, err);
+    };
+
+    // 3. Collect per-domain + long_ctx imatrices
+    if (!opts.imatrix_corpora.empty() || !opts.long_imatrix_path.empty()) {
+        const std::filesystem::path im_dir = out_dir / "imatrices_base";
+        std::filesystem::create_directories(im_dir, ec);
+        for (const auto & cf : opts.imatrix_corpora) {
+            const std::string dst = (im_dir / (cf.label + ".imatrix")).string();
+            if (!collect_one_imatrix(cf.label, cf.path, dst, opts.imatrix_ctx, cf.n_chunks, opts.pack_chunks)) {
+                return false;
+            }
+        }
+        if (!opts.long_imatrix_path.empty()) {
+            const int long_pack = std::max(1, std::min(opts.pack_chunks, 4));
+            const std::string dst = (im_dir / "long_ctx.imatrix").string();
+            if (!collect_one_imatrix("long_ctx", opts.long_imatrix_path, dst, opts.long_ctx, opts.long_imatrix_chunks, long_pack)) {
+                return false;
+            }
+        }
+    }
+
+    // Helper: capture packed reference logits for a set of corpora into ref_*.bin
+    auto capture_ref_set = [&](const std::vector<quant_advisor_corpus_file> & corpora,
+                               int32_t seq_ctx,
+                               int pack,
+                               const std::string & out_bin_path) -> bool {
+        if (corpora.empty()) {
+            return true;
+        }
+        if (!opts.force_rerun && std::filesystem::is_regular_file(out_bin_path)) {
+            LOG_INF("%s: reusing existing ref logits %s\n", __func__, out_bin_path.c_str());
+            return true;
+        }
+        llama_context * lctx = make_ctx(seq_ctx, pack, nullptr);
+        if (!lctx) {
+            err = "baseline: failed creating context for ref logits " + out_bin_path;
+            return false;
+        }
+        std::vector<quant_advisor_ref_corpus> ref_list;
+        struct job { size_t ci; int32_t chunk; };
+        std::vector<job> jobs;
+        for (const auto & cf : corpora) {
+            const std::string text = read_text_file(cf.path, err);
+            if (!err.empty()) {
+                llama_free(lctx);
+                return false;
+            }
+            std::vector<llama_token> toks = common_tokenize(lctx, text, true, opts.parse_special);
+            const int32_t avail_chunks = (int32_t) (toks.size() / (size_t) seq_ctx);
+            const int32_t use_chunks   = std::min(cf.n_chunks, avail_chunks);
+            if (use_chunks < 1) {
+                llama_free(lctx);
+                err = "baseline: ref corpus '" + cf.label + "' has too few tokens for ctx=" + std::to_string(seq_ctx);
+                return false;
+            }
+            toks.resize((size_t) use_chunks * (size_t) seq_ctx);
+            quant_advisor_ref_corpus rc;
+            rc.label     = cf.label;
+            rc.n_ctx     = seq_ctx;
+            rc.n_chunks  = use_chunks;
+            rc.first_tok = seq_ctx / 2;
+            rc.n_scored  = seq_ctx - 1 - rc.first_tok;
+            rc.n_vocab   = n_vocab;
+            rc.tokens    = std::move(toks);
+            rc.base_logp.resize((size_t) rc.n_chunks * (size_t) rc.n_scored * (size_t) n_vocab);
+            rc.ref_top1.resize((size_t) rc.n_chunks * (size_t) rc.n_scored);
+            const size_t ci = ref_list.size();
+            for (int32_t c = 0; c < rc.n_chunks; ++c) {
+                jobs.push_back({ ci, c });
+            }
+            ref_list.push_back(std::move(rc));
+        }
+
+        const int active_p = std::min(std::max(1, pack), (int) jobs.size());
+        LOG_INF("%s: capturing %s ref logits -> %s (%zu total chunks x %d tokens, pack=%d)\n",
+            __func__, type_name.c_str(), out_bin_path.c_str(), jobs.size(), seq_ctx, active_p);
+
+        llama_batch batch = llama_batch_init((seq_ctx - 1) * active_p, 0, 1);
+        for (size_t j0 = 0; j0 < jobs.size(); j0 += (size_t) active_p) {
+            const int B = (int) std::min<size_t>((size_t) active_p, jobs.size() - j0);
+            llama_memory_clear(llama_get_memory(lctx), true);
+            batch.n_tokens = 0;
+            struct cap_item { int32_t bi; size_t ci; size_t idx; };
+            std::vector<cap_item> items;
+            for (int s = 0; s < B; ++s) {
+                const auto & jb = jobs[j0 + (size_t) s];
+                const auto & rc = ref_list[jb.ci];
+                const int32_t off = jb.chunk * rc.n_ctx;
+                for (int32_t p = 0; p < rc.n_ctx - 1; ++p) {
+                    const bool want = p >= rc.first_tok;
+                    const int32_t bi = batch.n_tokens++;
+                    batch.token[bi]     = rc.tokens[(size_t) (off + p)];
+                    batch.pos[bi]       = p;
+                    batch.n_seq_id[bi]  = 1;
+                    batch.seq_id[bi][0] = s;
+                    batch.logits[bi]    = want ? 1 : 0;
+                    if (want) {
+                        items.push_back({ bi, jb.ci, (size_t) jb.chunk * (size_t) rc.n_scored + (size_t) (p - rc.first_tok) });
+                    }
+                }
+            }
+            if (!stream.prepare_decode_pass(err)) {
+                llama_batch_free(batch);
+                llama_free(lctx);
+                return false;
+            }
+            if (llama_decode(lctx, batch) != 0) {
+                llama_batch_free(batch);
+                llama_free(lctx);
+                err = !stream.stream_error.empty() ? stream.stream_error : "llama_decode failed during ref logit capture";
+                return false;
+            }
+            bool null_lg = false;
+            parallel_for_n((int) items.size(), nt, [&](int k) {
+                const auto & it = items[(size_t) k];
+                const float * lg = llama_get_logits_ith(lctx, it.bi);
+                if (!lg) { null_lg = true; return; }
+                auto & rc = ref_list[it.ci];
+                rc.ref_top1[it.idx] = compute_log_softmax_fp16(
+                    n_vocab, lg, rc.base_logp.data() + it.idx * (size_t) n_vocab);
+            });
+            if (null_lg) {
+                llama_batch_free(batch);
+                llama_free(lctx);
+                err = "null logits during baseline ref capture";
+                return false;
+            }
+        }
+        llama_batch_free(batch);
+        llama_free(lctx);
+        return quant_advisor_save_ref_logits(ref_list, out_bin_path, err);
+    };
+
+    // 4. Capture ref_probe.bin, ref_val.bin, and ref_val_long.bin
+    if (!capture_ref_set(opts.probe_corpora, opts.probe_ctx, opts.pack_chunks, (out_dir / "ref_probe.bin").string())) {
+        return false;
+    }
+    if (!capture_ref_set(opts.val_corpora, opts.val_ctx, opts.pack_chunks, (out_dir / "ref_val.bin").string())) {
+        return false;
+    }
+    if (!capture_ref_set(opts.val_long_corpora, opts.val_long_ctx, std::max(1, std::min(opts.pack_chunks, 4)), (out_dir / "ref_val_long.bin").string())) {
+        return false;
+    }
+
+    LOG_INF("%s: zero-disk %s baseline complete in %s\n", __func__, type_name.c_str(), opts.out_dir.c_str());
+    return true;
 }

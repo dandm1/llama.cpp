@@ -11,9 +11,11 @@
 //      - Pareto frontier sweep monotonicity
 
 #include "imatrix_blend.h"
+#include "imatrix_collect.h"
 #include "quant_probe.h"
 #include "quant_solve.h"
 #include "schema.h"
+#include "verify.h"
 
 #include <cmath>
 #include <cstdio>
@@ -409,6 +411,149 @@ void test_ref_logits_binary_roundtrip() {
     std::printf("[PASS] test_ref_logits_binary_roundtrip\n");
 }
 
+void test_coexistence_constraints_gpu_subset_and_reserves() {
+    auto inv  = make_synthetic_inventory(4, true);
+    auto hw   = make_heterogeneous_ampere_hw(4, 4, 16); // CUDA0 + CUDA1 + CPU
+    auto sens = make_synthetic_sensitivity(inv);
+
+    // Restrict solver to GPU 1 only ("CUDA1") + reserve 10 GiB of CPU RAM + 0.5 GiB per GPU
+    quant_advisor_solve_options opts;
+    opts.mode             = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+    opts.allowed_gpus     = { "CUDA1" };
+    opts.reserve_ram_gib  = 10.0;
+    opts.reserve_vram_gib = 0.5;
+    auto res = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(res.ok);
+
+    // Every group and layer home must land ONLY on CUDA1 or CPU (never CUDA0!)
+    for (const auto & [gid, dev] : res.recipe.group_devices) {
+        CHECK(dev != "CUDA0");
+    }
+    for (const auto & [il, dev] : res.recipe.layer_homes) {
+        CHECK(dev != "CUDA0");
+    }
+    CHECK(res.recipe.server_ini.find("device = CUDA1") != std::string::npos);
+
+    // Verify numeric index matching ("0") keeps only CUDA0 + CPU
+    opts.allowed_gpus = { "0" };
+    auto res0 = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(res0.ok);
+    for (const auto & [gid, dev] : res0.recipe.group_devices) {
+        CHECK(dev != "CUDA1");
+    }
+
+    // Verify excessive RAM reserve shrinks CPU budget properly (with GPUs disabled, huge RAM reserve makes solve infeasible!)
+    opts.allowed_gpus    = { "none" };
+    opts.reserve_ram_gib = 15.9; // leaves ~0.1 GiB < model size
+    auto res_infeas = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(!res_infeas.ok);
+
+    std::printf("[PASS] test_coexistence_constraints_gpu_subset_and_reserves\n");
+}
+
+void test_window_and_verify_section_partitioning() {
+    auto inv = make_synthetic_inventory(4, true); // L00 (exec=1), L01-L02 (exec=2), L03 (exec=1)
+    std::map<std::string, std::string> base_types;
+    std::map<std::string, std::string> cand_types;
+    size_t one_layer_delta = 0;
+    for (const auto & g : inv.groups) {
+        if (g.pinned) { continue; }
+        base_types[g.id] = "q2_K";
+        cand_types[g.id] = "q8_0";
+        if (g.layer_begin == 0) {
+            one_layer_delta += inv.group_bytes(g, GGML_TYPE_Q8_0) - inv.group_bytes(g, GGML_TYPE_Q2_K);
+        }
+    }
+
+    // 1. Sliding window partitioning: generous budget -> splits cleanly by exec_count regime (L00 | L01+L02 | L03)
+    const auto w_regime = quant_advisor_partition_windows(inv, base_types, GGML_TYPE_Q8_0, one_layer_delta * 10);
+    CHECK(w_regime.size() == 3);
+
+    // Tight budget (1 layer delta) -> keeps each layer's paired groups together (4 windows)
+    const auto w_tight = quant_advisor_partition_windows(inv, base_types, GGML_TYPE_Q8_0, one_layer_delta + 1024);
+    CHECK(w_tight.size() == 4);
+
+    // 2. Verify auto-fallback partitioning:
+    // Generous budget -> single global section (no fallback!)
+    const auto v_global = quant_advisor_partition_verify_sections(inv, base_types, cand_types, one_layer_delta * 10);
+    CHECK(v_global.size() == 1);
+
+    // Tight budget (1.5x layer delta) -> automatically splits into multiple sections!
+    const auto v_split = quant_advisor_partition_verify_sections(inv, base_types, cand_types, (size_t) (one_layer_delta * 1.5));
+    CHECK(v_split.size() >= 3);
+
+    // 3. Sensitivity window_record JSON round-trip
+    auto sens = make_synthetic_sensitivity(inv);
+    quant_advisor_window_record wr;
+    wr.window_id         = "W1_L00";
+    wr.bg_type           = "bf16";
+    wr.group_ids         = { "L00_ffn_gu", "L00_ffn_down" };
+    wr.actual_gain_kld   = 0.042;
+    wr.sum_single_kld    = 0.035;
+    wr.interaction_ratio = 1.2;
+    sens.anchors[0].upsert_window(wr);
+
+    const std::string spath = (std::filesystem::temp_directory_path() / "qa_test_win_sens.json").string();
+    std::string err;
+    CHECK(sens.save(spath, err));
+    quant_advisor_sensitivity sens2;
+    CHECK(sens2.load(spath, err));
+    CHECK(sens2.anchors[0].windows.size() == 1);
+    CHECK(sens2.anchors[0].windows[0].bg_type == "bf16");
+    CHECK(std::abs(sens2.anchors[0].windows[0].interaction_ratio - 1.2) < 1e-6);
+    std::filesystem::remove(spath);
+
+    std::printf("[PASS] test_window_and_verify_section_partitioning (w_reg=%zu, v_glob=%zu, v_split=%zu)\n",
+        w_regime.size(), v_global.size(), v_split.size());
+}
+
+void test_inprocess_imatrix_collector_roundtrip() {
+    // Build a tiny synthetic F32 ggml MUL_MAT node and verify quant_advisor_imatrix_collector
+    // accumulates exact sum(x^2) and writes a valid GGUF loadable by common_imatrix_load!
+    struct ggml_init_params gp = { 4 * 1024 * 1024, nullptr, false };
+    struct ggml_context * ctx = ggml_init(gp);
+    CHECK(ctx != nullptr);
+
+    struct ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
+    ggml_set_name(w, "blk.0.attn_q.weight");
+    struct ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 16); // 16 tokens >= 16 threshold
+    float * xd = (float *) x->data;
+    for (int row = 0; row < 16; ++row) {
+        for (int col = 0; col < 8; ++col) {
+            xd[row * 8 + col] = (float) (col + 1); // sum(x^2) per col = 16 * (col+1)^2
+        }
+    }
+    struct ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+
+    // Attach CPU host buffer descriptor for src1 so ggml_backend_buffer_is_host() sees host memory
+    ggml_backend_buffer_t hbuf = ggml_backend_cpu_buffer_from_ptr(x->data, ggml_nbytes(x));
+    x->buffer = hbuf;
+
+    quant_advisor_imatrix_collector col;
+    col.chunk_size = 16;
+    CHECK(col.on_eval(mm, /*ask=*/true));
+    CHECK(col.on_eval(mm, /*ask=*/false));
+
+    const std::string ipath = (std::filesystem::temp_directory_path() / "qa_test_inproc_imat.gguf").string();
+    std::string err;
+    CHECK(col.save_gguf(ipath, "unit_test", 1, err));
+
+    common_imatrix loaded;
+    CHECK(common_imatrix_load(ipath, loaded));
+    CHECK(loaded.entries.count("blk.0.attn_q.weight") == 1);
+    const auto & e = loaded.entries.at("blk.0.attn_q.weight");
+    CHECK(e.counts.size() == 1 && e.counts[0] == 16);
+    CHECK(e.sums.size() == 8);
+    // col 0: 16 * 1^2 = 16.0; col 3: 16 * 4^2 = 256.0
+    CHECK(std::abs(e.sums[0] - 16.0f) < 1e-4f);
+    CHECK(std::abs(e.sums[3] - 256.0f) < 1e-3f);
+
+    ggml_backend_buffer_free(hbuf);
+    ggml_free(ctx);
+    std::filesystem::remove(ipath);
+    std::printf("[PASS] test_inprocess_imatrix_collector_roundtrip\n");
+}
+
 } // namespace
 
 int main() {
@@ -417,6 +562,9 @@ int main() {
     test_offline_solver_domain_weights_and_soft_gates();
     test_glm_loop_exec_count_and_pinning();
     test_ref_logits_binary_roundtrip();
+    test_coexistence_constraints_gpu_subset_and_reserves();
+    test_window_and_verify_section_partitioning();
+    test_inprocess_imatrix_collector_roundtrip();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

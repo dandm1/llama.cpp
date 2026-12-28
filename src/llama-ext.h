@@ -258,6 +258,9 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
 // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
 LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
 
+// Flip no_alloc after externally allocating and populating model weight buffers (zero-disk streaming loaders)
+LLAMA_API void llama_model_set_no_alloc(struct llama_model * model, bool value);
+
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
