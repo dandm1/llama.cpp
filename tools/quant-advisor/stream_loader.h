@@ -89,6 +89,8 @@ struct quant_advisor_stream_model {
     std::unordered_map<int32_t, size_t>     layer_to_idx;
     std::unordered_map<std::string, int32_t> trigger_to_layer;
     std::vector<int32_t>                    moe_visit_order; // ordered MoE layer visits per forward pass
+    std::unordered_map<int32_t, int>        layer_visit_counts;
+    bool                                    has_looped_layers = false;
     size_t                                  visit_cursor = 0;
 
     // 2-slot ring buffer: ring_bufs[slot][role_idx]
@@ -122,6 +124,8 @@ struct quant_advisor_stream_model {
     // Optional composed imatrix collector invoked during the same eval callback
     quant_advisor_imatrix_collector *       imatrix_collector = nullptr;
     std::string                             stream_error;
+    int64_t                                 pass_start_us = 0;
+    size_t                                  pass_lru_hits = 0;
 
     quant_advisor_stream_model() = default;
     ~quant_advisor_stream_model();
@@ -151,7 +155,8 @@ private:
                                   const int64_t ne[4],
                                   ggml_type target_type,
                                   std::vector<uint8_t> & out_bytes,
-                                  std::string & err) const;
+                                  std::string & err,
+                                  const std::string & prefetch_next = "") const;
 
     bool load_layer_into_slot_sync(int32_t layer, int slot, std::string & err);
     void start_prefetch_async(int32_t layer, int slot);
@@ -169,4 +174,5 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                                       ggml_type target_type,
                                       std::vector<uint8_t> & out_bytes,
                                       std::string & err,
-                                      int n_threads = 0);
+                                      int n_threads = 0,
+                                      const std::string & prefetch_next = "");

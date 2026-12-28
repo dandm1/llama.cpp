@@ -223,7 +223,8 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                                       ggml_type target_type,
                                       std::vector<uint8_t> & out_bytes,
                                       std::string & err,
-                                      int n_threads) {
+                                      int n_threads,
+                                      const std::string & prefetch_next) {
     const int64_t n_per_row       = ne[0];
     const int64_t rows_per_expert = std::max<int64_t>(1, ne[1]);
     const int64_t n_experts       = std::max<int64_t>(1, ne[2] * ne[3]);
@@ -246,6 +247,9 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                 (target_type == GGML_TYPE_BF16 && fmt == QA_CUDA_SRC_BF16) ||
                 (target_type == GGML_TYPE_F16  && fmt == QA_CUDA_SRC_F16);
             if (exact_match && nat_data.size() >= total_bytes) {
+                if (!prefetch_next.empty()) {
+                    src.prefetch(prefetch_next);
+                }
                 std::memcpy(out_bytes.data(), nat_data.data(), total_bytes);
                 return true;
             }
@@ -292,7 +296,9 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
     }
 
     if (qa_cuda_quant_available() && qa_cuda_quant_supports_type((int) target_type)) {
-        const size_t approx_row_b = std::max<size_t>(1, (size_t) n_per_row * 2);
+        // Use 4 GiB slice budget at 1 byte/elem (MXFP8) so 256-expert MoE tensors
+        // (~3.22B weights = 3.22 GiB MXFP8) stream in a single IPC + CUDA pass.
+        const size_t approx_row_b = std::max<size_t>(1, (size_t) n_per_row);
         int64_t cuda_slice = std::max<int64_t>(1, (int64_t) ((4096ull * 1024 * 1024) / approx_row_b));
         if (n_experts > 1) {
             const int64_t exp_per = std::max<int64_t>(1, cuda_slice / rows_per_expert);
@@ -307,6 +313,9 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
             int src_fmt = QA_CUDA_SRC_F32;
             if (!src.read_rows_native(name, r0, nr, src_fmt, nat_data, nat_scales, err)) {
                 return false;
+            }
+            if (r0 + nr >= n_rows && !prefetch_next.empty()) {
+                src.prefetch(prefetch_next);
             }
             const int64_t exp0   = (n_experts > 1) ? (r0 / rows_per_expert) : 0;
             const float * im_sub = imat_ptr ? (imat_ptr + exp0 * n_per_row) : nullptr;
@@ -410,8 +419,9 @@ bool quant_advisor_stream_model::materialize_tensor_bytes(const std::string & na
                                                           const int64_t ne[4],
                                                           ggml_type target_type,
                                                           std::vector<uint8_t> & out_bytes,
-                                                          std::string & err) const {
-    return quant_advisor_materialize_tensor(*src_ref, imat_ref, name, ne, target_type, out_bytes, err, n_threads);
+                                                          std::string & err,
+                                                          const std::string & prefetch_next) const {
+    return quant_advisor_materialize_tensor(*src_ref, imat_ref, name, ne, target_type, out_bytes, err, n_threads, prefetch_next);
 }
 
 bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
@@ -575,7 +585,119 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         return true;
     };
 
-    // 5. Populate all persistent tensors (all tensors in Tier A/B; fixed non-MoE tensors in Tier C)
+    // 5. In Tier C, pre-compute MoE layer table and reserve the 2 ring slots on GPUs FIRST
+    // so small persistent backbone tensors never fragment VRAM and force ring slots onto CPU!
+    if (tier == QUANT_ADVISOR_TIER_RING_STREAM) {
+        size_t max_layer_bytes = 0;
+        for (auto & [layer, tlist] : moe_by_layer) {
+            std::sort(tlist.begin(), tlist.end(), [](const t_info & a, const t_info & b) {
+                auto rank = [](const std::string & s) -> int {
+                    if (s.find("gate_up") != std::string::npos) { return 0; }
+                    if (s.find("gate")    != std::string::npos) { return 0; }
+                    if (s.find("up")      != std::string::npos) { return 1; }
+                    if (s.find("down")    != std::string::npos) { return 2; }
+                    return 3;
+                };
+                return rank(a.name) < rank(b.name);
+            });
+            moe_layer_tensors ml;
+            ml.layer = layer;
+            size_t lbytes = 0;
+            for (const auto & ti : tlist) {
+                ml.tensors.push_back(ti.t);
+                ml.names.push_back(ti.name);
+                ml.byte_sizes.push_back(ti.nbytes);
+                lbytes += GGML_PAD(ti.nbytes, 256);
+            }
+            ml.trigger_name = ml.names.back();
+            max_layer_bytes = std::max(max_layer_bytes, lbytes);
+            layer_to_idx[layer] = moe_layers.size();
+            trigger_to_layer[ml.trigger_name] = layer;
+            moe_layers.push_back(std::move(ml));
+        }
+
+        moe_visit_order.clear();
+        layer_visit_counts.clear();
+        has_looped_layers = false;
+        if (!opts.layer_exec_order.empty()) {
+            for (int32_t l : opts.layer_exec_order) {
+                if (layer_to_idx.count(l)) {
+                    moe_visit_order.push_back(l);
+                }
+            }
+        }
+        if (moe_visit_order.empty()) {
+            for (const auto & ml : moe_layers) {
+                moe_visit_order.push_back(ml.layer);
+            }
+        }
+        for (int32_t l : moe_visit_order) {
+            if (++layer_visit_counts[l] > 1) {
+                has_looped_layers = true;
+            }
+        }
+
+        // Assign alternating ring slots (0, 1, 0, 1, ...) along the primary visit order
+        for (size_t vi = 0; vi < moe_visit_order.size(); ++vi) {
+            auto & ml = moe_layers[layer_to_idx[moe_visit_order[vi]]];
+            bool first_seen = true;
+            for (size_t prev = 0; prev < vi; ++prev) {
+                if (moe_visit_order[prev] == ml.layer) {
+                    first_seen = false;
+                    break;
+                }
+            }
+            if (first_seen) {
+                ml.ring_slot = (int) (vi & 1u);
+            }
+        }
+
+        // Allocate the 2 ring slots FIRST on GPUs with the most free VRAM (falls back to CPU)
+        const size_t slot_alloc = max_layer_bytes + 4096;
+        for (int s = 0; s < 2; ++s) {
+            ggml_backend_buffer_type_t sbuft = ggml_backend_cpu_buffer_type();
+            int best_gpu = -1;
+            for (int gi = 0; gi < (int) gpus.size(); ++gi) {
+                if (gpus[gi].avail >= slot_alloc &&
+                    (best_gpu < 0 || gpus[gi].avail > gpus[best_gpu].avail)) {
+                    best_gpu = gi;
+                }
+            }
+            if (best_gpu >= 0) {
+                gpus[best_gpu].avail -= slot_alloc;
+                sbuft = gpus[best_gpu].buft;
+            }
+            ring_slot_bufs[s] = ggml_backend_buft_alloc_buffer(sbuft, slot_alloc);
+            if (!ring_slot_bufs[s]) {
+                sbuft = ggml_backend_cpu_buffer_type();
+                ring_slot_bufs[s] = ggml_backend_buft_alloc_buffer(sbuft, slot_alloc);
+                if (!ring_slot_bufs[s]) {
+                    err = "stream_loader: failed allocating ring slot buffer (" + std::to_string(slot_alloc) + " bytes)";
+                    return false;
+                }
+            }
+            ggml_backend_buffer_set_usage(ring_slot_bufs[s], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            LOG_INF("%s: allocated ring slot %d on %s (%.2f GiB)\n",
+                __func__, s, ggml_backend_buffer_name(ring_slot_bufs[s]),
+                (double) slot_alloc / (1024.0 * 1024.0 * 1024.0));
+        }
+
+        // Alias every MoE layer's tensors into its assigned ring slot
+        for (auto & ml : moe_layers) {
+            ggml_backend_buffer_t sbuf = ring_slot_bufs[ml.ring_slot];
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(sbuf);
+            size_t off = 0;
+            for (size_t i = 0; i < ml.tensors.size(); ++i) {
+                ggml_tensor * t = ml.tensors[i];
+                t->buffer = sbuf;
+                t->data   = base + off;
+                ggml_backend_buffer_init_tensor(sbuf, t);
+                off += GGML_PAD(ml.byte_sizes[i], 256);
+            }
+        }
+    }
+
+    // 6. Populate all persistent tensors (all tensors in Tier A/B; fixed non-MoE tensors in Tier C)
     size_t n_filled = 0;
     const size_t n_to_fill = (tier == QUANT_ADVISOR_TIER_RING_STREAM) ? (all_tensors.size() - [&]() {
         size_t c = 0;
@@ -610,107 +732,14 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
             }
         }
     } else {
-        // 6. Tier C: Allocate 2-slot ring buffer for MoE expert weights & alias every MoE layer onto it
-        size_t max_layer_bytes = 0;
-        for (auto & [layer, tlist] : moe_by_layer) {
-            // Sort deterministically: gate_exps, up_exps, gate_up_exps, down_exps (so down_exps is LAST!)
-            std::sort(tlist.begin(), tlist.end(), [](const t_info & a, const t_info & b) {
-                auto rank = [](const std::string & s) -> int {
-                    if (s.find("gate_up") != std::string::npos) { return 0; }
-                    if (s.find("gate")    != std::string::npos) { return 0; }
-                    if (s.find("up")      != std::string::npos) { return 1; }
-                    if (s.find("down")    != std::string::npos) { return 2; }
-                    return 3;
-                };
-                return rank(a.name) < rank(b.name);
-            });
-            moe_layer_tensors ml;
-            ml.layer = layer;
-            size_t lbytes = 0;
-            for (const auto & ti : tlist) {
-                ml.tensors.push_back(ti.t);
-                ml.names.push_back(ti.name);
-                ml.byte_sizes.push_back(ti.nbytes);
-                lbytes += GGML_PAD(ti.nbytes, 256);
-            }
-            ml.trigger_name = ml.names.back();
-            max_layer_bytes = std::max(max_layer_bytes, lbytes);
-            layer_to_idx[layer] = moe_layers.size();
-            trigger_to_layer[ml.trigger_name] = layer;
-            moe_layers.push_back(std::move(ml));
-        }
-
-        // Build MoE visit order for looped or sequential models
-        moe_visit_order.clear();
-        if (!opts.layer_exec_order.empty()) {
-            for (int32_t l : opts.layer_exec_order) {
-                if (layer_to_idx.count(l)) {
-                    moe_visit_order.push_back(l);
-                }
-            }
-        }
-        if (moe_visit_order.empty()) {
-            for (const auto & ml : moe_layers) {
-                moe_visit_order.push_back(ml.layer);
-            }
-        }
-
-        // Assign alternating ring slots (0, 1, 0, 1, ...) along the primary visit order
-        for (size_t vi = 0; vi < moe_visit_order.size(); ++vi) {
-            auto & ml = moe_layers[layer_to_idx[moe_visit_order[vi]]];
-            // Only assign on first appearance so each physical layer has one stable slot pointer
-            bool first_seen = true;
-            for (size_t prev = 0; prev < vi; ++prev) {
-                if (moe_visit_order[prev] == ml.layer) {
-                    first_seen = false;
-                    break;
-                }
-            }
-            if (first_seen) {
-                ml.ring_slot = (int) (vi & 1u);
-            }
-        }
-
-        // Allocate the 2 ring slots (prefer GPU with enough free VRAM; fall back to CPU RAM)
-        const size_t slot_alloc = max_layer_bytes + 4096;
-        for (int s = 0; s < 2; ++s) {
-            ggml_backend_buffer_type_t sbuft = pick_buft(slot_alloc, /*prefer_gpu=*/true);
-            ring_slot_bufs[s] = ggml_backend_buft_alloc_buffer(sbuft, slot_alloc);
-            if (!ring_slot_bufs[s]) {
-                sbuft = ggml_backend_cpu_buffer_type();
-                ring_slot_bufs[s] = ggml_backend_buft_alloc_buffer(sbuft, slot_alloc);
-                if (!ring_slot_bufs[s]) {
-                    err = "stream_loader: failed allocating ring slot buffer (" + std::to_string(slot_alloc) + " bytes)";
-                    return false;
-                }
-            }
-            ggml_backend_buffer_set_usage(ring_slot_bufs[s], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            LOG_INF("%s: allocated ring slot %d on %s (%.2f GiB)\n",
-                __func__, s, ggml_backend_buffer_name(ring_slot_bufs[s]),
-                (double) slot_alloc / (1024.0 * 1024.0 * 1024.0));
-        }
-
-        // Alias every MoE layer's tensors into its assigned ring slot
-        for (auto & ml : moe_layers) {
-            ggml_backend_buffer_t sbuf = ring_slot_bufs[ml.ring_slot];
-            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(sbuf);
-            size_t off = 0;
-            for (size_t i = 0; i < ml.tensors.size(); ++i) {
-                ggml_tensor * t = ml.tensors[i];
-                t->buffer = sbuf;
-                t->data   = base + off;
-                ggml_backend_buffer_init_tensor(sbuf, t);
-                off += GGML_PAD(ml.byte_sizes[i], 256);
-            }
-        }
-
-        // Size host-RAM LRU cache using remaining free host RAM (leaving extra 8 GiB breathing room)
+        // Size host-RAM pin cache using remaining free host RAM (leaving extra 8 GiB breathing room)
         const size_t cur_free_ram = llama_get_memory_available();
         const size_t lru_reserve  = ram_reserve + (8ull * 1024 * 1024 * 1024);
         ram_cache_budget_bytes    = cur_free_ram > lru_reserve ? (cur_free_ram - lru_reserve) : 0;
-        LOG_INF("%s: Tier C ring stream ready (%zu MoE layers, %zu visits/pass, host RAM LRU cache=%.2f GiB)\n",
+        LOG_INF("%s: Tier C ring stream ready (%zu MoE layers, %zu visits/pass, host RAM pin cache=%.2f GiB%s)\n",
             __func__, moe_layers.size(), moe_visit_order.size(),
-            (double) ram_cache_budget_bytes / (1024.0 * 1024.0 * 1024.0));
+            (double) ram_cache_budget_bytes / (1024.0 * 1024.0 * 1024.0),
+            has_looped_layers ? ", prioritizing looped layers" : "");
     }
 
     // 7. Flip no_alloc -> false so llama_init_from_model() builds a full executable context!
@@ -745,6 +774,7 @@ bool quant_advisor_stream_model::load_layer_into_slot_sync(int32_t layer, int sl
         auto cit = ram_cache.find(layer);
         if (cit != ram_cache.end()) {
             lru_order.splice(lru_order.begin(), lru_order, cit->second.lru_it);
+            ++pass_lru_hits;
             upload_layer_blobs_to_slot(m_idx, slot, cit->second.blobs);
             return true;
         }
@@ -754,32 +784,31 @@ bool quant_advisor_stream_model::load_layer_into_slot_sync(int32_t layer, int sl
     std::vector<std::vector<uint8_t>> blobs(ml.tensors.size());
     size_t lbytes = 0;
     for (size_t i = 0; i < ml.tensors.size(); ++i) {
-        if (!materialize_tensor_bytes(ml.names[i], ml.tensors[i]->ne, ml.tensors[i]->type, blobs[i], err)) {
+        const std::string next_t = (i + 1 < ml.names.size()) ? ml.names[i + 1] : "";
+        if (!materialize_tensor_bytes(ml.names[i], ml.tensors[i]->ne, ml.tensors[i]->type, blobs[i], err, next_t)) {
             return false;
         }
         lbytes += blobs[i].size();
     }
     upload_layer_blobs_to_slot(m_idx, slot, blobs);
 
-    // Insert into host-RAM LRU cache if budget allows
-    if (ram_cache_budget_bytes >= lbytes) {
+    // Pin into host-RAM cache without cyclic LRU thrashing:
+    // - On looped models (e.g. GLM-5.4), only pin looped layers (visit_count > 1) so the 2nd loop
+    //   gets max hits instead of Belady's cyclic scan evicting every layer right before reuse!
+    // - Once the pin budget is full, keep pinned layers resident (MRU/freeze-pin) across passes.
+    const bool eligible_to_pin = !has_looped_layers ||
+        (layer_visit_counts.count(layer) && layer_visit_counts[layer] > 1);
+    if (eligible_to_pin && ram_cache_budget_bytes >= lbytes) {
         std::lock_guard<std::mutex> lk(cache_mu);
-        while (ram_cache_used_bytes + lbytes > ram_cache_budget_bytes && !lru_order.empty()) {
-            const int32_t victim = lru_order.back();
-            lru_order.pop_back();
-            auto vit = ram_cache.find(victim);
-            if (vit != ram_cache.end()) {
-                ram_cache_used_bytes -= vit->second.total_bytes;
-                ram_cache.erase(vit);
-            }
+        if (!ram_cache.count(layer) && ram_cache_used_bytes + lbytes <= ram_cache_budget_bytes) {
+            lru_order.push_front(layer);
+            cached_layer_entry ce;
+            ce.blobs       = std::move(blobs);
+            ce.total_bytes = lbytes;
+            ce.lru_it      = lru_order.begin();
+            ram_cache_used_bytes += lbytes;
+            ram_cache[layer] = std::move(ce);
         }
-        lru_order.push_front(layer);
-        cached_layer_entry ce;
-        ce.blobs       = std::move(blobs);
-        ce.total_bytes = lbytes;
-        ce.lru_it      = lru_order.begin();
-        ram_cache_used_bytes += lbytes;
-        ram_cache[layer] = std::move(ce);
     }
     return true;
 }
@@ -807,6 +836,7 @@ void quant_advisor_stream_model::start_prefetch_async(int32_t layer, int slot) {
             auto cit = ram_cache.find(layer);
             if (cit != ram_cache.end()) {
                 lru_order.splice(lru_order.begin(), lru_order, cit->second.lru_it);
+                ++pass_lru_hits;
                 pr.blobs = cit->second.blobs;
                 pr.ok    = true;
                 return pr;
@@ -815,7 +845,8 @@ void quant_advisor_stream_model::start_prefetch_async(int32_t layer, int slot) {
         const auto & ml = moe_layers[it_idx->second];
         pr.blobs.resize(ml.tensors.size());
         for (size_t i = 0; i < ml.tensors.size(); ++i) {
-            if (!materialize_tensor_bytes(ml.names[i], ml.tensors[i]->ne, ml.tensors[i]->type, pr.blobs[i], pr.error)) {
+            const std::string next_t = (i + 1 < ml.names.size()) ? ml.names[i + 1] : "";
+            if (!materialize_tensor_bytes(ml.names[i], ml.tensors[i]->ne, ml.tensors[i]->type, pr.blobs[i], pr.error, next_t)) {
                 return pr;
             }
         }
@@ -836,21 +867,14 @@ bool quant_advisor_stream_model::finish_prefetch_into_slot(int32_t expected_laye
         const size_t m_idx = layer_to_idx[expected_layer];
         upload_layer_blobs_to_slot(m_idx, expected_slot, pr.blobs);
 
-        // Cache in RAM LRU if not already cached
+        // Pin into host-RAM cache (same non-thrashing looped-priority policy as sync load)
         size_t lbytes = 0;
         for (const auto & b : pr.blobs) { lbytes += b.size(); }
-        if (ram_cache_budget_bytes >= lbytes) {
+        const bool eligible_to_pin = !has_looped_layers ||
+            (layer_visit_counts.count(expected_layer) && layer_visit_counts[expected_layer] > 1);
+        if (eligible_to_pin && ram_cache_budget_bytes >= lbytes) {
             std::lock_guard<std::mutex> lk(cache_mu);
-            if (!ram_cache.count(expected_layer)) {
-                while (ram_cache_used_bytes + lbytes > ram_cache_budget_bytes && !lru_order.empty()) {
-                    const int32_t victim = lru_order.back();
-                    lru_order.pop_back();
-                    auto vit = ram_cache.find(victim);
-                    if (vit != ram_cache.end()) {
-                        ram_cache_used_bytes -= vit->second.total_bytes;
-                        ram_cache.erase(vit);
-                    }
-                }
+            if (!ram_cache.count(expected_layer) && ram_cache_used_bytes + lbytes <= ram_cache_budget_bytes) {
                 lru_order.push_front(expected_layer);
                 cached_layer_entry ce;
                 ce.blobs       = std::move(pr.blobs);
@@ -875,7 +899,9 @@ bool quant_advisor_stream_model::prepare_decode_pass(std::string & err) {
         pending_layer = -1;
         pending_slot  = -1;
     }
-    visit_cursor = 0;
+    visit_cursor  = 0;
+    pass_start_us = ggml_time_us();
+    pass_lru_hits = 0;
     const int32_t l0 = moe_visit_order[0];
     const int     s0 = moe_layers[layer_to_idx[l0]].ring_slot;
     if (!load_layer_into_slot_sync(l0, s0, err)) {
@@ -931,6 +957,19 @@ bool quant_advisor_stream_model::on_eval_node(struct ggml_tensor * t, bool ask) 
 
     if (is_layer_end) {
         // Advance ring stream: layer at visit_cursor has finished GPU execution (ggml synced before ask=false!)
+        const size_t done_visits = visit_cursor + 1;
+        const size_t total_visits = moe_visit_order.size();
+        if (done_visits == 1 || done_visits % 10 == 0 || done_visits == total_visits) {
+            const double elapsed_s = (double) (ggml_time_us() - pass_start_us) * 1e-6;
+            const double avg_s = done_visits > 0 ? (elapsed_s / (double) done_visits) : 0.0;
+            const double eta_s = avg_s * (double) (total_visits - done_visits);
+            LOG_INF("%s: Tier C visit %zu/%zu (layer %d, elapsed=%.1fs, avg=%.1fs/visit, eta=%.1fs, LRU=%.1f/%.1f GiB, hits=%zu)\n",
+                __func__, done_visits, total_visits, moe_visit_order[visit_cursor],
+                elapsed_s, avg_s, eta_s,
+                (double) ram_cache_used_bytes / (1024.0 * 1024.0 * 1024.0),
+                (double) ram_cache_budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                pass_lru_hits);
+        }
         const size_t next_idx = visit_cursor + 1;
         visit_cursor = next_idx;
         if (next_idx < moe_visit_order.size()) {

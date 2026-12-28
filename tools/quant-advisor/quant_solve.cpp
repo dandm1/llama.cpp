@@ -354,7 +354,19 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         if (g.pinned) {
             q_choices.push_back(g.pinned_type);
         } else {
-            q_choices = ladder;
+            // If this group has probed KLD measurements in sensitivity.json, restrict to formats
+            // actually present so older sensitivity files don't pick unmeasured ladder types via
+            // the small heuristic fallback.
+            if (anchor) {
+                for (const ggml_type q : ladder) {
+                    if (const auto * pe = anchor->find(g.id, q); pe && (pe->kld_probed || pe->imatrix_mse > 0.0)) {
+                        q_choices.push_back(q);
+                    }
+                }
+            }
+            if (q_choices.empty()) {
+                q_choices = ladder;
+            }
         }
         const auto prev_it = opts.prev_group_types.find(g.id);
         for (const ggml_type q : q_choices) {
