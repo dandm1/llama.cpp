@@ -1254,6 +1254,21 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
             double sum_single_kld = 0.0;
             for (const size_t gi : win_groups) {
                 const auto & g = inv.groups[gi];
+                bool group_pending = false;
+                for (const ggml_type q : ladder) {
+                    if (const auto * existing = anchor->find(g.id, q); !existing || !existing->kld_probed) {
+                        group_pending = true;
+                        break;
+                    }
+                }
+                if (!group_pending) {
+                    if (const auto * e_ref = anchor->find(g.id, window_bg_type)) {
+                        sum_single_kld += std::max(0.0, -e_ref->delta.overall.mean_kld);
+                    } else if (const auto * e_q8 = anchor->find(g.id, GGML_TYPE_Q8_0)) {
+                        sum_single_kld += std::max(0.0, -e_q8->delta.overall.mean_kld);
+                    }
+                    continue;
+                }
                 const auto it_bt = anchor->base_group_types.find(g.id);
                 const ggml_type g_anchor_type = it_bt != anchor->base_group_types.end()
                     ? quant_advisor_parse_type(it_bt->second)

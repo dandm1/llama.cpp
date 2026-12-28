@@ -344,32 +344,40 @@ def detect_auto_baseline_type(model: Any) -> str:
         extract_native_source,
     )
 
-    for shard in model.gguf_writer.tensors:
-        for name, ti in shard.items():
-            if len(ti.shape) < 2 or not name.endswith(".weight"):
-                continue
-            if any(k in name for k in ("_norm", "embed", "embd", "output", "lm_head")):
-                continue
-            nsrc = extract_native_source(ti.tensor, tuple(ti.shape))
-            if nsrc is not None:
-                if nsrc.fmt == QA_CUDA_SRC_MXFP8:
+    saw_f32 = False
+    for pass_idx in (0, 1):
+        for shard in model.gguf_writer.tensors:
+            for name, ti in shard.items():
+                if len(ti.shape) < 2 or not name.endswith(".weight"):
+                    continue
+                if min(ti.shape[-2:]) < 512:
+                    continue
+                if any(k in name for k in ("_norm", "embed", "embd", "output", "lm_head", "ssm_conv", "ssm_beta", "ssm_alpha")):
+                    continue
+                is_pref = any(k in name for k in ("ffn_down", "ffn_up", "ffn_gate", "attn_output"))
+                if (pass_idx == 0 and not is_pref) or (pass_idx == 1 and is_pref):
+                    continue
+                nsrc = extract_native_source(ti.tensor, tuple(ti.shape))
+                if nsrc is not None:
+                    if nsrc.fmt == QA_CUDA_SRC_MXFP8:
+                        return "q8_0"
+                    if nsrc.fmt == QA_CUDA_SRC_BF16:
+                        return "bf16"
+                    if nsrc.fmt == QA_CUDA_SRC_F16:
+                        return "f16"
+                    if nsrc.fmt == QA_CUDA_SRC_F32:
+                        saw_f32 = True
+                        continue
+                dt = str(getattr(ti.tensor, "dtype", "")).lower()
+                if "f8" in dt or "float8" in dt or "uint8" in dt:
                     return "q8_0"
-                if nsrc.fmt == QA_CUDA_SRC_BF16:
+                if "bfloat16" in dt or "bf16" in dt:
                     return "bf16"
-                if nsrc.fmt == QA_CUDA_SRC_F16:
+                if "float16" in dt or "f16" in dt:
                     return "f16"
-                if nsrc.fmt == QA_CUDA_SRC_F32:
-                    return "f32"
-            dt = str(getattr(ti.tensor, "dtype", "")).lower()
-            if "f8" in dt or "float8" in dt or "uint8" in dt:
-                return "q8_0"
-            if "bfloat16" in dt or "bf16" in dt:
-                return "bf16"
-            if "float16" in dt or "f16" in dt:
-                return "f16"
-            if "float32" in dt or "f32" in dt:
-                return "f32"
-    return "q8_0"
+                if "float32" in dt or "f32" in dt:
+                    saw_f32 = True
+    return "f32" if saw_f32 else "q8_0"
 
 
 def main() -> int:

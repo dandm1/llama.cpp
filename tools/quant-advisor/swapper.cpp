@@ -254,7 +254,8 @@ bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::str
     if (max_bytes == 0) {
         return true;
     }
-    for (const auto & name : names) {
+    for (size_t idx = 0; idx < names.size(); ++idx) {
+        const auto & name = names[idx];
         const auto * st = find(name);
         if (!st) {
             continue;
@@ -269,6 +270,9 @@ bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::str
         if (!read_rows_native(name, 0, total_rows, e.fmt, e.data, e.scales, err)) {
             clear_native_cache();
             return false;
+        }
+        if (idx + 1 < names.size()) {
+            prefetch(names[idx + 1]);
         }
         const size_t entry_bytes = e.data.size() + e.scales.size();
         if (native_cache_bytes + entry_bytes > max_bytes) {
@@ -465,6 +469,21 @@ bool quant_advisor_source_index::read_rows_f32(const std::string & name, int64_t
     const int64_t ne = nr * st->ne[0];
     f32_out.resize((size_t) ne);
 
+    // Fast path: serve float formats directly from host-RAM raw native cache if present
+    if (const auto cit = native_cache.find(name); cit != native_cache.end() && cit->second.n_rows > 0) {
+        const auto & ce = cit->second;
+        if (row0 >= 0 && row0 + nr <= ce.n_rows &&
+            (ce.fmt == QA_CUDA_SRC_F32 || ce.fmt == QA_CUDA_SRC_BF16 || ce.fmt == QA_CUDA_SRC_F16)) {
+            const size_t row_b = ce.data.size() / (size_t) ce.n_rows;
+            const uint8_t * ptr = ce.data.data() + (size_t) row0 * row_b;
+            const ggml_type src_t = ce.fmt == QA_CUDA_SRC_BF16 ? GGML_TYPE_BF16
+                                  : ce.fmt == QA_CUDA_SRC_F16  ? GGML_TYPE_F16
+                                                               : GGML_TYPE_F32;
+            dequantize_to_f32(src_t, ptr, f32_out.data(), ne);
+            return true;
+        }
+    }
+
     if (st->from_bridge) {
 #ifdef _WIN32
         err = "safetensors bridge unsupported on Windows";
@@ -617,6 +636,9 @@ bool quant_advisor_source_index::read_rows_native(const std::string & name,
 void quant_advisor_source_index::prefetch(const std::string & name) const {
 #ifndef _WIN32
     if (!is_safetensors || !bridge || bridge->in_fd < 0 || bridge->out_fd < 0) {
+        return;
+    }
+    if (native_cache.find(name) != native_cache.end()) {
         return;
     }
     const auto * st = find(name);

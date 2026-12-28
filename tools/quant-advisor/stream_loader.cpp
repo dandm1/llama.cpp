@@ -152,12 +152,43 @@ ggml_type quant_advisor_resolve_baseline_type(const std::string & requested,
             return parsed;
         }
     }
-    // Auto-detect from source tensors: probe first large non-norm 2D/3D weight
-    for (const auto & [name, st] : src.tensors) {
-        if (st.ne[1] <= 1 || name.find("_norm") != std::string::npos ||
-            name.find("embd") != std::string::npos || name == "output.weight") {
-            continue;
+    // Auto-detect from source tensors: probe canonical large linear/FFN/MoE weights
+    // (avoiding small 2D conv/SSM weights or merged lazy views that promote to F32).
+    auto is_preferred_weight = [](const std::string & name) {
+        return name.find("ffn_down") != std::string::npos ||
+               name.find("ffn_up") != std::string::npos ||
+               name.find("ffn_gate") != std::string::npos ||
+               name.find("attn_output") != std::string::npos;
+    };
+    auto is_skip_weight = [](const std::string & name) {
+        return name.find("_norm") != std::string::npos ||
+               name.find("embd") != std::string::npos ||
+               name.find("ssm_conv") != std::string::npos ||
+               name.find("ssm_beta") != std::string::npos ||
+               name.find("ssm_alpha") != std::string::npos ||
+               name == "output.weight";
+    };
+    std::vector<std::string> candidates;
+    for (int pass = 0; pass < 2 && candidates.size() < 4; ++pass) {
+        for (const auto & [name, st] : src.tensors) {
+            if (st.ne[0] < 512 || st.ne[1] < 512 || is_skip_weight(name)) {
+                continue;
+            }
+            if (pass == 0 && !is_preferred_weight(name)) {
+                continue;
+            }
+            if (pass == 1 && is_preferred_weight(name)) {
+                continue;
+            }
+            candidates.push_back(name);
+            if (candidates.size() >= 4) {
+                break;
+            }
         }
+    }
+    bool saw_f32 = false;
+    for (const auto & name : candidates) {
+        const auto & st = src.tensors.at(name);
         if (src.is_safetensors) {
             int fmt = QA_CUDA_SRC_F32;
             std::vector<uint8_t> d, s;
@@ -166,15 +197,21 @@ ggml_type quant_advisor_resolve_baseline_type(const std::string & requested,
                 if (fmt == QA_CUDA_SRC_MXFP8) { return GGML_TYPE_Q8_0; }
                 if (fmt == QA_CUDA_SRC_BF16)  { return GGML_TYPE_BF16; }
                 if (fmt == QA_CUDA_SRC_F16)   { return GGML_TYPE_F16;  }
-                if (fmt == QA_CUDA_SRC_F32)   { return GGML_TYPE_F32;  }
+                if (fmt == QA_CUDA_SRC_F32)   { saw_f32 = true; }
             }
-            return GGML_TYPE_Q8_0;
         } else {
-            if (st.type == GGML_TYPE_BF16 || st.type == GGML_TYPE_F16 || st.type == GGML_TYPE_F32) {
+            if (st.type == GGML_TYPE_BF16 || st.type == GGML_TYPE_F16) {
                 return st.type;
             }
-            return GGML_TYPE_Q8_0;
+            if (st.type == GGML_TYPE_F32) {
+                saw_f32 = true;
+            } else {
+                return GGML_TYPE_Q8_0;
+            }
         }
+    }
+    if (saw_f32) {
+        return GGML_TYPE_F32;
     }
     return GGML_TYPE_Q8_0;
 }
@@ -410,6 +447,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     // 2. Load model header & tensor descriptors with no_alloc=true (0 weight bytes allocated!)
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers       = opts.n_gpu_layers;
+    mparams.load_mode          = LLAMA_LOAD_MODE_NONE;
     mparams.no_alloc           = true;
 
     model = llama_model_load_from_file(skel_path.c_str(), mparams);
