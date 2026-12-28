@@ -1693,10 +1693,11 @@ int qa_cuda_quantize_rows(
         return a.sm_count > b.sm_count;
     });
 
-    // Cap simultaneous quantizer GPUs (default 2) to avoid tripping multi-GPU workstation PSU
-    // transient limits when all cards spike 0%->100% together; set QA_CUDA_QUANT_MAX_GPUS=8 on H200 pods.
+    // Cap simultaneous quantizer GPUs (default 1) to avoid tripping multi-GPU workstation PSU
+    // transient limits when cards spike 0%->100% together; 1x3090 already outruns NVMe by 3-5x.
+    // Set QA_CUDA_QUANT_MAX_GPUS=8 on datacenter H200 pods.
     const char * max_gpus_env = std::getenv("QA_CUDA_QUANT_MAX_GPUS");
-    const int max_gpus = (max_gpus_env && max_gpus_env[0]) ? std::atoi(max_gpus_env) : 2;
+    const int max_gpus = (max_gpus_env && max_gpus_env[0]) ? std::atoi(max_gpus_env) : 1;
     if (max_gpus > 0 && (int) workers.size() > max_gpus) {
         workers.resize((size_t) max_gpus);
     }
