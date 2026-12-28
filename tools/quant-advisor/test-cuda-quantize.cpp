@@ -61,6 +61,12 @@ void cpu_quantize_tensor(
     int64_t rows_per_expert,
     const float * imatrix,
     int n_threads) {
+    ggml_quantize_init(target_type);
+    const bool needs_ones = !imatrix && (
+        target_type == GGML_TYPE_IQ1_S ||
+        target_type == GGML_TYPE_IQ2_XS ||
+        target_type == GGML_TYPE_IQ2_XXS);
+    const std::vector<float> ones_vec = needs_ones ? std::vector<float>((size_t) n_per_row, 1.0f) : std::vector<float>{};
     const size_t row_bytes = ggml_row_size(target_type, n_per_row);
     const int64_t chunk = 64;
     std::vector<std::pair<int64_t, int64_t>> jobs;
@@ -75,7 +81,8 @@ void cpu_quantize_tensor(
             for (size_t j = (size_t) t; j < jobs.size(); j += (size_t) nt) {
                 const int64_t r0 = jobs[j].first;
                 const int64_t r1 = jobs[j].second;
-                const float * im = imatrix ? imatrix + (r0 / rows_per_expert) * n_per_row : nullptr;
+                const float * im = imatrix ? imatrix + (r0 / rows_per_expert) * n_per_row
+                                           : (needs_ones ? ones_vec.data() : nullptr);
                 ggml_quantize_chunk(target_type, src_f32 + r0 * n_per_row, dst + (size_t) r0 * row_bytes,
                                     0, r1 - r0, n_per_row, im);
             }
@@ -201,10 +208,17 @@ int main(int argc, char ** argv) {
         GGML_TYPE_Q6_K,
         GGML_TYPE_IQ4_XS,
         GGML_TYPE_IQ4_NL,
+        GGML_TYPE_IQ2_XXS,
+        GGML_TYPE_IQ2_XS,
+        GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ1_S,
+        GGML_TYPE_IQ1_M,
+        GGML_TYPE_IQ3_XXS,
+        GGML_TYPE_IQ3_S,
     };
 
     bool all_pass = true;
-    std::printf("\n=== 1. F32 Input Parity (All 8 Formats x {no-imat, with-imat}) ===\n");
+    std::printf("\n=== 1. F32 Input Parity (All 15 Formats x {no-imat, with-imat}) ===\n");
     for (ggml_type t : types) {
         const size_t q_bytes = ggml_row_size(t, n_per_row) * (size_t) n_rows;
         std::vector<uint8_t> cpu_q(q_bytes);
@@ -295,8 +309,10 @@ int main(int argc, char ** argv) {
                 ref_mx_f32[(size_t) (g * 32 + l)] = host_decode_fp8_e4m3fn(b) * sf;
             }
         }
-        // Test MXFP8 -> all 3 representative quantizers (q2_K, iq4_xs, q8_0)
-        for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0 }) {
+        // Test MXFP8 -> K-quants + ALL 7 IQ1/IQ2/IQ3 formats (MXFP8 has frequent float ties: strict sort-parity stress test!)
+        for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0,
+                             GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS,
+                             GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
             const size_t q_bytes = ggml_row_size(t, n_per_row) * (size_t) n_rows;
             std::vector<uint8_t> cpu_q(q_bytes), gpu_q(q_bytes);
             cpu_quantize_tensor(t, ref_mx_f32.data(), cpu_q.data(), n_rows, n_per_row, rows_per_expert, imat.data(), 8);
@@ -336,7 +352,9 @@ int main(int argc, char ** argv) {
             std::memcpy(mx_w.data() + off, mx_w.data(), std::min(pat_bytes, mx_w.size() - off));
         }
 
-        for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+        for (ggml_type t : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                             GGML_TYPE_Q2_K, GGML_TYPE_IQ3_S, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS,
+                             GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
             const size_t q_bytes = ggml_row_size(t, b_cols) * (size_t) b_rows;
             std::vector<uint8_t> dst(q_bytes);
             auto t0 = std::chrono::steady_clock::now();

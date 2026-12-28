@@ -3,8 +3,9 @@
 // Native CUDA quantization accelerator for llama-quant-advisor (Phase 2 & 2b).
 //
 // Features:
-//   - Bit-accurate ports of ggml-quants.c superblock encoders for all 7 quant-advisor
-//     ladder formats (+ IQ4_NL): Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL
+//   - Bit-accurate ports of ggml-quants.c superblock encoders for all 15 K/IQ formats:
+//     Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL,
+//     IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S
 //     with full imatrix (`quant_weights`) and non-imatrix (`ref`) parity.
 //   - Direct on-GPU decoding of F32, BF16, F16, and MXFP8 (FP8 E4M3FN + UE8M0 [1,32] scales)
 //     eliminating Python FP32 dequantization and cutting PCIe H2D traffic up to 3.88x.

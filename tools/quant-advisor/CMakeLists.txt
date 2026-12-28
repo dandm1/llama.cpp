@@ -2,7 +2,7 @@
 if(GGML_CUDA)
     find_package(CUDAToolkit REQUIRED)
     enable_language(CUDA)
-    add_library(llama-quant-advisor-cuda SHARED cuda_quantize.cu)
+    add_library(llama-quant-advisor-cuda SHARED cuda_quantize.cu cuda_iq_tables.cpp)
     set_target_properties(llama-quant-advisor-cuda PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
         WINDOWS_EXPORT_ALL_SYMBOLS ON

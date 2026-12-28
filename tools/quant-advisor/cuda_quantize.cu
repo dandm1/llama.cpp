@@ -4,6 +4,7 @@
 // ggml-quants.c (compiled without -mfma / -ffast-math) for near bit-exact parity.
 
 #include "cuda_quantize.h"
+#include "cuda_iq_tables.h"
 
 #define GGML_COMMON_DECL_CUDA
 #include "ggml-common.h"
@@ -1299,7 +1300,1510 @@ __global__ void qa_kernel_iq4_nl(
     block_iq4_nl y;
     uint16_t unused_h = 0;
     qa_quantize_iq4_nl_core<QK4_NL, 32>(x, &y.d, y.qs, &unused_h, nullptr, qw_sb);
-    dst[idx] = y;
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+// ---------------------------------------------------------------------------
+// Per-GPU cached IQ1 / IQ2 / IQ3 lookup tables + bit-exact CUDA kernels
+// ---------------------------------------------------------------------------
+
+struct qa_iq_dev_tables {
+    const void     * d_grid       = nullptr; // uint64_t* (IQ1/IQ2) or uint32_t* (IQ3)
+    const int32_t  * d_map        = nullptr;
+    const uint16_t * d_neighbours = nullptr;
+};
+
+constexpr float QA_EPS_IQ3_XXS = 1e-8f;
+constexpr float QA_EPS_IQ2_S   = 1e-8f;
+constexpr float QA_EPS_IQ1_M   = 1e-7f;
+constexpr float QA_EPS_IQ1_S   = 1e-12f;
+constexpr float QA_IQ1S_DELTA  = 0.125f;
+constexpr float QA_IQ1M_DELTA  = 0.125f;
+constexpr int   QA_NGRID_IQ1S  = 2048;
+
+__device__ int qa_iq2_find_best_neighbour(
+    const uint16_t * __restrict__ neighbours,
+    const uint64_t * __restrict__ grid,
+    const float    * __restrict__ xval,
+    const float    * __restrict__ weight,
+    float                         scale,
+    int8_t         * __restrict__ L) {
+    const int num_neighbors = (int) neighbours[0];
+    float best_d2 = 3.402823466e+38f;
+    int grid_index = -1;
+    for (int j = 1; j <= num_neighbors; ++j) {
+        const uint16_t ni = neighbours[j];
+        const uint64_t gval = grid[ni];
+        const int8_t * pg = (const int8_t *) &gval;
+        float d2 = 0.f;
+        for (int i = 0; i < 8; ++i) {
+            const float q = (float) pg[i];
+            const float diff = scale * q - xval[i];
+            d2 += weight[i] * diff * diff;
+        }
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            grid_index = (int) ni;
+        }
+    }
+    const uint64_t gwin = grid[grid_index];
+    const int8_t * pg = (const int8_t *) &gwin;
+    for (int i = 0; i < 8; ++i) {
+        L[i] = (int8_t) ((pg[i] - 1) / 2);
+    }
+    return grid_index;
+}
+
+__device__ int qa_iq3_find_best_neighbour(
+    const uint16_t * __restrict__ neighbours,
+    const uint32_t * __restrict__ grid,
+    const float    * __restrict__ xval,
+    const float    * __restrict__ weight,
+    float                         scale,
+    int8_t         * __restrict__ L) {
+    const int num_neighbors = (int) neighbours[0];
+    float best_d2 = 3.402823466e+38f;
+    int grid_index = -1;
+    for (int j = 1; j <= num_neighbors; ++j) {
+        const uint16_t ni = neighbours[j];
+        const uint32_t gval = grid[ni];
+        const int8_t * pg = (const int8_t *) &gval;
+        float d2 = 0.f;
+        for (int i = 0; i < 4; ++i) {
+            const float q = (float) pg[i];
+            const float diff = scale * q - xval[i];
+            d2 += weight[i] * diff * diff;
+        }
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            grid_index = (int) ni;
+        }
+    }
+    const uint32_t gwin = grid[grid_index];
+    const int8_t * pg = (const int8_t *) &gwin;
+    for (int i = 0; i < 4; ++i) {
+        L[i] = (int8_t) ((pg[i] - 1) / 2);
+    }
+    return grid_index;
+}
+
+__device__ int qa_iq1_find_best_neighbour2(
+    const uint16_t * __restrict__ neighbours,
+    const uint64_t * __restrict__ grid,
+    const float    * __restrict__ xval,
+    const float    * __restrict__ weight,
+    float                         scale,
+    const float    * __restrict__ xg,
+    int8_t         * __restrict__ L,
+    int                           ngrid) {
+    const int num_neighbors = (int) neighbours[0];
+    float best_score = 3.402823466e+38f;
+    int grid_index = -1;
+    for (int j = 1; j <= num_neighbors; ++j) {
+        const uint16_t ni = neighbours[j];
+        const uint64_t gval = grid[ni];
+        const int8_t * pg = (const int8_t *) &gval;
+        float d2 = 0.f;
+        for (int i = 0; i < 8; ++i) {
+            const float q = xg[(pg[i] - 1) / 2];
+            const float w = weight[i];
+            const float diff = scale * q - xval[i];
+            d2 += w * diff * diff;
+        }
+        if (d2 < best_score) {
+            best_score = d2;
+            grid_index = (int) ni;
+        }
+    }
+    if (grid_index < 0) {
+        for (int i = 0; i < ngrid; ++i) {
+            const uint64_t gval = grid[i];
+            const int8_t * grid_i = (const int8_t *) &gval;
+            float d2 = 0.f;
+            for (int j = 0; j < 8; ++j) {
+                const float w = weight[j];
+                const float q = xg[(grid_i[j] - 1) / 2];
+                const float diff = scale * q - xval[i];
+                d2 += w * diff * diff;
+            }
+            if (d2 < best_score) {
+                best_score = d2;
+                grid_index = i;
+            }
+        }
+    }
+    const uint64_t gwin = grid[grid_index];
+    const int8_t * pg = (const int8_t *) &gwin;
+    for (int i = 0; i < 8; ++i) {
+        L[i] = (int8_t) ((pg[i] - 1) / 2);
+    }
+    return grid_index;
+}
+
+template <int N>
+__device__ __forceinline__ void qa_stable_sort_pairs(float * __restrict__ vals, int * __restrict__ idxs) {
+    for (int i = 1; i < N; ++i) {
+        const float kv = vals[i];
+        const int   ki = idxs[i];
+        int j = i - 1;
+        while (j >= 0 && vals[j] > kv) {
+            vals[j + 1] = vals[j];
+            idxs[j + 1] = idxs[j];
+            --j;
+        }
+        vals[j + 1] = kv;
+        idxs[j + 1] = ki;
+    }
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq2_xxs(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq2_xxs * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint64_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int kMaxQ = 3;
+    block_iq2_xxs y;
+    y.d = qa_f32_to_f16(0.f);
+    uint32_t q2[2 * (QK_K / 32)];
+    for (int i = 0; i < 2 * (QK_K / 32); ++i) q2[i] = 0;
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = sumx2 / QK_K;
+
+    float scales[QK_K / 32];
+    float max_scale = 0.f;
+
+    float weight[32], waux[32], xval[32];
+    int8_t L[32], Laux[32];
+    uint8_t block_signs[4];
+
+    for (int ib = 0; ib < QK_K / 32; ++ib) {
+        const float * xb = xbl + 32 * ib;
+        for (int i = 0; i < 32; ++i) {
+            const float qw = qw_sb ? qw_sb[32 * ib + i] : 1.f;
+            weight[i] = qw * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+            waux[i]   = __fsqrt_rn(weight[i]);
+        }
+        for (int k = 0; k < 4; ++k) {
+            int nflip = 0;
+            uint8_t s = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (xb[8 * k + i] >= 0.f) {
+                    xval[8 * k + i] = xb[8 * k + i];
+                } else {
+                    xval[8 * k + i] = -xb[8 * k + i];
+                    ++nflip;
+                    s |= (uint8_t) (1u << i);
+                }
+            }
+            if (nflip & 1) {
+                int imin = 0;
+                float min_v = weight[8 * k + 0] * xb[8 * k + 0] * xb[8 * k + 0];
+                for (int i = 1; i < 8; ++i) {
+                    const float ax = weight[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
+                    if (ax < min_v) { min_v = ax; imin = i; }
+                }
+                xval[8 * k + imin] = -xval[8 * k + imin];
+                s ^= (uint8_t) (1u << imin);
+            }
+            block_signs[k] = s & 127u;
+        }
+        float max_v = xval[0];
+        for (int i = 1; i < 32; ++i) max_v = fmaxf(max_v, xval[i]);
+        if (max_v < QA_GROUP_MAX_EPS) {
+            scales[ib] = 0.f;
+            continue;
+        }
+        float scale = qa_make_qp_quants(32, kMaxQ + 1, xval, (uint8_t *) L, weight);
+        const float eff_max = scale * kMaxQ;
+        if (eff_max <= 0.f) {
+            scales[ib] = 0.f;
+            continue;
+        }
+        float best = 0.f;
+        for (int is = -6; is <= 6; ++is) {
+            const float id = (2 * kMaxQ - 1 + is * 0.1f) / eff_max;
+            const float this_scale = 1.f / id;
+            for (int k = 0; k < 4; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 8; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[8 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    Laux[8 * k + i] = (int8_t) l;
+                    u |= (uint16_t) (l << (2 * i));
+                }
+                if (kmap[u] < 0) {
+                    const uint16_t * nb = kneighbors - kmap[u] - 1;
+                    (void) qa_iq2_find_best_neighbour(nb, kgrid, xval + 8 * k, waux + 8 * k, this_scale, Laux + 8 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * Laux[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f && sumqx * sumqx > best * sumq2) {
+                scale = sumqx / sumq2;
+                best  = scale * sumqx;
+                for (int i = 0; i < 32; ++i) L[i] = Laux[i];
+            }
+        }
+        if (scale > 0.f) {
+            const float id = 1.f / scale;
+            for (int k = 0; k < 4; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 8; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[8 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    u |= (uint16_t) (l << (2 * i));
+                }
+                int gi = kmap[u];
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    gi = qa_iq2_find_best_neighbour(nb, kgrid, xval + 8 * k, waux + 8 * k, scale, L + 8 * k);
+                }
+                const uint64_t gval = kgrid[gi];
+                const int8_t * pg = (const int8_t *) &gval;
+                for (int i = 0; i < 8; ++i) L[8 * k + i] = (int8_t) ((pg[i] - 1) / 2);
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * L[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f) scale = sumqx / sumq2;
+        }
+        if (scale < 0.f) {
+            scale = -scale;
+            for (int k = 0; k < 4; ++k) block_signs[k] = (~block_signs[k]) & 127u;
+        }
+        for (int k = 0; k < 4; ++k) {
+            uint16_t u = 0;
+            for (int i = 0; i < 8; ++i) u |= (uint16_t) (((uint16_t) L[8 * k + i]) << (2 * i));
+            const uint32_t gi = (uint32_t) kmap[u];
+            q2[2 * ib + 0] |= (gi << (8 * k));
+            q2[2 * ib + 1] |= (((uint32_t) block_signs[k]) << (7 * k));
+        }
+        scales[ib] = scale;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memset(y.qs, 0, QK_K / 4);
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    const float d  = max_scale / 31.f;
+    y.d = qa_f32_to_f16(d);
+    const float id = 1.f / d;
+    for (int ib = 0; ib < QK_K / 32; ++ib) {
+        int l = qa_nearest_int(0.5f * (id * scales[ib] - 1.f));
+        l = max(0, min(15, l));
+        q2[2 * ib + 1] |= ((uint32_t) l << 28);
+    }
+    memcpy(y.qs, q2, QK_K / 4);
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq2_xs(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq2_xs  * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint64_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int kMaxQ = 3;
+    block_iq2_xs y;
+    y.d = qa_f32_to_f16(0.f);
+    memset(y.scales, 0, QK_K / 32);
+    uint16_t q2[2 * (QK_K / 16)];
+    for (int i = 0; i < 2 * (QK_K / 16); ++i) q2[i] = 0;
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = sumx2 / QK_K;
+
+    float scales[QK_K / 16];
+    float max_scale = 0.f;
+
+    float weight[16], waux[16], xval[16];
+    int8_t L[16], Laux[16];
+    bool is_on_grid[2], is_on_grid_aux[2];
+    uint8_t block_signs[2];
+
+    for (int ib = 0; ib < QK_K / 16; ++ib) {
+        const float * xb = xbl + 16 * ib;
+        for (int i = 0; i < 16; ++i) {
+            const float qw = qw_sb ? qw_sb[16 * ib + i] : 1.f;
+            weight[i] = qw * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+            waux[i]   = __fsqrt_rn(weight[i]);
+        }
+        for (int k = 0; k < 2; ++k) {
+            int nflip = 0;
+            uint8_t s = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (xb[8 * k + i] >= 0.f) {
+                    xval[8 * k + i] = xb[8 * k + i];
+                } else {
+                    xval[8 * k + i] = -xb[8 * k + i];
+                    ++nflip;
+                    s |= (uint8_t) (1u << i);
+                }
+            }
+            if (nflip & 1) {
+                int imin = 0;
+                float min_v = weight[8 * k + 0] * xb[8 * k + 0] * xb[8 * k + 0];
+                for (int i = 1; i < 8; ++i) {
+                    const float ax = weight[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
+                    if (ax < min_v) { min_v = ax; imin = i; }
+                }
+                xval[8 * k + imin] = -xval[8 * k + imin];
+                s ^= (uint8_t) (1u << imin);
+            }
+            block_signs[k] = s & 127u;
+        }
+        float max_v = xval[0];
+        for (int i = 1; i < 16; ++i) max_v = fmaxf(max_v, xval[i]);
+        for (int i = 0; i < 16; ++i) L[i] = 0;
+        if (max_v < QA_GROUP_MAX_EPS) {
+            scales[ib] = 0.f;
+            continue;
+        }
+        float best = 0.f;
+        float scale = max_v / (2 * kMaxQ - 1);
+        is_on_grid[0] = is_on_grid[1] = true;
+        for (int is = -9; is <= 9; ++is) {
+            const float id = (2 * kMaxQ - 1 + is * 0.1f) / max_v;
+            const float this_scale = 1.f / id;
+            for (int k = 0; k < 2; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 8; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[8 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    Laux[8 * k + i] = (int8_t) l;
+                    u |= (uint16_t) (l << (2 * i));
+                }
+                const int gi = kmap[u];
+                is_on_grid_aux[k] = (gi >= 0);
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    (void) qa_iq2_find_best_neighbour(nb, kgrid, xval + 8 * k, waux + 8 * k, this_scale, Laux + 8 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 16; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * Laux[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f && sumqx * sumqx > best * sumq2) {
+                scale = sumqx / sumq2;
+                best  = scale * sumqx;
+                for (int i = 0; i < 16; ++i) L[i] = Laux[i];
+                is_on_grid[0] = is_on_grid_aux[0];
+                is_on_grid[1] = is_on_grid_aux[1];
+            }
+        }
+        const int n_not_ongrid = (!is_on_grid[0] ? 1 : 0) + (!is_on_grid[1] ? 1 : 0);
+        if (n_not_ongrid > 0 && scale > 0.f) {
+            const float id = 1.f / scale;
+            for (int k = 0; k < 2; ++k) {
+                if (is_on_grid[k]) continue;
+                uint16_t u = 0;
+                for (int i = 0; i < 8; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[8 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    u |= (uint16_t) (l << (2 * i));
+                    L[8 * k + i] = (int8_t) l;
+                }
+                const int gi = kmap[u];
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    (void) qa_iq2_find_best_neighbour(nb, kgrid, xval + 8 * k, waux + 8 * k, scale, L + 8 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 16; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * L[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f) scale = sumqx / sumq2;
+        }
+        if (scale < 0.f) {
+            scale = -scale;
+            block_signs[0] = (~block_signs[0]) & 127u;
+            block_signs[1] = (~block_signs[1]) & 127u;
+        }
+        for (int k = 0; k < 2; ++k) {
+            uint16_t u = 0;
+            for (int i = 0; i < 8; ++i) u |= (uint16_t) (((uint16_t) L[8 * k + i]) << (2 * i));
+            const uint16_t gi = (uint16_t) kmap[u];
+            q2[2 * ib + k] = (uint16_t) (gi | ((uint16_t) block_signs[k] << 9));
+        }
+        scales[ib] = scale;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memset(y.qs, 0, QK_K / 4);
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    const float d  = max_scale / 31.f;
+    y.d = qa_f32_to_f16(d);
+    const float id = 1.f / d;
+    for (int ib = 0; ib < QK_K / 16; ++ib) {
+        int l = qa_nearest_int(0.5f * (id * scales[ib] - 1.f));
+        l = max(0, min(15, l));
+        if ((ib & 1) == 0) y.scales[ib / 2]  = (uint8_t) l;
+        else               y.scales[ib / 2] |= (uint8_t) (l << 4);
+    }
+    memcpy(y.qs, q2, QK_K / 4);
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq2_s(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq2_s   * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint64_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int kMaxQ = 3;
+    block_iq2_s y;
+    memset(&y, 0, sizeof(block_iq2_s));
+    y.d = qa_f32_to_f16(0.f);
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = 2.f * sumx2 / QK_K;
+
+    float scales[QK_K / 16];
+    float max_scale = 0.f;
+
+    float weight[16], waux[16], xval[16];
+    int8_t L[16], Laux[16];
+    bool is_on_grid[2], is_on_grid_aux[2];
+    uint8_t block_signs[2];
+
+    for (int ib = 0; ib < QK_K / 16; ++ib) {
+        const float * xb = xbl + 16 * ib;
+        if (qw_sb) {
+            for (int i = 0; i < 16; ++i) weight[i] = qw_sb[16 * ib + i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+        } else {
+            for (int i = 0; i < 16; ++i) weight[i] = 0.25f * sigma2 + xb[i] * xb[i];
+        }
+        for (int i = 0; i < 16; ++i) waux[i] = __fsqrt_rn(weight[i]);
+        for (int k = 0; k < 2; ++k) {
+            uint8_t s = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (xb[8 * k + i] >= 0.f) {
+                    xval[8 * k + i] = xb[8 * k + i];
+                } else {
+                    xval[8 * k + i] = -xb[8 * k + i];
+                    s |= (uint8_t) (1u << i);
+                }
+            }
+            block_signs[k] = s;
+        }
+        float max_v = xval[0];
+        for (int i = 1; i < 16; ++i) max_v = fmaxf(max_v, xval[i]);
+        for (int i = 0; i < 16; ++i) L[i] = 0;
+        if (max_v < QA_EPS_IQ2_S) {
+            scales[ib] = 0.f;
+            continue;
+        }
+        float best = 0.f;
+        float scale = max_v / (2 * kMaxQ - 1);
+        is_on_grid[0] = is_on_grid[1] = true;
+        for (int is = -9; is <= 9; ++is) {
+            const float id = (2 * kMaxQ - 1 + is * 0.1f) / max_v;
+            const float this_scale = 1.f / id;
+            for (int k = 0; k < 2; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 8; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[8 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    Laux[8 * k + i] = (int8_t) l;
+                    u |= (uint16_t) (l << (2 * i));
+                }
+                const int gi = kmap[u];
+                is_on_grid_aux[k] = (gi >= 0);
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    (void) qa_iq2_find_best_neighbour(nb, kgrid, xval + 8 * k, waux + 8 * k, this_scale, Laux + 8 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 16; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * Laux[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f && sumqx * sumqx > best * sumq2) {
+                scale = sumqx / sumq2;
+                best  = scale * sumqx;
+                for (int i = 0; i < 16; ++i) L[i] = Laux[i];
+                is_on_grid[0] = is_on_grid_aux[0];
+                is_on_grid[1] = is_on_grid_aux[1];
+            }
+        }
+        const int n_not_ongrid = (!is_on_grid[0] ? 1 : 0) + (!is_on_grid[1] ? 1 : 0);
+        if (n_not_ongrid > 0 && scale > 0.f) {
+            const float id = 1.f / scale;
+            for (int k = 0; k < 2; ++k) {
+                if (is_on_grid[k]) continue;
+                uint16_t u = 0;
+                for (int i = 0; i < 8; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[8 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    u |= (uint16_t) (l << (2 * i));
+                    L[8 * k + i] = (int8_t) l;
+                }
+                const int gi = kmap[u];
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    (void) qa_iq2_find_best_neighbour(nb, kgrid, xval + 8 * k, waux + 8 * k, scale, L + 8 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 16; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * L[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f) scale = sumqx / sumq2;
+        }
+        if (scale < 0.f) {
+            scale = -scale;
+            block_signs[0] = (uint8_t) ~block_signs[0];
+            block_signs[1] = (uint8_t) ~block_signs[1];
+        }
+        for (int k = 0; k < 2; ++k) {
+            uint16_t u = 0;
+            for (int i = 0; i < 8; ++i) u |= (uint16_t) (((uint16_t) L[8 * k + i]) << (2 * i));
+            const int gi = kmap[u];
+            const int i8 = 2 * ib + k;
+            y.qs[i8] = (uint8_t) (gi & 255);
+            y.qh[i8 / 4] |= (uint8_t) ((gi >> 8) << (2 * (i8 % 4)));
+            y.qs[QK_K / 8 + i8] = block_signs[k];
+        }
+        scales[ib] = scale;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    const float d  = max_scale / 31.f;
+    y.d = qa_f32_to_f16(d * 0.9875f);
+    const float id = 1.f / d;
+    for (int ib = 0; ib < QK_K / 16; ++ib) {
+        int l = qa_nearest_int(0.5f * (id * scales[ib] - 1.f));
+        l = max(0, min(15, l));
+        if ((ib & 1) == 0) y.scales[ib / 2]  = (uint8_t) l;
+        else               y.scales[ib / 2] |= (uint8_t) (l << 4);
+    }
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq1_s(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq1_s   * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint64_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int BS = 32;
+    const float x_p[3] = { -1.f + QA_IQ1S_DELTA,  QA_IQ1S_DELTA, 1.f + QA_IQ1S_DELTA };
+    const float x_m[3] = { -1.f - QA_IQ1S_DELTA, -QA_IQ1S_DELTA, 1.f - QA_IQ1S_DELTA };
+
+    block_iq1_s y;
+    y.d = qa_f32_to_f16(0.f);
+    memset(y.qs, 0, QK_K / 8);
+    memset(y.qh, 0, QK_K / 16);
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = 2.f * sumx2 / QK_K;
+
+    float scales[QK_K / BS];
+    int8_t shifts[QK_K / BS];
+    float max_scale = 0.f;
+
+    float weight[BS], svals[BS], sumx[BS + 1], sumw[BS + 1];
+    int sidxs[BS];
+    int8_t L[BS];
+    uint16_t index[BS / 8];
+
+    for (int ib = 0; ib < QK_K / BS; ++ib) {
+        const float * xb = xbl + BS * ib;
+        for (int i = 0; i < BS; ++i) {
+            const float qw = qw_sb ? qw_sb[BS * ib + i] : 1.f;
+            weight[i] = qw * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+        }
+        float max_v = fabsf(xb[0]);
+        for (int i = 1; i < BS; ++i) max_v = fmaxf(max_v, fabsf(xb[i]));
+        if (max_v < QA_EPS_IQ1_S) {
+            scales[ib] = 0.f;
+            shifts[ib] = 1;
+            continue;
+        }
+        for (int j = 0; j < BS; ++j) {
+            svals[j] = xb[j];
+            sidxs[j] = j;
+        }
+        qa_stable_sort_pairs<BS>(svals, sidxs);
+
+        sumx[0] = 0.f;
+        sumw[0] = 0.f;
+        for (int j = 0; j < BS; ++j) {
+            const int i = sidxs[j];
+            sumx[j + 1] = sumx[j] + weight[i] * xb[i];
+            sumw[j + 1] = sumw[j] + weight[i];
+        }
+
+        float best_score = -3.402823466e+38f;
+        float scale = max_v;
+        int besti1 = -1, besti2 = -1, best_shift = 0;
+        for (int i1 = 0; i1 <= BS; ++i1) {
+            for (int i2 = i1; i2 <= BS; ++i2) {
+                float sumqx = (sumx[i1] - sumx[0]) * x_p[0] + (sumx[i2] - sumx[i1]) * x_p[1] + (sumx[BS] - sumx[i2]) * x_p[2];
+                float sumq2 = (sumw[i1] - sumw[0]) * x_p[0] * x_p[0] + (sumw[i2] - sumw[i1]) * x_p[1] * x_p[1] + (sumw[BS] - sumw[i2]) * x_p[2] * x_p[2];
+                if (sumq2 > 0.f && sumqx * sumqx > best_score * sumq2) {
+                    scale = sumqx / sumq2;
+                    best_score = scale * sumqx;
+                    besti1 = i1; besti2 = i2; best_shift = 1;
+                }
+                sumqx = (sumx[i1] - sumx[0]) * x_m[0] + (sumx[i2] - sumx[i1]) * x_m[1] + (sumx[BS] - sumx[i2]) * x_m[2];
+                sumq2 = (sumw[i1] - sumw[0]) * x_m[0] * x_m[0] + (sumw[i2] - sumw[i1]) * x_m[1] * x_m[1] + (sumw[BS] - sumw[i2]) * x_m[2] * x_m[2];
+                if (sumq2 > 0.f && sumqx * sumqx > best_score * sumq2) {
+                    scale = sumqx / sumq2;
+                    best_score = scale * sumqx;
+                    besti1 = i1; besti2 = i2; best_shift = -1;
+                }
+            }
+        }
+        if (besti1 < 0 || besti2 < 0 || best_shift == 0) {
+            scales[ib] = 0.f;
+            shifts[ib] = 1;
+            continue;
+        }
+        for (int j = 0;      j < besti1; ++j) L[sidxs[j]] = 0;
+        for (int j = besti1; j < besti2; ++j) L[sidxs[j]] = 1;
+        for (int j = besti2; j < BS;     ++j) L[sidxs[j]] = 2;
+        if (scale < 0.f) {
+            for (int j = 0; j < BS; ++j) L[j] = (int8_t) (2 - L[j]);
+            scale = -scale;
+            best_shift = -best_shift;
+        }
+        bool all_on_grid = true;
+        const float * xx = (best_shift == 1) ? x_p : x_m;
+        for (int k = 0; k < BS / 8; ++k) {
+            uint16_t u = 0;
+            for (int j = 0; j < 8; ++j) u |= (uint16_t) (((uint16_t) L[8 * k + j]) << (2 * j));
+            int gi = kmap[u];
+            if (gi < 0) {
+                all_on_grid = false;
+                const uint16_t * nb = kneighbors - gi - 1;
+                gi = qa_iq1_find_best_neighbour2(nb, kgrid, xb + 8 * k, weight + 8 * k, scale, xx, L + 8 * k, QA_NGRID_IQ1S);
+            }
+            index[k] = (uint16_t) gi;
+        }
+        if (!all_on_grid) {
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int k = 0; k < BS / 8; ++k) {
+                const uint64_t gval = kgrid[index[k]];
+                const int8_t * pg = (const int8_t *) &gval;
+                for (int j = 0; j < 8; ++j) {
+                    const float w = weight[8 * k + j];
+                    const float q = xx[(pg[j] - 1) / 2];
+                    sumqx += w * q * xb[8 * k + j];
+                    sumq2 += w * q * q;
+                }
+            }
+            if (sumqx > 0.f && sumq2 > 0.f) scale = sumqx / sumq2;
+        }
+        uint16_t h = 0;
+        for (int k = 0; k < BS / 8; ++k) {
+            y.qs[(BS / 8) * ib + k] = (uint8_t) (index[k] & 255u);
+            h |= (uint16_t) ((index[k] >> 8) << (3 * k));
+        }
+        y.qh[ib] = h;
+        scales[ib] = scale;
+        shifts[ib] = (int8_t) best_shift;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    const float d  = max_scale / 15.f;
+    y.d = qa_f32_to_f16(d * 1.125f);
+    const float id = 1.f / d;
+    for (int ib = 0; ib < QK_K / BS; ++ib) {
+        int l = qa_nearest_int(0.5f * (id * scales[ib] - 1.f));
+        l = max(0, min(7, l));
+        if (shifts[ib] == -1) l |= 8;
+        y.qh[ib] |= (uint16_t) (l << 12);
+    }
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq1_m(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq1_m   * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint64_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int BS = 16;
+    const float x_p[3] = { -1.f + QA_IQ1M_DELTA,  QA_IQ1M_DELTA, 1.f + QA_IQ1M_DELTA };
+    const float x_m[3] = { -1.f - QA_IQ1M_DELTA, -QA_IQ1M_DELTA, 1.f - QA_IQ1M_DELTA };
+    const uint8_t masks[4] = { 0x00u, 0x80u, 0x08u, 0x88u };
+
+    block_iq1_m y;
+    memset(&y, 0, sizeof(block_iq1_m));
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = 2.f * sumx2 / QK_K;
+
+    float scales[QK_K / BS];
+    int8_t shifts[QK_K / BS];
+    float max_scale = 0.f;
+
+    float weight[BS], svals[BS];
+    int sidxs[BS];
+    int8_t L[BS];
+    uint16_t index[BS / 8];
+
+    const float p2  = x_p[2], m2 = x_m[2];
+    const float cp1 = x_p[0] * x_p[0] - x_p[1] * x_p[1];
+    const float cp2 = x_p[1] * x_p[1] - x_p[2] * x_p[2];
+    const float cm1 = x_m[0] * x_m[0] - x_m[1] * x_m[1];
+    const float cm2 = x_m[1] * x_m[1] - x_m[2] * x_m[2];
+
+    for (int ib = 0; ib < QK_K / BS; ++ib) {
+        const float * xb = xbl + BS * ib;
+        if (qw_sb) {
+            for (int i = 0; i < BS; ++i) weight[i] = qw_sb[BS * ib + i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+        } else {
+            for (int i = 0; i < BS; ++i) weight[i] = xb[i] * xb[i];
+        }
+        float max_v = fabsf(xb[0]);
+        for (int i = 1; i < BS; ++i) max_v = fmaxf(max_v, fabsf(xb[i]));
+        if (max_v < QA_EPS_IQ1_M) {
+            scales[ib] = 0.f;
+            shifts[ib] = 0;
+            continue;
+        }
+        for (int j = 0; j < BS; ++j) {
+            svals[j] = xb[j];
+            sidxs[j] = j;
+        }
+        qa_stable_sort_pairs<BS>(svals, sidxs);
+
+        float px[2][BS + 1];
+        float pw[2][BS + 1];
+        px[0][0] = px[1][0] = 0.f;
+        pw[0][0] = pw[1][0] = 0.f;
+        for (int j = 0; j < BS; ++j) {
+            const int i = sidxs[j];
+            const int h = (i < BS / 2) ? 0 : 1;
+            px[h][j + 1]     = px[h][j] + weight[i] * xb[i];
+            px[1 - h][j + 1] = px[1 - h][j];
+            pw[h][j + 1]     = pw[h][j] + weight[i];
+            pw[1 - h][j + 1] = pw[1 - h][j];
+        }
+        const float txs[2] = { px[0][BS], px[1][BS] };
+        const float tws[2] = { pw[0][BS], pw[1][BS] };
+
+        float best_score = -3.402823466e+38f;
+        float scale = max_v;
+        int besti1 = -1, besti2 = -1, best_k = -1;
+        for (int i1 = 0; i1 <= BS; ++i1) {
+            for (int i2 = i1; i2 <= BS; ++i2) {
+                float qx_p[2], qx_m[2], q2_p[2], q2_m[2];
+                for (int h = 0; h < 2; ++h) {
+                    const float sx = px[h][i1] + px[h][i2];
+                    qx_p[h] = txs[h] * p2 - sx;
+                    qx_m[h] = txs[h] * m2 - sx;
+                    q2_p[h] = tws[h] * p2 * p2 + pw[h][i1] * cp1 + pw[h][i2] * cp2;
+                    q2_m[h] = tws[h] * m2 * m2 + pw[h][i1] * cm1 + pw[h][i2] * cm2;
+                }
+                const float sumqx[4] = { qx_p[0] + qx_p[1], qx_p[0] + qx_m[1], qx_m[0] + qx_p[1], qx_m[0] + qx_m[1] };
+                const float sumq2[4] = { q2_p[0] + q2_p[1], q2_p[0] + q2_m[1], q2_m[0] + q2_p[1], q2_m[0] + q2_m[1] };
+                for (int k = 0; k < 4; ++k) {
+                    if (sumq2[k] > 0.f && sumqx[k] * sumqx[k] > best_score * sumq2[k]) {
+                        scale = sumqx[k] / sumq2[k];
+                        best_score = scale * sumqx[k];
+                        besti1 = i1; besti2 = i2; best_k = k;
+                    }
+                }
+            }
+        }
+        if (besti1 < 0 || besti2 < 0 || best_k < 0) {
+            scales[ib] = 0.f;
+            shifts[ib] = 0;
+            continue;
+        }
+        for (int j = 0;      j < besti1; ++j) L[sidxs[j]] = 0;
+        for (int j = besti1; j < besti2; ++j) L[sidxs[j]] = 1;
+        for (int j = besti2; j < BS;     ++j) L[sidxs[j]] = 2;
+        if (scale < 0.f) {
+            for (int j = 0; j < BS; ++j) L[j] = (int8_t) (2 - L[j]);
+            scale = -scale;
+            best_k = 3 - best_k;
+        }
+        bool all_on_grid = true;
+        for (int k = 0; k < BS / 8; ++k) {
+            const float * xx = (k == 0) ? (best_k < 2 ? x_p : x_m) : ((best_k % 2 == 0) ? x_p : x_m);
+            uint16_t u = 0;
+            for (int j = 0; j < 8; ++j) u |= (uint16_t) (((uint16_t) L[8 * k + j]) << (2 * j));
+            int gi = kmap[u];
+            if (gi < 0) {
+                all_on_grid = false;
+                const uint16_t * nb = kneighbors - gi - 1;
+                gi = qa_iq1_find_best_neighbour2(nb, kgrid, xb + 8 * k, weight + 8 * k, scale, xx, L + 8 * k, QA_NGRID_IQ1S);
+            }
+            index[k] = (uint16_t) gi;
+        }
+        if (!all_on_grid) {
+            float sumqx_f = 0.f, sumq2_f = 0.f;
+            for (int k = 0; k < BS / 8; ++k) {
+                const float * xx = (k == 0) ? (best_k < 2 ? x_p : x_m) : ((best_k % 2 == 0) ? x_p : x_m);
+                const uint64_t gval = kgrid[index[k]];
+                const int8_t * pg = (const int8_t *) &gval;
+                for (int j = 0; j < 8; ++j) {
+                    const float w = weight[8 * k + j];
+                    const float q = xx[(pg[j] - 1) / 2];
+                    sumqx_f += w * q * xb[8 * k + j];
+                    sumq2_f += w * q * q;
+                }
+            }
+            if (sumqx_f > 0.f && sumq2_f > 0.f) scale = sumqx_f / sumq2_f;
+        }
+        y.qs[2 * ib + 0] = (uint8_t) (index[0] & 255u);
+        y.qs[2 * ib + 1] = (uint8_t) (index[1] & 255u);
+        y.qh[ib]         = (uint8_t) ((index[0] >> 8) | ((index[1] >> 8) << 4));
+        scales[ib]       = scale;
+        shifts[ib]       = (int8_t) best_k;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    uint16_t sc[4] = { 0, 0, 0, 0 };
+    float d  = max_scale / 15.f;
+    const float id = 1.f / d;
+    float sumqx_f = 0.f, sumq2_f = 0.f;
+    for (int ib = 0; ib < QK_K / BS; ++ib) {
+        int l = qa_nearest_int(0.5f * (id * scales[ib] - 1.f));
+        l = max(0, min(7, l));
+        sc[ib / 4] |= (uint16_t) (l << (3 * (ib % 4)));
+        y.qh[ib]   |= masks[shifts[ib]];
+        const float * xb = xbl + BS * ib;
+        if (qw_sb) {
+            for (int i = 0; i < BS; ++i) weight[i] = qw_sb[BS * ib + i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+        } else {
+            for (int i = 0; i < BS; ++i) weight[i] = xb[i] * xb[i];
+        }
+        for (int k = 0; k < BS / 8; ++k) {
+            const float * xx = (k == 0) ? (shifts[ib] < 2 ? x_p : x_m) : ((shifts[ib] % 2 == 0) ? x_p : x_m);
+            const int gidx = (int) y.qs[2 * ib + k] + (int) ((y.qh[ib] << (8 - 4 * k)) & 0x700);
+            const uint64_t gval = kgrid[gidx];
+            const int8_t * pg = (const int8_t *) &gval;
+            for (int j = 0; j < 8; ++j) {
+                const float w = weight[8 * k + j];
+                const float q = xx[(pg[j] - 1) / 2] * (float) (2 * l + 1);
+                sumqx_f += w * q * xb[8 * k + j];
+                sumq2_f += w * q * q;
+            }
+        }
+    }
+    if (sumq2_f > 0.f) d = sumqx_f / sumq2_f;
+    const uint16_t su16 = __half_as_ushort(qa_f32_to_f16(d * 1.1125f));
+    sc[0] |= (uint16_t) ((su16 & 0x000fu) << 12);
+    sc[1] |= (uint16_t) ((su16 & 0x00f0u) <<  8);
+    sc[2] |= (uint16_t) ((su16 & 0x0f00u) <<  4);
+    sc[3] |= (uint16_t) ((su16 & 0xf000u) <<  0);
+    memcpy(y.scales, sc, sizeof(sc));
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq3_xxs(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq3_xxs * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint32_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int kMaxQ = 8;
+    block_iq3_xxs y;
+    memset(&y, 0, sizeof(block_iq3_xxs));
+    y.d = qa_f32_to_f16(0.f);
+    uint32_t scales_and_signs[QK_K / 32];
+    for (int i = 0; i < QK_K / 32; ++i) scales_and_signs[i] = 0;
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = 2.f * sumx2 / QK_K;
+
+    float scales[QK_K / 32];
+    float max_scale = 0.f;
+
+    float weight[32], waux[32], xval[32];
+    int8_t L[32], Laux[32];
+    bool is_on_grid[8], is_on_grid_aux[8];
+    uint8_t block_signs[4];
+
+    for (int ib = 0; ib < QK_K / 32; ++ib) {
+        const float * xb = xbl + 32 * ib;
+        if (qw_sb) {
+            for (int i = 0; i < 32; ++i) weight[i] = qw_sb[32 * ib + i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+        } else {
+            for (int i = 0; i < 32; ++i) weight[i] = xb[i] * xb[i];
+        }
+        for (int i = 0; i < 32; ++i) waux[i] = __fsqrt_rn(weight[i]);
+        for (int k = 0; k < 4; ++k) {
+            int nflip = 0;
+            uint8_t s = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (xb[8 * k + i] >= 0.f) {
+                    xval[8 * k + i] = xb[8 * k + i];
+                } else {
+                    xval[8 * k + i] = -xb[8 * k + i];
+                    ++nflip;
+                    s |= (uint8_t) (1u << i);
+                }
+            }
+            if (nflip & 1) {
+                int imin = 0;
+                float min_v = weight[8 * k + 0] * xb[8 * k + 0] * xb[8 * k + 0];
+                for (int i = 1; i < 8; ++i) {
+                    const float ax = weight[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
+                    if (ax < min_v) { min_v = ax; imin = i; }
+                }
+                xval[8 * k + imin] = -xval[8 * k + imin];
+                s ^= (uint8_t) (1u << imin);
+            }
+            block_signs[k] = s & 127u;
+        }
+        float max_v = xval[0];
+        for (int i = 1; i < 32; ++i) max_v = fmaxf(max_v, xval[i]);
+        for (int i = 0; i < 32; ++i) L[i] = 0;
+        if (max_v < QA_EPS_IQ3_XXS) {
+            scales[ib] = 0.f;
+            continue;
+        }
+        float best = 0.f;
+        float scale = max_v / (2 * kMaxQ - 1);
+        for (int k = 0; k < 8; ++k) is_on_grid[k] = true;
+        for (int is = -15; is <= 15; ++is) {
+            const float id = (2 * kMaxQ - 1 + is * 0.2f) / max_v;
+            const float this_scale = 1.f / id;
+            for (int k = 0; k < 8; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 4; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[4 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    Laux[4 * k + i] = (int8_t) l;
+                    u |= (uint16_t) (l << (3 * i));
+                }
+                const int gi = kmap[u];
+                is_on_grid_aux[k] = (gi >= 0);
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    (void) qa_iq3_find_best_neighbour(nb, kgrid, xval + 4 * k, waux + 4 * k, this_scale, Laux + 4 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * Laux[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f && sumqx * sumqx > best * sumq2) {
+                scale = sumqx / sumq2;
+                best  = scale * sumqx;
+                for (int i = 0; i < 32; ++i) L[i] = Laux[i];
+                for (int k = 0; k < 8;  ++k) is_on_grid[k] = is_on_grid_aux[k];
+            }
+        }
+        int n_not_ongrid = 0;
+        for (int k = 0; k < 8; ++k) if (!is_on_grid[k]) ++n_not_ongrid;
+        if (n_not_ongrid > 0 && scale > 0.f) {
+            const float id = 1.f / scale;
+            for (int k = 0; k < 8; ++k) {
+                if (is_on_grid[k]) continue;
+                uint16_t u = 0;
+                for (int i = 0; i < 4; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[4 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    u |= (uint16_t) (l << (3 * i));
+                }
+                int gi = kmap[u];
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    gi = qa_iq3_find_best_neighbour(nb, kgrid, xval + 4 * k, waux + 4 * k, scale, L + 4 * k);
+                }
+                const uint32_t gval = kgrid[gi];
+                const int8_t * pg = (const int8_t *) &gval;
+                for (int i = 0; i < 4; ++i) L[4 * k + i] = (int8_t) ((pg[i] - 1) / 2);
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * L[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f) scale = sumqx / sumq2;
+        }
+        if (scale < 0.f) {
+            scale = -scale;
+            for (int k = 0; k < 4; ++k) block_signs[k] = (~block_signs[k]) & 127u;
+        }
+        for (int k = 0; k < 8; ++k) {
+            uint16_t u = 0;
+            for (int i = 0; i < 4; ++i) u |= (uint16_t) (((uint16_t) L[4 * k + i]) << (3 * i));
+            y.qs[8 * ib + k] = (uint8_t) kmap[u];
+        }
+        scales_and_signs[ib] = (uint32_t) block_signs[0]
+                             | ((uint32_t) block_signs[1] << 7)
+                             | ((uint32_t) block_signs[2] << 14)
+                             | ((uint32_t) block_signs[3] << 21);
+        scales[ib] = scale;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memset(y.qs, 0, sizeof(y.qs));
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    const float d  = max_scale / 31.f;
+    y.d = qa_f32_to_f16(d * 1.0125f);
+    const float id = 1.f / d;
+    for (int ib = 0; ib < QK_K / 32; ++ib) {
+        int l = qa_nearest_int(0.5f * (id * scales[ib] - 1.f));
+        l = max(0, min(15, l));
+        scales_and_signs[ib] |= ((uint32_t) l << 28);
+    }
+    memcpy(y.qs + QK_K / 4, scales_and_signs, sizeof(scales_and_signs));
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+template <int SrcFmt>
+__global__ void qa_kernel_iq3_s(
+    const void    * __restrict__ src_data,
+    const uint8_t * __restrict__ src_scales,
+    block_iq3_s   * __restrict__ dst,
+    const float   * __restrict__ imatrix,
+    const uint32_t * __restrict__ kgrid,
+    const int32_t  * __restrict__ kmap,
+    const uint16_t * __restrict__ kneighbors,
+    int64_t                      n_rows,
+    int64_t                      n_per_row,
+    int64_t                      global_row0,
+    int64_t                      rows_per_expert,
+    int64_t                      imatrix_n_experts) {
+    const int64_t nb_row = n_per_row / QK_K;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * nb_row) return;
+
+    const int64_t row  = idx / nb_row;
+    const int64_t col0 = (idx % nb_row) * QK_K;
+
+    float xbl[QK_K];
+    qa_load_block_f32<SrcFmt, QK_K>(src_data, src_scales, row, col0, n_per_row, xbl);
+
+    const float * qw_sb = nullptr;
+    if (imatrix) {
+        const int64_t exp_idx = min((global_row0 + row) / rows_per_expert, imatrix_n_experts - 1);
+        qw_sb = imatrix + exp_idx * n_per_row + col0;
+    }
+
+    constexpr int kMaxQ = 8;
+    constexpr int BS = 32;
+    constexpr int BS4 = BS / 4;
+    constexpr int BS8 = BS / 8;
+
+    block_iq3_s y;
+    memset(&y, 0, sizeof(block_iq3_s));
+    y.d = qa_f32_to_f16(0.f);
+
+    float sumx2 = 0.f;
+    for (int i = 0; i < QK_K; ++i) sumx2 += xbl[i] * xbl[i];
+    const float sigma2 = 2.f * sumx2 / QK_K;
+
+    float scales[QK_K / BS];
+    float max_scale = 0.f;
+
+    float weight[BS], waux[BS], xval[BS];
+    int8_t L[BS], Laux[BS];
+    bool is_on_grid[BS4], is_on_grid_aux[BS4];
+    uint8_t block_signs[BS8];
+
+    for (int ib = 0; ib < QK_K / BS; ++ib) {
+        const float * xb = xbl + BS * ib;
+        if (qw_sb) {
+            for (int i = 0; i < BS; ++i) weight[i] = qw_sb[BS * ib + i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+        } else {
+            for (int i = 0; i < BS; ++i) weight[i] = xb[i] * xb[i];
+        }
+        for (int i = 0; i < BS; ++i) waux[i] = __fsqrt_rn(weight[i]);
+        for (int k = 0; k < BS8; ++k) {
+            uint8_t s = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (xb[8 * k + i] >= 0.f) {
+                    xval[8 * k + i] = xb[8 * k + i];
+                } else {
+                    xval[8 * k + i] = -xb[8 * k + i];
+                    s |= (uint8_t) (1u << i);
+                }
+            }
+            block_signs[k] = s;
+        }
+        float max_v = xval[0];
+        for (int i = 1; i < BS; ++i) max_v = fmaxf(max_v, xval[i]);
+        for (int i = 0; i < BS; ++i) L[i] = 0;
+        if (max_v == 0.f) {
+            scales[ib] = 0.f;
+            continue;
+        }
+        float best = 0.f;
+        float scale = max_v / (2 * kMaxQ - 1);
+        for (int k = 0; k < BS4; ++k) is_on_grid[k] = false;
+        for (int is = -9; is <= 9; ++is) {
+            const float id = (2 * kMaxQ - 1 + is * 0.2f) / max_v;
+            const float this_scale = 1.f / id;
+            for (int k = 0; k < BS4; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 4; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[4 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    Laux[4 * k + i] = (int8_t) l;
+                    u |= (uint16_t) (l << (3 * i));
+                }
+                const int gi = kmap[u];
+                is_on_grid_aux[k] = (gi >= 0);
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    (void) qa_iq3_find_best_neighbour(nb, kgrid, xval + 4 * k, waux + 4 * k, this_scale, Laux + 4 * k);
+                }
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < BS; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * Laux[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f && sumqx * sumqx > best * sumq2) {
+                scale = sumqx / sumq2;
+                best  = scale * sumqx;
+                for (int i = 0; i < BS;  ++i) L[i] = Laux[i];
+                for (int k = 0; k < BS4; ++k) is_on_grid[k] = is_on_grid_aux[k];
+            }
+        }
+        int n_not_ongrid = 0;
+        for (int k = 0; k < BS4; ++k) if (!is_on_grid[k]) ++n_not_ongrid;
+        if (n_not_ongrid > 0 && scale > 0.f) {
+            const float id = 1.f / scale;
+            for (int k = 0; k < BS4; ++k) {
+                uint16_t u = 0;
+                for (int i = 0; i < 4; ++i) {
+                    int l = qa_nearest_int(0.5f * (id * xval[4 * k + i] - 1.f));
+                    l = max(0, min(kMaxQ - 1, l));
+                    u |= (uint16_t) (l << (3 * i));
+                }
+                int gi = kmap[u];
+                if (gi < 0) {
+                    const uint16_t * nb = kneighbors - gi - 1;
+                    gi = qa_iq3_find_best_neighbour(nb, kgrid, xval + 4 * k, waux + 4 * k, scale, L + 4 * k);
+                }
+                const uint32_t gval = kgrid[gi];
+                const int8_t * pg = (const int8_t *) &gval;
+                for (int i = 0; i < 4; ++i) L[4 * k + i] = (int8_t) ((pg[i] - 1) / 2);
+            }
+            float sumqx = 0.f, sumq2 = 0.f;
+            for (int i = 0; i < BS; ++i) {
+                const float w = weight[i];
+                const float q = (float) (2 * L[i] + 1);
+                sumqx += w * xval[i] * q;
+                sumq2 += w * q * q;
+            }
+            if (sumq2 > 0.f) scale = sumqx / sumq2;
+        }
+        if (scale < 0.f) {
+            scale = -scale;
+            for (int k = 0; k < BS8; ++k) block_signs[k] = (uint8_t) ~block_signs[k];
+        }
+        for (int k = 0; k < BS4; ++k) {
+            uint16_t u = 0;
+            for (int i = 0; i < 4; ++i) u |= (uint16_t) (((uint16_t) L[4 * k + i]) << (3 * i));
+            const int gi = kmap[u];
+            y.qs[ib * BS4 + k] = (uint8_t) (gi & 255);
+            y.qh[(ib * BS4 + k) / 8] |= (uint8_t) ((gi >> 8) << ((ib * BS4 + k) % 8));
+        }
+        for (int k = 0; k < BS8; ++k) y.signs[ib * BS8 + k] = block_signs[k];
+        scales[ib] = scale;
+        if (scale > max_scale) max_scale = scale;
+    }
+
+    if (max_scale == 0.f) {
+        memcpy(&dst[idx], &y, sizeof(y));
+        return;
+    }
+
+    const float d  = max_scale / 31.f;
+    y.d = qa_f32_to_f16(d * 1.033f);
+    const float id = 1.f / d;
+    for (int ib = 0; ib < QK_K / BS; ib += 2) {
+        int l1 = qa_nearest_int(0.5f * (id * scales[ib + 0] - 1.f));
+        l1 = max(0, min(15, l1));
+        int l2 = qa_nearest_int(0.5f * (id * scales[ib + 1] - 1.f));
+        l2 = max(0, min(15, l2));
+        y.scales[ib / 2] = (uint8_t) (l1 | (l2 << 4));
+    }
+    memcpy(&dst[idx], &y, sizeof(y));
+}
+
+// Per-GPU lazy device cache for IQ1/IQ2/IQ3 tables (6 slots x up to 16 GPUs, ~1-2 MiB per active slot)
+std::mutex       g_dev_iq_mu;
+qa_iq_dev_tables g_dev_iq_cache[16][6];
+
+int qa_iq_table_slot(int target_type) {
+    switch (target_type) {
+        case GGML_TYPE_IQ2_XXS: return 0;
+        case GGML_TYPE_IQ2_XS:  return 1;
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:   return 2;
+        case GGML_TYPE_IQ2_S:   return 3;
+        case GGML_TYPE_IQ3_XXS: return 4;
+        case GGML_TYPE_IQ3_S:   return 5;
+        default:                return -1;
+    }
+}
+
+bool qa_ensure_dev_iq_tables(int dev_id, int target_type, qa_iq_dev_tables & out) {
+    const int slot = qa_iq_table_slot(target_type);
+    if (slot < 0) {
+        out = {};
+        return true;
+    }
+    if (dev_id < 0 || dev_id >= 16) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_dev_iq_mu);
+    if (g_dev_iq_cache[dev_id][slot].d_grid != nullptr) {
+        out = g_dev_iq_cache[dev_id][slot];
+        return true;
+    }
+    if (cudaSetDevice(dev_id) != cudaSuccess) {
+        return false;
+    }
+
+    void     * d_grid = nullptr;
+    int32_t  * d_map  = nullptr;
+    uint16_t * d_nb   = nullptr;
+
+    if (slot <= 3) {
+        const qa_iq2_host_tables * ht = qa_get_iq2_host_tables(target_type);
+        if (!ht) return false;
+        if (cudaMalloc(&d_grid, ht->grid.size() * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&d_map,  ht->map.size()  * sizeof(int32_t))  != cudaSuccess ||
+            cudaMalloc(&d_nb,   ht->neighbours.size() * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMemcpy(d_grid, ht->grid.data(), ht->grid.size() * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_map,  ht->map.data(),  ht->map.size()  * sizeof(int32_t),  cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_nb,   ht->neighbours.data(), ht->neighbours.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (d_grid) cudaFree(d_grid);
+            if (d_map)  cudaFree(d_map);
+            if (d_nb)   cudaFree(d_nb);
+            return false;
+        }
+    } else {
+        const qa_iq3_host_tables * ht = qa_get_iq3_host_tables(target_type);
+        if (!ht) return false;
+        if (cudaMalloc(&d_grid, ht->grid.size() * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_map,  ht->map.size()  * sizeof(int32_t))  != cudaSuccess ||
+            cudaMalloc(&d_nb,   ht->neighbours.size() * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMemcpy(d_grid, ht->grid.data(), ht->grid.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_map,  ht->map.data(),  ht->map.size()  * sizeof(int32_t),  cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_nb,   ht->neighbours.data(), ht->neighbours.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (d_grid) cudaFree(d_grid);
+            if (d_map)  cudaFree(d_map);
+            if (d_nb)   cudaFree(d_nb);
+            return false;
+        }
+    }
+
+    g_dev_iq_cache[dev_id][slot] = { d_grid, d_map, d_nb };
+    out = g_dev_iq_cache[dev_id][slot];
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,17 +2812,18 @@ __global__ void qa_kernel_iq4_nl(
 
 template <int SrcFmt>
 cudaError_t qa_launch_quant_kernel_fmt(
-    int             target_type,
-    const void    * d_src,
-    const uint8_t * d_scales,
-    void          * d_dst,
-    const float   * d_imat,
-    int64_t         nr,
-    int64_t         n_per_row,
-    int64_t         global_row0,
-    int64_t         rows_per_expert,
-    int64_t         imatrix_n_experts,
-    cudaStream_t    stream) {
+    int                     target_type,
+    const void            * d_src,
+    const uint8_t         * d_scales,
+    void                  * d_dst,
+    const float           * d_imat,
+    const qa_iq_dev_tables & iq_tbl,
+    int64_t                 nr,
+    int64_t                 n_per_row,
+    int64_t                 global_row0,
+    int64_t                 rows_per_expert,
+    int64_t                 imatrix_n_experts,
+    cudaStream_t            stream) {
     constexpr int kBlockSize = 64;
     auto launch_blocks = [&](int64_t total_blocks) -> dim3 {
         return dim3((unsigned int) ((total_blocks + kBlockSize - 1) / kBlockSize));
@@ -1380,6 +2885,62 @@ cudaError_t qa_launch_quant_kernel_fmt(
                 nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
             break;
         }
+        case GGML_TYPE_IQ2_XXS: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq2_xxs<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq2_xxs *>(d_dst), d_imat,
+                static_cast<const uint64_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
+        case GGML_TYPE_IQ2_XS: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq2_xs<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq2_xs *>(d_dst), d_imat,
+                static_cast<const uint64_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
+        case GGML_TYPE_IQ2_S: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq2_s<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq2_s *>(d_dst), d_imat,
+                static_cast<const uint64_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
+        case GGML_TYPE_IQ1_S: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq1_s<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq1_s *>(d_dst), d_imat,
+                static_cast<const uint64_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
+        case GGML_TYPE_IQ1_M: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq1_m<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq1_m *>(d_dst), d_imat,
+                static_cast<const uint64_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
+        case GGML_TYPE_IQ3_XXS: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq3_xxs<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq3_xxs *>(d_dst), d_imat,
+                static_cast<const uint32_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
+        case GGML_TYPE_IQ3_S: {
+            const int64_t total = nr * (n_per_row / QK_K);
+            qa_kernel_iq3_s<SrcFmt><<<launch_blocks(total), kBlockSize, 0, stream>>>(
+                d_src, d_scales, static_cast<block_iq3_s *>(d_dst), d_imat,
+                static_cast<const uint32_t *>(iq_tbl.d_grid), iq_tbl.d_map, iq_tbl.d_neighbours,
+                nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts);
+            break;
+        }
         default:
             return cudaErrorInvalidValue;
     }
@@ -1387,31 +2948,32 @@ cudaError_t qa_launch_quant_kernel_fmt(
 }
 
 cudaError_t qa_launch_quant_kernel(
-    int             target_type,
-    int             src_fmt,
-    const void    * d_src,
-    const uint8_t * d_scales,
-    void          * d_dst,
-    const float   * d_imat,
-    int64_t         nr,
-    int64_t         n_per_row,
-    int64_t         global_row0,
-    int64_t         rows_per_expert,
-    int64_t         imatrix_n_experts,
-    cudaStream_t    stream) {
+    int                     target_type,
+    int                     src_fmt,
+    const void            * d_src,
+    const uint8_t         * d_scales,
+    void                  * d_dst,
+    const float           * d_imat,
+    const qa_iq_dev_tables & iq_tbl,
+    int64_t                 nr,
+    int64_t                 n_per_row,
+    int64_t                 global_row0,
+    int64_t                 rows_per_expert,
+    int64_t                 imatrix_n_experts,
+    cudaStream_t            stream) {
     switch (src_fmt) {
         case QA_CUDA_SRC_F32:
             return qa_launch_quant_kernel_fmt<QA_CUDA_SRC_F32>(
-                target_type, d_src, d_scales, d_dst, d_imat, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
+                target_type, d_src, d_scales, d_dst, d_imat, iq_tbl, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
         case QA_CUDA_SRC_BF16:
             return qa_launch_quant_kernel_fmt<QA_CUDA_SRC_BF16>(
-                target_type, d_src, d_scales, d_dst, d_imat, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
+                target_type, d_src, d_scales, d_dst, d_imat, iq_tbl, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
         case QA_CUDA_SRC_F16:
             return qa_launch_quant_kernel_fmt<QA_CUDA_SRC_F16>(
-                target_type, d_src, d_scales, d_dst, d_imat, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
+                target_type, d_src, d_scales, d_dst, d_imat, iq_tbl, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
         case QA_CUDA_SRC_MXFP8:
             return qa_launch_quant_kernel_fmt<QA_CUDA_SRC_MXFP8>(
-                target_type, d_src, d_scales, d_dst, d_imat, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
+                target_type, d_src, d_scales, d_dst, d_imat, iq_tbl, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
         default:
             return cudaErrorInvalidValue;
     }
@@ -1487,6 +3049,11 @@ bool qa_run_gpu_shard(
     if (row_count <= 0) return true;
     if (cudaSetDevice(w.dev_id) != cudaSuccess) return false;
     (void) cudaDeviceSetCacheConfig(cudaFuncCachePreferL1);
+
+    qa_iq_dev_tables iq_tbl{};
+    if (!qa_ensure_dev_iq_tables(w.dev_id, target_type, iq_tbl)) {
+        return false;
+    }
 
     const size_t src_rb   = qa_src_row_bytes(src_fmt, n_per_row);
     const size_t scale_rb = qa_scale_row_bytes(src_fmt, n_per_row);
@@ -1565,7 +3132,7 @@ bool qa_run_gpu_shard(
                 return false;
             }
         }
-        if (qa_launch_quant_kernel(target_type, src_fmt, d_src[slot], d_scales[slot], d_dst[slot], d_imat,
+        if (qa_launch_quant_kernel(target_type, src_fmt, d_src[slot], d_scales[slot], d_dst[slot], d_imat, iq_tbl,
                                    nr, n_per_row, g_row, rows_per_expert, imatrix_n_experts, st) != cudaSuccess) {
             cleanup();
             return false;
@@ -1613,6 +3180,13 @@ int qa_cuda_quant_supports_type(int ggml_type_id) {
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
             return 1;
         default:
             return 0;
