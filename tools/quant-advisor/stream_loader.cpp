@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -226,7 +227,8 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                                       int n_threads,
                                       const std::string & prefetch_next,
                                       std::vector<uint8_t> * scratch_data,
-                                      std::vector<uint8_t> * scratch_scales) {
+                                      std::vector<uint8_t> * scratch_scales,
+                                      quant_advisor_materialize_stats * stats) {
     const int64_t n_per_row       = ne[0];
     const int64_t rows_per_expert = std::max<int64_t>(1, ne[1]);
     const int64_t n_experts       = std::max<int64_t>(1, ne[2] * ne[3]);
@@ -312,11 +314,20 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
         std::vector<uint8_t> & nat_data   = scratch_data   ? *scratch_data   : local_nat_data;
         std::vector<uint8_t> & nat_scales = scratch_scales ? *scratch_scales : local_nat_scales;
         bool used_cuda = true;
+        bool saw_native_fast = false;
         for (int64_t r0 = 0; r0 < n_rows; r0 += cuda_slice) {
             const int64_t nr = std::min(cuda_slice, n_rows - r0);
             int src_fmt = QA_CUDA_SRC_F32;
+            const auto t_r0 = std::chrono::steady_clock::now();
             if (!src.read_rows_native(name, r0, nr, src_fmt, nat_data, nat_scales, err)) {
                 return false;
+            }
+            const auto t_r1 = std::chrono::steady_clock::now();
+            if (stats) {
+                stats->read_ipc_sec += std::chrono::duration<double>(t_r1 - t_r0).count();
+            }
+            if (src_fmt != QA_CUDA_SRC_F32) {
+                saw_native_fast = true;
             }
             if (r0 == 0 && !prefetch_next.empty()) {
                 src.prefetch(prefetch_next);
@@ -325,6 +336,7 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
             const float * im_sub = imat_ptr ? (imat_ptr + exp0 * n_per_row) : nullptr;
             const int64_t im_exp = imat_ptr ? std::max<int64_t>(1, n_experts - exp0) : 0;
             uint8_t * dst_slice  = out_bytes.data() + (size_t) r0 * row_bytes;
+            const auto t_q0 = std::chrono::steady_clock::now();
             const int rc = qa_cuda_quantize_rows(
                 (int) target_type,
                 src_fmt,
@@ -337,14 +349,27 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                 im_sub,
                 im_exp,
                 256);
+            const auto t_q1 = std::chrono::steady_clock::now();
+            if (stats) {
+                stats->quant_sec += std::chrono::duration<double>(t_q1 - t_q0).count();
+            }
             if (rc != 0) {
                 used_cuda = false;
                 break;
             }
         }
         if (used_cuda) {
+            if (stats) {
+                if (saw_native_fast) { stats->n_native_fast++; } else { stats->n_f32_fallback++; }
+                stats->n_cuda_quant++;
+            }
             return true;
         }
+    }
+
+    if (stats) {
+        stats->n_f32_fallback++;
+        stats->n_cpu_fallback++;
     }
 
     // Fallback: multi-threaded CPU ggml_quantize_chunk
@@ -548,14 +573,30 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         gpus.size(),
         (double) avail_ram / (1024.0 * 1024.0 * 1024.0));
 
-    // Helper: pick buffer type with room for `need_bytes` (prefers GPU VRAM, overflows to CPU RAM)
+    // Reserve extra compute-buffer headroom on GPU 0 (CUDA0 hosts packed prompt/long_ctx compute buffers)
+    // whenever total VRAM has spare room above total_bytes.
+    if (tier == QUANT_ADVISOR_TIER_FULL_VRAM && gpus.size() > 1 && total_avail_vram > total_bytes) {
+        const size_t spare = total_avail_vram - total_bytes;
+        const size_t extra_gpu0 = std::min<size_t>(spare / 2, 18ull * 1024 * 1024 * 1024);
+        if (gpus[0].avail > extra_gpu0) {
+            gpus[0].avail -= extra_gpu0;
+        }
+    }
+
+    // Helper: pick GPU with the MOST remaining VRAM (balanced placement across GPUs so GPU 0 never
+    // gets packed to 96% while the last GPU sits half-empty), overflowing to CPU RAM if full.
     auto pick_buft = [&](size_t need_bytes, bool prefer_gpu) -> ggml_backend_buffer_type_t {
         if (prefer_gpu) {
-            for (auto & g : gpus) {
-                if (g.avail >= need_bytes) {
-                    g.avail -= need_bytes;
-                    return g.buft;
+            int best = -1;
+            for (int gi = 0; gi < (int) gpus.size(); ++gi) {
+                if (gpus[(size_t) gi].avail >= need_bytes &&
+                    (best < 0 || gpus[(size_t) gi].avail > gpus[(size_t) best].avail)) {
+                    best = gi;
                 }
+            }
+            if (best >= 0) {
+                gpus[(size_t) best].avail -= need_bytes;
+                return gpus[(size_t) best].buft;
             }
         }
         return ggml_backend_cpu_buffer_type();
@@ -565,6 +606,9 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     std::vector<uint8_t> load_out_scratch;
     std::vector<uint8_t> load_nat_data_scratch;
     std::vector<uint8_t> load_nat_scales_scratch;
+    quant_advisor_materialize_stats load_stats;
+    double load_h2d_sec = 0.0;
+    const auto t_load_start = std::chrono::steady_clock::now();
 
     // Helper: allocate standalone buffer for a single persistent tensor and populate it from source
     auto alloc_and_fill_tensor = [&](const t_info & ti, ggml_backend_buffer_type_t buft, const std::string & prefetch_next = "") -> bool {
@@ -588,10 +632,12 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
 
         if (!quant_advisor_materialize_tensor(*src_ref, imat_ref, ti.name, ti.t->ne, ti.t->type,
                                               load_out_scratch, err, n_threads, prefetch_next,
-                                              &load_nat_data_scratch, &load_nat_scales_scratch)) {
+                                              &load_nat_data_scratch, &load_nat_scales_scratch, &load_stats)) {
             return false;
         }
+        const auto t_h0 = std::chrono::steady_clock::now();
         ggml_backend_tensor_set(ti.t, load_out_scratch.data(), 0, load_out_scratch.size());
+        load_h2d_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_h0).count();
         return true;
     };
 
@@ -740,6 +786,9 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     }
 
     if (tier != QUANT_ADVISOR_TIER_RING_STREAM) {
+        const auto t_moe_start = std::chrono::steady_clock::now();
+        size_t moe_bytes_filled = 0;
+        const size_t moe_total_bytes = total_bytes > fixed_bytes ? (total_bytes - fixed_bytes) : 0;
         for (size_t i = 0; i < moe_order.size(); ++i) {
             const auto & ti = *moe_order[i];
             const std::string next_name = (i + 1 < moe_order.size()) ? moe_order[i + 1]->name : std::string{};
@@ -749,13 +798,28 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
             }
             ++n_filled;
             bytes_filled += ti.nbytes;
+            moe_bytes_filled += ti.nbytes;
             if (((i + 1) % 15) == 0 || n_filled == n_to_fill) {
-                LOG_INF("%s: populated %zu/%zu tensors in memory (%.2f / %.2f GiB)\n",
+                const double moe_el = std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_moe_start).count());
+                const double gib_s  = ((double) moe_bytes_filled / (1024.0 * 1024.0 * 1024.0)) / moe_el;
+                const double rem_s  = moe_bytes_filled > 0 ? moe_el * (double) (moe_total_bytes - std::min(moe_bytes_filled, moe_total_bytes)) / (double) moe_bytes_filled : 0.0;
+                LOG_INF("%s: populated %zu/%zu tensors (%.2f / %.2f GiB | %.2f GiB/s | ETA %.0fs | read=%.1fs quant=%.1fs h2d=%.1fs | native=%zu f32=%zu cuda=%zu cpu=%zu)\n",
                     __func__, n_filled, n_to_fill,
                     (double) bytes_filled / (1024.0 * 1024.0 * 1024.0),
-                    (double) total_bytes / (1024.0 * 1024.0 * 1024.0));
+                    (double) total_bytes / (1024.0 * 1024.0 * 1024.0),
+                    gib_s, rem_s,
+                    load_stats.read_ipc_sec, load_stats.quant_sec, load_h2d_sec,
+                    load_stats.n_native_fast, load_stats.n_f32_fallback,
+                    load_stats.n_cuda_quant, load_stats.n_cpu_fallback);
             }
         }
+        const double total_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load_start).count();
+        LOG_INF("%s: full load complete in %.1fs (%.2f GiB/s overall | read=%.1fs quant=%.1fs h2d=%.1fs | native=%zu f32=%zu cuda=%zu cpu=%zu)\n",
+            __func__, total_el,
+            ((double) bytes_filled / (1024.0 * 1024.0 * 1024.0)) / std::max(1e-3, total_el),
+            load_stats.read_ipc_sec, load_stats.quant_sec, load_h2d_sec,
+            load_stats.n_native_fast, load_stats.n_f32_fallback,
+            load_stats.n_cuda_quant, load_stats.n_cpu_fallback);
     } else {
         // Size host-RAM pin cache using remaining free host RAM (leaving extra 8 GiB breathing room)
         const size_t cur_free_ram = llama_get_memory_available();

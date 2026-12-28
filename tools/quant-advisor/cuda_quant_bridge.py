@@ -281,11 +281,15 @@ def _match_fp8_block128_mul(node: Any) -> tuple[DataRangeRef, DataRangeRef, int,
         return None
     s_elem_b = 4 if sdt == "f32" else 2
 
-    # Accept 2D (sr, sc) or ModelOpt 4D (sr, 1, sc, 1)
+    # Accept 2D (sr, sc), ModelOpt 4D (sr, 1, sc, 1), 1D per-row (rows,) or scalar (1,)/()
     if len(s_shape) == 4 and s_shape[1] == 1 and s_shape[3] == 1:
         sr, sc = s_shape[0], s_shape[2]
     elif len(s_shape) == 2:
         sr, sc = s_shape
+    elif len(s_shape) == 1 and s_shape[0] in (1, rows):
+        sr, sc = s_shape[0], 1
+    elif len(s_shape) == 0:
+        sr, sc = 1, 1
     else:
         return None
     if sr <= 0 or sc <= 0 or s_ref.size != sr * sc * s_elem_b:
@@ -300,6 +304,85 @@ def _match_fp8_block128_mul(node: Any) -> tuple[DataRangeRef, DataRangeRef, int,
     if (rows + block_r - 1) // block_r != sr:
         return None
     return (w_ref, s_ref, rows, cols, sdt, sc, block_r)
+
+
+def _match_fp8_block128_mul_3d(node: Any) -> NativeSource | None:
+    """Match pre-stacked 3D FP8 tensors (e.g. Mistral-Small-4-119B-2602 where merge_expert=False):
+    weight (E, R, C) fp8_e4m3fn * scale (E, sr, sc) | (E, 1, 1) | (E,) | (1,) | () f32/bf16/f16."""
+    import gguf
+
+    if not isinstance(node, gguf.LazyBase):
+        return None
+    if "__mul__" not in _func_name(node):
+        return None
+    if not isinstance(node._args, (tuple, list)) or len(node._args) != 2:
+        return None
+
+    lhs_inner = _peel_to_float(node._args[0])
+    w_info = _peel_from_local_tensor(lhs_inner)
+    if w_info is None:
+        return None
+    w_ref, w_shape, w_dtype = w_info
+    if _norm_dtype(w_dtype) != "fp8_e4m3" or len(w_shape) != 3:
+        return None
+    n_exp, rows, cols = w_shape
+    if n_exp <= 0 or rows <= 0 or cols <= 0 or w_ref.size != n_exp * rows * cols:
+        return None
+
+    leaves: list[tuple[DataRangeRef, tuple[int, ...], Any]] = []
+    ops: set[str] = set()
+    if not _collect_local_tensors_and_ops(node._args[1], leaves, ops):
+        return None
+    if len(leaves) != 1 or "exp2" in ops:
+        return None
+    s_ref, s_shape, s_dtype = leaves[0]
+    sdt = _norm_dtype(s_dtype)
+    if sdt not in ("f32", "bf16", "f16"):
+        return None
+    s_elem_b = 4 if sdt == "f32" else 2
+
+    per_tensor_scalar = False
+    if len(s_shape) == 3 and s_shape[0] == n_exp:
+        sr, sc = s_shape[1], s_shape[2]
+    elif len(s_shape) == 1 and s_shape[0] == n_exp:
+        sr, sc = 1, 1
+    elif (len(s_shape) == 1 and s_shape[0] == 1) or len(s_shape) == 0:
+        sr, sc = 1, 1
+        per_tensor_scalar = True
+    else:
+        return None
+
+    expected_s_bytes = (1 if per_tensor_scalar else n_exp) * sr * sc * s_elem_b
+    if sr <= 0 or sc <= 0 or s_ref.size != expected_s_bytes:
+        return None
+
+    n_sc128 = (cols + 127) // 128
+    if sc != n_sc128 and sc != 1:
+        return None
+    if sr > rows:
+        return None
+    block_r = (rows + sr - 1) // sr
+    if (rows + block_r - 1) // block_r != sr:
+        return None
+
+    exp_w_bytes = rows * cols
+    exp_s_bytes = sr * sc * s_elem_b
+    w_refs = [DataRangeRef(w_ref.filename, w_ref.offset + e * exp_w_bytes, exp_w_bytes) for e in range(n_exp)]
+    if per_tensor_scalar:
+        s_refs = [DataRangeRef(s_ref.filename, s_ref.offset, exp_s_bytes) for _ in range(n_exp)]
+    else:
+        s_refs = [DataRangeRef(s_ref.filename, s_ref.offset + e * exp_s_bytes, exp_s_bytes) for e in range(n_exp)]
+    return NativeSource(
+        fmt=QA_CUDA_SRC_FP8_BLOCK128,
+        shape=(n_exp, rows, cols),
+        rows_per_item=rows,
+        ne0=cols,
+        weight_refs=w_refs,
+        scale_refs=s_refs,
+        scale_dtype=sdt,
+        scale_cols=sc,
+        scale_block_r=block_r,
+    )
 
 
 def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> NativeSource | None:
@@ -422,6 +505,11 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
                 scale_cols=sc,
                 scale_block_r=br,
             )
+
+    # Case 2b: Pre-stacked 3D FP8 tensor (e.g. Mistral-Small-4-119B-2602)
+    ns3 = _match_fp8_block128_mul_3d(node)
+    if ns3 is not None and tuple(expected_shape) == tuple(ns3.shape):
+        return ns3
 
     # Case 3: Direct unmodified BF16 / F16 leaf tensor
     inner = _peel_to_float(node)

@@ -7,6 +7,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1178,6 +1179,19 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     }
 
     size_t window_budget = 0;
+    // Count total pending probes for live ETA reporting
+    size_t total_pending_probes = 0;
+    for (const auto & g : inv.groups) {
+        if (g.pinned) { continue; }
+        for (const ggml_type q : ladder) {
+            if (const auto * ex = anchor->find(g.id, q); !ex || !ex->kld_probed) {
+                ++total_pending_probes;
+            }
+        }
+    }
+    size_t probes_done = 0;
+    const auto t_prof_start = std::chrono::steady_clock::now();
+
     if (use_window_bg) {
         // Compute window memory budget (auto-collapses 100% into VRAM when working anchor is on GPU and VRAM has room!)
         if (opts.window_mem_gib > 0.0) {
@@ -1341,6 +1355,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                     if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
                         continue;
                     }
+                    const auto t_p0 = std::chrono::steady_clock::now();
                     quant_advisor_metrics cand_m;
                     if (q == window_bg_type) {
                         cand_m = win_base_m;
@@ -1359,6 +1374,12 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                             return false;
                         }
                     }
+                    const double p_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
+                    ++probes_done;
+                    const double el_p = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prof_start).count();
+                    const double eta_m = probes_done > 0
+                        ? (el_p * (double) (total_pending_probes > probes_done ? total_pending_probes - probes_done : 0) / (double) probes_done) / 60.0
+                        : 0.0;
 
                     quant_advisor_probe_entry pe;
                     if (const auto * existing = anchor->find(g.id, q)) {
@@ -1372,11 +1393,11 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                     pe.delta      = subtract_metrics(cand_m, m_anchor_in_win);
                     anchor->upsert(pe);
 
-                    LOG_INF("%s: [W%zu %s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB)\n",
+                    LOG_INF("%s: [W%zu %s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB | %.1fs | %zu/%zu ETA %.1fm)\n",
                         __func__, wi + 1, g.id.c_str(), ggml_type_name(q),
                         pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
                         pe.delta.overall.top1_drop, pe.delta.overall.delta_ppl,
-                        pe.bytes / (1024 * 1024));
+                        pe.bytes / (1024 * 1024), p_sec, probes_done, total_pending_probes, eta_m);
                     if (!opts.sensitivity_path.empty()) {
                         std::string save_err;
                         out.save(opts.sensitivity_path, save_err);
@@ -1446,6 +1467,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 if (ov.empty()) {
                     continue;
                 }
+                const auto t_p0 = std::chrono::steady_clock::now();
                 quant_advisor_metrics cand_m;
                 if (!any_loaded || all_match_cur) {
                     cand_m = anchor->base_metrics;
@@ -1455,6 +1477,12 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                         return false;
                     }
                 }
+                const double p_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
+                ++probes_done;
+                const double el_p = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prof_start).count();
+                const double eta_m = probes_done > 0
+                    ? (el_p * (double) (total_pending_probes > probes_done ? total_pending_probes - probes_done : 0) / (double) probes_done) / 60.0
+                    : 0.0;
                 quant_advisor_probe_entry pe;
                 if (const auto * existing = anchor->find(g.id, q)) {
                     pe = *existing;
@@ -1467,11 +1495,11 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 pe.delta      = subtract_metrics(cand_m, anchor->base_metrics);
                 anchor->upsert(pe);
 
-                LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB)%s\n",
+                LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB | %.1fs | %zu/%zu ETA %.1fm)%s\n",
                     __func__, g.id.c_str(), ggml_type_name(q),
                     pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
                     pe.delta.overall.top1_drop, pe.delta.overall.delta_ppl,
-                    pe.bytes / (1024 * 1024),
+                    pe.bytes / (1024 * 1024), p_sec, probes_done, total_pending_probes, eta_m,
                     (!any_loaded ? " [unused-in-decode]" : (all_match_cur ? " [matches-anchor]" : "")));
                 if (!opts.sensitivity_path.empty()) {
                     std::string save_err;
@@ -1738,28 +1766,44 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
     const llama_vocab * vocab = llama_model_get_vocab(stream.model);
     const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
 
-    // Helper: create context with packed chunks + flash attention + stream/imatrix callback
-    auto make_ctx = [&](int32_t seq_ctx, int pack, quant_advisor_imatrix_collector * col) -> llama_context * {
+    // Helper: create context with packed chunks + flash attention + stream/imatrix callback.
+    // Caps n_batch on long-context runs (>=4096) and auto-halves pack down to 1 on VRAM OOM!
+    auto make_ctx = [&](int32_t seq_ctx, int requested_pack, quant_advisor_imatrix_collector * col, int & actual_pack_out) -> llama_context * {
         stream.imatrix_collector = col;
-        llama_context_params cp  = llama_context_default_params();
-        const int p              = std::max(1, pack);
-        cp.n_ctx                 = (uint32_t) (seq_ctx * p);
-        cp.n_batch               = (uint32_t) (seq_ctx * p);
-        cp.n_ubatch              = cp.n_batch;
-        cp.n_seq_max             = (uint32_t) p;
-        cp.n_outputs_max         = 0;
-        cp.n_outputs_max_per_seq = 0;
-        cp.n_threads             = nt;
-        cp.n_threads_batch       = nt;
-        cp.op_offload            = opts.op_offload;
-        cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cp.type_k                = GGML_TYPE_F16;
-        cp.type_v                = GGML_TYPE_F16;
-        stream.attach_eval_callback(cp);
-        return llama_init_from_model(stream.model, cp);
+        int p = std::max(1, requested_pack);
+        while (p >= 1) {
+            llama_context_params cp  = llama_context_default_params();
+            cp.n_ctx                 = (uint32_t) (seq_ctx * p);
+            const uint32_t max_b     = (seq_ctx >= 4096) ? 4096u : (uint32_t) (seq_ctx * p);
+            cp.n_batch               = std::min<uint32_t>((uint32_t) (seq_ctx * p), max_b);
+            cp.n_ubatch              = cp.n_batch;
+            cp.n_seq_max             = (uint32_t) p;
+            cp.n_outputs_max         = 0;
+            cp.n_outputs_max_per_seq = 0;
+            cp.n_threads             = nt;
+            cp.n_threads_batch       = nt;
+            cp.op_offload            = opts.op_offload;
+            cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.type_k                = GGML_TYPE_F16;
+            cp.type_v                = GGML_TYPE_F16;
+            stream.attach_eval_callback(cp);
+            llama_context * lctx = llama_init_from_model(stream.model, cp);
+            if (lctx) {
+                actual_pack_out = p;
+                return lctx;
+            }
+            if (p == 1) {
+                break;
+            }
+            LOG_WRN("%s: context init failed at seq_ctx=%d pack=%d; retrying with pack=%d\n",
+                __func__, seq_ctx, p, p / 2);
+            p /= 2;
+        }
+        actual_pack_out = 0;
+        return nullptr;
     };
 
-    // Helper: run packed imatrix collection on one text file
+    // Helper: run packed imatrix collection on one text file (with per-batch progress & timing)
     auto collect_one_imatrix = [&](const std::string & label,
                                    const std::string & text_path,
                                    const std::string & out_imat_path,
@@ -1778,7 +1822,8 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
         collector.chunk_size    = seq_ctx;
         collector.n_layer_nextn = (int32_t) inv.n_layer_nextn;
 
-        llama_context * lctx = make_ctx(seq_ctx, pack, &collector);
+        int eff_pack = 1;
+        llama_context * lctx = make_ctx(seq_ctx, pack, &collector, eff_pack);
         if (!lctx) {
             err = "baseline: failed creating context for imatrix '" + label + "'";
             return false;
@@ -1791,12 +1836,16 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
             err = "baseline: imatrix corpus '" + label + "' has too few tokens (" + std::to_string(toks.size()) + ") for ctx=" + std::to_string(seq_ctx);
             return false;
         }
-        const int active_p = std::min(std::max(1, pack), (int) use_chunks);
-        LOG_INF("%s: collecting %s imatrix '%s' (%d chunks x %d tokens, pack=%d)\n",
-            __func__, type_name.c_str(), label.c_str(), use_chunks, seq_ctx, active_p);
+        const int active_p = std::min(std::max(1, eff_pack), (int) use_chunks);
+        const int n_batches = (use_chunks + active_p - 1) / active_p;
+        LOG_INF("%s: collecting %s imatrix '%s' (%d chunks x %d tokens, pack=%d, %d batch(es))\n",
+            __func__, type_name.c_str(), label.c_str(), use_chunks, seq_ctx, active_p, n_batches);
 
+        const auto t_im0 = std::chrono::steady_clock::now();
         llama_batch batch = llama_batch_init(seq_ctx * active_p, 0, 1);
+        int b_idx = 0;
         for (int32_t c0 = 0; c0 < use_chunks; c0 += active_p) {
+            const auto t_b0 = std::chrono::steady_clock::now();
             const int B = std::min(active_p, (int) (use_chunks - c0));
             llama_memory_clear(llama_get_memory(lctx), true);
             batch.n_tokens = 0;
@@ -1822,6 +1871,14 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
                 err = !stream.stream_error.empty() ? stream.stream_error : ("llama_decode failed during imatrix '" + label + "'");
                 return false;
             }
+            ++b_idx;
+            const double b_sec  = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_b0).count();
+            const double el_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_im0).count();
+            const double eta_s  = el_sec * (double) (n_batches - b_idx) / (double) std::max(1, b_idx);
+            LOG_INF("%s: [imatrix %-10s] batch %d/%d (%d/%d chunks) done in %.1fs (elapsed=%.1fs, ETA=%.0fs | gpu_ops=%zu cpu_ops=%zu accum=%.1fs)\n",
+                __func__, label.c_str(), b_idx, n_batches, std::min(use_chunks, c0 + B), use_chunks,
+                b_sec, el_sec, eta_s,
+                collector.n_gpu_ops, collector.n_cpu_ops, collector.accum_sec);
         }
         llama_batch_free(batch);
         llama_free(lctx);
@@ -1861,7 +1918,8 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
             LOG_INF("%s: reusing existing ref logits %s\n", __func__, out_bin_path.c_str());
             return true;
         }
-        llama_context * lctx = make_ctx(seq_ctx, pack, nullptr);
+        int eff_pack = 1;
+        llama_context * lctx = make_ctx(seq_ctx, pack, nullptr, eff_pack);
         if (!lctx) {
             err = "baseline: failed creating context for ref logits " + out_bin_path;
             return false;
@@ -1901,7 +1959,8 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
             ref_list.push_back(std::move(rc));
         }
 
-        const int active_p = std::min(std::max(1, pack), (int) jobs.size());
+        const int active_p = std::min(std::max(1, eff_pack), (int) jobs.size());
+        const auto t_ref0 = std::chrono::steady_clock::now();
         LOG_INF("%s: capturing %s ref logits -> %s (%zu total chunks x %d tokens, pack=%d)\n",
             __func__, type_name.c_str(), out_bin_path.c_str(), jobs.size(), seq_ctx, active_p);
 
@@ -1958,6 +2017,8 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
         }
         llama_batch_free(batch);
         llama_free(lctx);
+        const double ref_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ref0).count();
+        LOG_INF("%s: captured ref logits %s in %.1fs\n", __func__, out_bin_path.c_str(), ref_sec);
         return quant_advisor_save_ref_logits(ref_list, out_bin_path, err);
     };
 

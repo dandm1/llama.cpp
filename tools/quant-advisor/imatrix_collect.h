@@ -26,6 +26,11 @@ public:
     int32_t chunk_size     = 512;
     int32_t n_layer_nextn  = 0;
 
+    // Telemetry counters (reset on reset())
+    size_t  n_gpu_ops      = 0;
+    size_t  n_cpu_ops      = 0;
+    double  accum_sec      = 0.0;
+
     void reset();
 
     // ggml_backend_sched_eval_callback compatible entry point

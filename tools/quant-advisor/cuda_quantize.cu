@@ -3067,6 +3067,14 @@ struct qa_gpu_scratch_pool {
     size_t       h_dst_cap   = 0;
     float      * d_imat      = nullptr;
     size_t       d_imat_cap  = 0;
+    // Pooled scratch for GPU-side imatrix activation reductions
+    float              * d_im_sq      = nullptr;
+    float              * d_im_act     = nullptr;
+    size_t               d_im_f32_cap = 0;
+    unsigned long long * d_im_cnt     = nullptr;
+    size_t               d_im_cnt_cap = 0;
+    int32_t            * d_im_ids     = nullptr;
+    size_t               d_im_ids_cap = 0;
     bool         pinned_ok   = true;
 };
 
@@ -3456,6 +3464,249 @@ int qa_cuda_quantize_rows(
 
     (void) cudaSetDevice(saved_dev);
     return all_ok.load() ? 0 : -3;
+}
+
+} // extern "C"
+
+namespace {
+
+__global__ void qa_imatrix_dense_kernel(
+    const float * __restrict__ src1,
+    int64_t                    ne0,
+    int64_t                    n_rows,
+    int64_t                    row_stride,
+    float       * __restrict__ out_sq,
+    float       * __restrict__ out_act) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= ne0) return;
+    const int64_t tiles = gridDim.y;
+    const int64_t rows_per = (n_rows + tiles - 1) / tiles;
+    const int64_t r0 = (int64_t) blockIdx.y * rows_per;
+    const int64_t r1 = (r0 + rows_per < n_rows) ? (r0 + rows_per) : n_rows;
+    float s_sq = 0.0f;
+    float s_ac = 0.0f;
+    for (int64_t r = r0; r < r1; ++r) {
+        const float v = src1[r * row_stride + col];
+        s_sq += v * v;
+        s_ac += v;
+    }
+    atomicAdd(&out_sq[col], s_sq);
+    atomicAdd(&out_act[col], s_ac);
+}
+
+__global__ void qa_imatrix_moe_kernel(
+    const float   * __restrict__ src1,
+    int64_t                      ne0,
+    int64_t                      ne1,
+    int64_t                      n_tokens,
+    int64_t                      nb1_floats,
+    int64_t                      nb2_floats,
+    const int32_t * __restrict__ ids,
+    int64_t                      n_ids,
+    int64_t                      ids_nb1_i32,
+    int64_t                      n_experts,
+    float         * __restrict__ out_sq,
+    float         * __restrict__ out_act,
+    unsigned long long * __restrict__ out_cnt) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= ne0) return;
+    for (int64_t row = (int64_t) blockIdx.y; row < n_tokens; row += (int64_t) gridDim.y) {
+        const int32_t * id_row = ids + row * ids_nb1_i32;
+        const float   * tok_base = src1 + row * nb2_floats + col;
+        for (int64_t idx = 0; idx < n_ids; ++idx) {
+            const int32_t ex = id_row[idx];
+            if (ex >= 0 && ex < n_experts) {
+                if (col == 0) {
+                    atomicAdd(&out_cnt[ex], 1ULL);
+                }
+                const int64_t i11 = (ne1 > 1) ? (idx % ne1) : 0;
+                const float v = tok_base[i11 * nb1_floats];
+                const int64_t out_off = (int64_t) ex * ne0 + col;
+                atomicAdd(&out_sq[out_off], v * v);
+                atomicAdd(&out_act[out_off], v);
+            }
+        }
+    }
+}
+
+bool qa_ensure_im_f32(qa_gpu_scratch_pool & pool, size_t need_floats) {
+    if (pool.d_im_f32_cap >= need_floats) return true;
+    if (pool.d_im_sq)  { cudaFree(pool.d_im_sq);  pool.d_im_sq  = nullptr; }
+    if (pool.d_im_act) { cudaFree(pool.d_im_act); pool.d_im_act = nullptr; }
+    pool.d_im_f32_cap = 0;
+    const size_t nbytes = need_floats * sizeof(float);
+    if (cudaMalloc(&pool.d_im_sq, nbytes) != cudaSuccess ||
+        cudaMalloc(&pool.d_im_act, nbytes) != cudaSuccess) {
+        if (pool.d_im_sq)  { cudaFree(pool.d_im_sq);  pool.d_im_sq  = nullptr; }
+        if (pool.d_im_act) { cudaFree(pool.d_im_act); pool.d_im_act = nullptr; }
+        return false;
+    }
+    pool.d_im_f32_cap = need_floats;
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
+int qa_cuda_imatrix_reduce_dense(
+    int           dev_id,
+    const float * d_src1,
+    int64_t       ne0,
+    int64_t       n_rows,
+    int64_t       row_stride_floats,
+    float       * h_sum_sq_out,
+    float       * h_sum_out) {
+    if (dev_id < 0 || dev_id >= QA_MAX_POOLED_GPUS || !d_src1 || !h_sum_sq_out || !h_sum_out || ne0 <= 0 || n_rows <= 0) {
+        return -1;
+    }
+    int saved_dev = 0;
+    (void) cudaGetDevice(&saved_dev);
+    if (cudaSetDevice(dev_id) != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -1;
+    }
+    // Ensure ggml backend stream writing d_src1 has completed before reading on our pool stream
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -1;
+    }
+
+    qa_gpu_scratch_pool & pool = g_qa_pools[dev_id];
+    std::lock_guard<std::mutex> lk(pool.mu);
+    if (!pool.streams[0]) {
+        if (cudaStreamCreateWithFlags(&pool.streams[0], cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaSetDevice(saved_dev);
+            return -1;
+        }
+    }
+    if (!qa_ensure_im_f32(pool, (size_t) ne0)) {
+        (void) cudaSetDevice(saved_dev);
+        return -2;
+    }
+
+    cudaStream_t st = pool.streams[0];
+    const size_t nbytes = (size_t) ne0 * sizeof(float);
+    if (cudaMemsetAsync(pool.d_im_sq,  0, nbytes, st) != cudaSuccess ||
+        cudaMemsetAsync(pool.d_im_act, 0, nbytes, st) != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -3;
+    }
+    const unsigned int bx = 256u;
+    const unsigned int gx = (unsigned int) ((ne0 + bx - 1) / bx);
+    const unsigned int gy = (unsigned int) std::max<int64_t>(1, std::min<int64_t>(32, (n_rows + 127) / 128));
+    qa_imatrix_dense_kernel<<<dim3(gx, gy), bx, 0, st>>>(d_src1, ne0, n_rows, row_stride_floats, pool.d_im_sq, pool.d_im_act);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(h_sum_sq_out, pool.d_im_sq,  nbytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(h_sum_out,    pool.d_im_act, nbytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -4;
+    }
+    (void) cudaSetDevice(saved_dev);
+    return 0;
+}
+
+int qa_cuda_imatrix_reduce_moe(
+    int             dev_id,
+    const float   * d_src1,
+    int64_t         ne0,
+    int64_t         ne1,
+    int64_t         n_tokens,
+    int64_t         nb1_floats,
+    int64_t         nb2_floats,
+    const int32_t * ids_ptr,
+    int             ids_on_device,
+    int64_t         n_ids,
+    int64_t         ids_nb1_i32,
+    int64_t         n_experts,
+    float         * h_sum_sq_out,
+    float         * h_sum_out,
+    int64_t       * h_counts_out) {
+    if (dev_id < 0 || dev_id >= QA_MAX_POOLED_GPUS || !d_src1 || !ids_ptr || !h_sum_sq_out || !h_sum_out || !h_counts_out ||
+        ne0 <= 0 || ne1 <= 0 || n_tokens <= 0 || n_ids <= 0 || n_experts <= 0) {
+        return -1;
+    }
+    int saved_dev = 0;
+    (void) cudaGetDevice(&saved_dev);
+    if (cudaSetDevice(dev_id) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -1;
+    }
+
+    qa_gpu_scratch_pool & pool = g_qa_pools[dev_id];
+    std::lock_guard<std::mutex> lk(pool.mu);
+    if (!pool.streams[0]) {
+        if (cudaStreamCreateWithFlags(&pool.streams[0], cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaSetDevice(saved_dev);
+            return -1;
+        }
+    }
+    const size_t total_f32 = (size_t) n_experts * (size_t) ne0;
+    if (!qa_ensure_im_f32(pool, total_f32)) {
+        (void) cudaSetDevice(saved_dev);
+        return -2;
+    }
+    if (pool.d_im_cnt_cap < (size_t) n_experts) {
+        if (pool.d_im_cnt) { cudaFree(pool.d_im_cnt); pool.d_im_cnt = nullptr; pool.d_im_cnt_cap = 0; }
+        if (cudaMalloc(&pool.d_im_cnt, (size_t) n_experts * sizeof(unsigned long long)) != cudaSuccess) {
+            (void) cudaSetDevice(saved_dev);
+            return -2;
+        }
+        pool.d_im_cnt_cap = (size_t) n_experts;
+    }
+
+    cudaStream_t st = pool.streams[0];
+    const int32_t * d_ids_use = ids_ptr;
+    int64_t eff_ids_nb1 = ids_nb1_i32;
+    if (!ids_on_device) {
+        const size_t need_ids = (size_t) n_tokens * (size_t) ids_nb1_i32;
+        if (pool.d_im_ids_cap < need_ids) {
+            if (pool.d_im_ids) { cudaFree(pool.d_im_ids); pool.d_im_ids = nullptr; pool.d_im_ids_cap = 0; }
+            if (cudaMalloc(&pool.d_im_ids, need_ids * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaSetDevice(saved_dev);
+                return -2;
+            }
+            pool.d_im_ids_cap = need_ids;
+        }
+        if (cudaMemcpyAsync(pool.d_im_ids, ids_ptr, need_ids * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            (void) cudaSetDevice(saved_dev);
+            return -3;
+        }
+        d_ids_use = pool.d_im_ids;
+    }
+
+    const size_t f32_bytes = total_f32 * sizeof(float);
+    const size_t cnt_bytes = (size_t) n_experts * sizeof(unsigned long long);
+    if (cudaMemsetAsync(pool.d_im_sq,  0, f32_bytes, st) != cudaSuccess ||
+        cudaMemsetAsync(pool.d_im_act, 0, f32_bytes, st) != cudaSuccess ||
+        cudaMemsetAsync(pool.d_im_cnt, 0, cnt_bytes, st) != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -3;
+    }
+
+    const unsigned int bx = 256u;
+    const unsigned int gx = (unsigned int) ((ne0 + bx - 1) / bx);
+    const unsigned int gy = (unsigned int) std::max<int64_t>(1, std::min<int64_t>(n_tokens, 512));
+    qa_imatrix_moe_kernel<<<dim3(gx, gy), bx, 0, st>>>(
+        d_src1, ne0, ne1, n_tokens, nb1_floats, nb2_floats,
+        d_ids_use, n_ids, eff_ids_nb1, n_experts,
+        pool.d_im_sq, pool.d_im_act, pool.d_im_cnt);
+
+    std::vector<unsigned long long> h_cnt_ull((size_t) n_experts, 0ULL);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(h_sum_sq_out, pool.d_im_sq,  f32_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(h_sum_out,    pool.d_im_act, f32_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(h_cnt_ull.data(), pool.d_im_cnt, cnt_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        (void) cudaSetDevice(saved_dev);
+        return -4;
+    }
+    for (int64_t ex = 0; ex < n_experts; ++ex) {
+        h_counts_out[ex] = (int64_t) h_cnt_ull[(size_t) ex];
+    }
+    (void) cudaSetDevice(saved_dev);
+    return 0;
 }
 
 } // extern "C"

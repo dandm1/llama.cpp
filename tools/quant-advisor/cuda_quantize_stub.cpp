@@ -39,4 +39,56 @@ int qa_cuda_quantize_rows(
     return -1;
 }
 
+int qa_cuda_imatrix_reduce_dense(
+    int           dev_id,
+    const float * d_src1,
+    int64_t       ne0,
+    int64_t       n_rows,
+    int64_t       row_stride_floats,
+    float       * h_sum_sq_out,
+    float       * h_sum_out) {
+    (void) dev_id;
+    (void) d_src1;
+    (void) ne0;
+    (void) n_rows;
+    (void) row_stride_floats;
+    (void) h_sum_sq_out;
+    (void) h_sum_out;
+    return -1;
+}
+
+int qa_cuda_imatrix_reduce_moe(
+    int             dev_id,
+    const float   * d_src1,
+    int64_t         ne0,
+    int64_t         ne1,
+    int64_t         n_tokens,
+    int64_t         nb1_floats,
+    int64_t         nb2_floats,
+    const int32_t * ids_ptr,
+    int             ids_on_device,
+    int64_t         n_ids,
+    int64_t         ids_nb1_i32,
+    int64_t         n_experts,
+    float         * h_sum_sq_out,
+    float         * h_sum_out,
+    int64_t       * h_counts_out) {
+    (void) dev_id;
+    (void) d_src1;
+    (void) ne0;
+    (void) ne1;
+    (void) n_tokens;
+    (void) nb1_floats;
+    (void) nb2_floats;
+    (void) ids_ptr;
+    (void) ids_on_device;
+    (void) n_ids;
+    (void) ids_nb1_i32;
+    (void) n_experts;
+    (void) h_sum_sq_out;
+    (void) h_sum_out;
+    (void) h_counts_out;
+    return -1;
+}
+
 } // extern "C"

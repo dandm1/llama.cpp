@@ -63,6 +63,38 @@ int qa_cuda_quantize_rows(
     int64_t         imatrix_n_experts,
     int             max_vram_mb);
 
+// GPU-side imatrix sum-of-squares & activation-sum reduction for dense MUL_MAT activations
+// already resident on CUDA device `dev_id` (copies back only 2*ne0 floats instead of ne0*n_rows!).
+// Returns 0 on success, non-zero to fall back to CPU.
+int qa_cuda_imatrix_reduce_dense(
+    int           dev_id,
+    const float * d_src1,
+    int64_t       ne0,
+    int64_t       n_rows,
+    int64_t       row_stride_floats,
+    float       * h_sum_sq_out,
+    float       * h_sum_out);
+
+// GPU-side imatrix reduction for routed MoE MUL_MAT_ID activations resident on CUDA device `dev_id`.
+// `ids_on_device` = 1 if `ids_ptr` is on the same GPU `dev_id`, 0 if `ids_ptr` is a host pointer.
+// Returns 0 on success, non-zero to fall back to CPU.
+int qa_cuda_imatrix_reduce_moe(
+    int             dev_id,
+    const float   * d_src1,
+    int64_t         ne0,
+    int64_t         ne1,
+    int64_t         n_tokens,
+    int64_t         nb1_floats,
+    int64_t         nb2_floats,
+    const int32_t * ids_ptr,
+    int             ids_on_device,
+    int64_t         n_ids,
+    int64_t         ids_nb1_i32,
+    int64_t         n_experts,
+    float         * h_sum_sq_out,
+    float         * h_sum_out,
+    int64_t       * h_counts_out);
+
 #ifdef __cplusplus
 }
 #endif

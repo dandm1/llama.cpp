@@ -1,11 +1,14 @@
 #include "imatrix_collect.h"
+#include "cuda_quantize.h"
 
 #include "gguf.h"
 #include "llama-arch.h"
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -33,11 +36,29 @@ bool vec_all_finite(const float * v, size_t n) {
     return true;
 }
 
+int parse_cuda_dev_id(const struct ggml_tensor * t) {
+    if (!t || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
+        return -1;
+    }
+    ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(t->buffer);
+    if (!bt) {
+        return -1;
+    }
+    const char * bname = ggml_backend_buft_name(bt);
+    if (!bname || std::strncmp(bname, "CUDA", 4) != 0 || bname[4] < '0' || bname[4] > '9') {
+        return -1;
+    }
+    return std::atoi(bname + 4);
+}
+
 } // namespace
 
 void quant_advisor_imatrix_collector::reset() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_stats.clear();
+    n_gpu_ops = 0;
+    n_cpu_ops = 0;
+    accum_sec = 0.0;
 }
 
 bool quant_advisor_imatrix_collector::on_eval(struct ggml_tensor * t, bool ask) {
@@ -64,6 +85,114 @@ bool quant_advisor_imatrix_collector::on_eval(struct ggml_tensor * t, bool ask) 
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    const auto t_cb0 = std::chrono::steady_clock::now();
+
+    const int64_t ne0 = src1->ne[0];
+    const int src1_cuda_dev = (src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && (src1->nb[1] % sizeof(float)) == 0)
+        ? parse_cuda_dev_id(src1)
+        : -1;
+
+    // Fast path: GPU-side CUDA reduction directly on src1->data (avoids copying 150 MiB/op activations over PCIe!)
+    if (src1_cuda_dev >= 0 && qa_cuda_quant_available() > 0) {
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            const ggml_tensor * ids = t->src[2];
+            if (ids && ids->ne[1] == src1->ne[2] && ids->type == GGML_TYPE_I32 &&
+                ids->nb[0] == sizeof(int32_t) && (ids->nb[1] % sizeof(int32_t)) == 0 &&
+                (src1->nb[2] % sizeof(float)) == 0) {
+                const int64_t n_as     = src0->ne[2];
+                const int64_t n_ids    = ids->ne[0];
+                const int64_t n_tokens = src1->ne[2];
+                const int ids_dev = parse_cuda_dev_id(ids);
+                const bool ids_same_gpu = (ids_dev == src1_cuda_dev);
+                const int32_t * ids_ptr = nullptr;
+                if (ids_same_gpu) {
+                    ids_ptr = (const int32_t *) ids->data;
+                } else {
+                    m_ids_buf.resize(ggml_nbytes(ids));
+                    ggml_backend_tensor_get(ids, m_ids_buf.data(), 0, ggml_nbytes(ids));
+                    ids_ptr = (const int32_t *) m_ids_buf.data();
+                }
+
+                auto & e = m_stats[wname];
+                if (e.values.empty()) {
+                    e.activations.assign((size_t) (ne0 * n_as), 0.0f);
+                    e.values.assign((size_t) (ne0 * n_as), 0.0f);
+                    e.counts.assign((size_t) n_as, 0);
+                } else if (e.values.size() != (size_t) (ne0 * n_as) || e.counts.size() != (size_t) n_as) {
+                    LOG_ERR("%s: inconsistent imatrix shape for %s\n", __func__, wname.c_str());
+                    return false;
+                }
+
+                std::vector<float>   tmp_sq((size_t) (ne0 * n_as));
+                std::vector<float>   tmp_act((size_t) (ne0 * n_as));
+                std::vector<int64_t> tmp_cnt((size_t) n_as, 0);
+                const int rc = qa_cuda_imatrix_reduce_moe(
+                    src1_cuda_dev,
+                    (const float *) src1->data,
+                    ne0, src1->ne[1], n_tokens,
+                    (int64_t) (src1->nb[1] / sizeof(float)),
+                    (int64_t) (src1->nb[2] / sizeof(float)),
+                    ids_ptr, ids_same_gpu ? 1 : 0,
+                    n_ids, (int64_t) (ids->nb[1] / sizeof(int32_t)),
+                    n_as,
+                    tmp_sq.data(), tmp_act.data(), tmp_cnt.data());
+                if (rc == 0) {
+                    for (int64_t ex = 0; ex < n_as; ++ex) {
+                        if (tmp_cnt[(size_t) ex] > 0) {
+                            e.counts[(size_t) ex] += tmp_cnt[(size_t) ex];
+                            float * dst_v = e.values.data() + ex * ne0;
+                            float * dst_a = e.activations.data() + ex * ne0;
+                            const float * src_v = tmp_sq.data() + ex * ne0;
+                            const float * src_a = tmp_act.data() + ex * ne0;
+                            for (int64_t j = 0; j < ne0; ++j) {
+                                dst_v[j] += src_v[j];
+                                dst_a[j] += src_a[j];
+                            }
+                            if (!vec_all_finite(dst_v, (size_t) ne0)) {
+                                LOG_ERR("%s: non-finite GPU imatrix values in %s\n", __func__, wname.c_str());
+                                return false;
+                            }
+                        }
+                    }
+                    ++n_gpu_ops;
+                    accum_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cb0).count();
+                    return true;
+                }
+            }
+        } else if (src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[2] == 1 && src0->ne[3] == 1) {
+            auto & e = m_stats[wname];
+            if (e.values.empty()) {
+                e.activations.assign((size_t) ne0, 0.0f);
+                e.values.assign((size_t) ne0, 0.0f);
+                e.counts.assign(1, 0);
+            } else if (e.values.size() != (size_t) ne0) {
+                LOG_ERR("%s: inconsistent dense imatrix shape for %s\n", __func__, wname.c_str());
+                return false;
+            }
+            std::vector<float> tmp_sq((size_t) ne0);
+            std::vector<float> tmp_act((size_t) ne0);
+            const int rc = qa_cuda_imatrix_reduce_dense(
+                src1_cuda_dev,
+                (const float *) src1->data,
+                ne0, src1->ne[1],
+                (int64_t) (src1->nb[1] / sizeof(float)),
+                tmp_sq.data(), tmp_act.data());
+            if (rc == 0) {
+                for (int64_t j = 0; j < ne0; ++j) {
+                    e.values[(size_t) j]      += tmp_sq[(size_t) j];
+                    e.activations[(size_t) j] += tmp_act[(size_t) j];
+                }
+                if (!vec_all_finite(e.values.data(), e.values.size())) {
+                    LOG_ERR("%s: non-finite dense GPU imatrix values in %s\n", __func__, wname.c_str());
+                    return false;
+                }
+                e.counts[0] += ggml_nrows(src1);
+                ++n_gpu_ops;
+                accum_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cb0).count();
+                return true;
+            }
+        }
+    }
 
     const bool is_host = ggml_backend_buffer_is_host(src1->buffer);
     if (!is_host) {
@@ -72,7 +201,6 @@ bool quant_advisor_imatrix_collector::on_eval(struct ggml_tensor * t, bool ask) 
         ggml_backend_tensor_get(src1, m_src1_buf.data(), 0, nbytes);
     }
     const char * data = is_host ? (const char *) src1->data : m_src1_buf.data();
-    const int64_t ne0 = src1->ne[0];
 
     if (t->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = t->src[2];
@@ -228,6 +356,8 @@ bool quant_advisor_imatrix_collector::on_eval(struct ggml_tensor * t, bool ask) 
         }
     }
 
+    ++n_cpu_ops;
+    accum_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cb0).count();
     return true;
 }
 

@@ -165,6 +165,15 @@ private:
     bool on_eval_node(struct ggml_tensor * t, bool ask);
 };
 
+struct quant_advisor_materialize_stats {
+    size_t n_native_fast   = 0; // MXFP8 / FP8_BLOCK128 / BF16 / F16 direct pread
+    size_t n_f32_fallback  = 0; // F32 Python fallback
+    size_t n_cuda_quant    = 0; // quantized on CUDA
+    size_t n_cpu_fallback  = 0; // quantized on CPU fallback
+    double read_ipc_sec    = 0.0;
+    double quant_sec       = 0.0;
+};
+
 // Materialize a single tensor from `src` into exact `target_type` bytes (zero-copy for matching native F32/BF16/F16,
 // CUDA-accelerated for supported quant formats, multi-threaded CPU fallback otherwise).
 bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
@@ -177,4 +186,5 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                                       int n_threads = 0,
                                       const std::string & prefetch_next = "",
                                       std::vector<uint8_t> * scratch_data = nullptr,
-                                      std::vector<uint8_t> * scratch_scales = nullptr);
+                                      std::vector<uint8_t> * scratch_scales = nullptr,
+                                      quant_advisor_materialize_stats * stats = nullptr);
