@@ -296,10 +296,10 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
     }
 
     if (qa_cuda_quant_available() && qa_cuda_quant_supports_type((int) target_type)) {
-        // Use 4 GiB slice budget at 1 byte/elem (MXFP8) so 256-expert MoE tensors
-        // (~3.22B weights = 3.22 GiB MXFP8) stream in a single IPC + CUDA pass.
+        // Keep IPC slice <= 1 GiB (always well below Linux's 2 GiB write() cap) while still
+        // aligning slices to whole experts so imatrix indexing per slice is exact.
         const size_t approx_row_b = std::max<size_t>(1, (size_t) n_per_row);
-        int64_t cuda_slice = std::max<int64_t>(1, (int64_t) ((4096ull * 1024 * 1024) / approx_row_b));
+        int64_t cuda_slice = std::max<int64_t>(1, (int64_t) ((1024ull * 1024 * 1024) / approx_row_b));
         if (n_experts > 1) {
             const int64_t exp_per = std::max<int64_t>(1, cuda_slice / rows_per_expert);
             cuda_slice = exp_per * rows_per_expert;
@@ -314,7 +314,7 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
             if (!src.read_rows_native(name, r0, nr, src_fmt, nat_data, nat_scales, err)) {
                 return false;
             }
-            if (r0 + nr >= n_rows && !prefetch_next.empty()) {
+            if (r0 == 0 && !prefetch_next.empty()) {
                 src.prefetch(prefetch_next);
             }
             const int64_t exp0   = (n_experts > 1) ? (r0 / rows_per_expert) : 0;

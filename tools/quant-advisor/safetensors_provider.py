@@ -295,6 +295,20 @@ def main() -> int:
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
 
+    def _write_all_pipe(data: Any) -> None:
+        """Write arbitrary-sized buffers safely in <=64 MiB chunks so Linux's 2 GiB write() cap
+        can never cause a partial write / pipe deadlock across any Python version."""
+        mv = memoryview(data).cast("B")
+        total = len(mv)
+        off = 0
+        CHUNK = 64 * 1024 * 1024
+        while off < total:
+            end = min(off + CHUNK, total)
+            n = stdout_buf.write(mv[off:end])
+            if n is None or n <= 0:
+                raise BrokenPipeError("short write on safetensors_provider stdout")
+            off += n
+
     while True:
         raw_line = stdin_buf.readline()
         if not raw_line:
@@ -375,10 +389,10 @@ def main() -> int:
                         fmt_id, w_all, s_all = cached_native_val
                         w_view = memoryview(w_all)[row0 * row_bytes : (row0 + nr) * row_bytes]
                         s_view = memoryview(s_all)[row0 * scale_rb : (row0 + nr) * scale_rb] if s_all is not None else b""
-                        stdout_buf.write(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
-                        stdout_buf.write(w_view)
+                        _write_all_pipe(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
+                        _write_all_pipe(w_view)
                         if len(s_view):
-                            stdout_buf.write(s_view)
+                            _write_all_pipe(s_view)
                         stdout_buf.flush()
                         if row0 + nr >= total_rows:
                             cur_b = w_all.nbytes
@@ -396,10 +410,10 @@ def main() -> int:
                         fmt_id, w_all, s_all = cached_native_val
                         w_view = memoryview(w_all)[row0 * row_bytes : (row0 + nr) * row_bytes]
                         s_view = memoryview(s_all)[row0 * scale_rb : (row0 + nr) * scale_rb] if s_all is not None else b""
-                        stdout_buf.write(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
-                        stdout_buf.write(w_view)
+                        _write_all_pipe(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
+                        _write_all_pipe(w_view)
                         if len(s_view):
-                            stdout_buf.write(s_view)
+                            _write_all_pipe(s_view)
                         stdout_buf.flush()
                         if row0 + nr >= total_rows:
                             cur_b = w_all.nbytes
@@ -412,10 +426,10 @@ def main() -> int:
                         w_arr, s_arr = read_native_rows(nsrc, row0, nr)
                         w_mv = memoryview(w_arr)
                         s_mv = memoryview(s_arr) if s_arr is not None else b""
-                        stdout_buf.write(struct.pack("<IQQ", nsrc.fmt, len(w_mv), len(s_mv)))
-                        stdout_buf.write(w_mv)
+                        _write_all_pipe(struct.pack("<IQQ", nsrc.fmt, len(w_mv), len(s_mv)))
+                        _write_all_pipe(w_mv)
                         if len(s_mv):
-                            stdout_buf.write(s_mv)
+                            _write_all_pipe(s_mv)
                         stdout_buf.flush()
                         cur_b = w_arr.nbytes
                         del w_mv, s_mv, w_arr, s_arr
@@ -450,8 +464,8 @@ def main() -> int:
                         cached_name = None
                         if cur_bytes >= TRIM_THRESHOLD_BYTES:
                             _malloc_trim()
-                    stdout_buf.write(struct.pack("<IQQ", QA_CUDA_SRC_F32, len(raw), 0))
-                    stdout_buf.write(raw)
+                    _write_all_pipe(struct.pack("<IQQ", QA_CUDA_SRC_F32, len(raw), 0))
+                    _write_all_pipe(raw)
                     stdout_buf.flush()
             except Exception as exc:
                 sys.stderr.write(f"safetensors_provider: error reading native {name}: {exc}\n")
@@ -506,8 +520,8 @@ def main() -> int:
                     cached_name = None
                     if cur_bytes >= TRIM_THRESHOLD_BYTES:
                         _malloc_trim()
-                stdout_buf.write(struct.pack("<Q", len(raw)))
-                stdout_buf.write(raw)
+                _write_all_pipe(struct.pack("<Q", len(raw)))
+                _write_all_pipe(raw)
                 stdout_buf.flush()
             except Exception as exc:
                 sys.stderr.write(f"safetensors_provider: error reading {name}: {exc}\n")
