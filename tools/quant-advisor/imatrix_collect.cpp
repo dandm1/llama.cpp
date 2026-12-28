@@ -160,16 +160,60 @@ bool quant_advisor_imatrix_collector::on_eval(struct ggml_tensor * t, bool ask) 
             return false;
         }
 
-        for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
-            for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
-                const int64_t mat_id = (i3 % src0->ne[3]) * src0->ne[2] + (i2 % src0->ne[2]);
-                float * acc = e.values.data() + mat_id * ne0;
-                float * act = e.activations.data() + mat_id * ne0;
-                for (int64_t row = 0; row < src1->ne[1]; ++row) {
-                    const float * x = (const float *) (data + row * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
-                    for (int64_t j = 0; j < ne0; ++j) {
-                        acc[j] += x[j] * x[j];
-                        act[j] += x[j];
+        const int64_t n_rows_s1 = src1->ne[1];
+        const int64_t total_work = src1->ne[3] * src1->ne[2] * n_rows_s1 * ne0;
+        const int n_acc = (total_work >= 1 << 18 && n_rows_s1 >= 64)
+            ? std::min<int>((int) n_rows_s1, std::max(1, std::min(16, (int) std::thread::hardware_concurrency())))
+            : 1;
+
+        if (n_acc > 1 && src1->ne[2] == 1 && src1->ne[3] == 1) {
+            std::vector<std::vector<float>> t_val((size_t) n_acc, std::vector<float>((size_t) ne0, 0.0f));
+            std::vector<std::vector<float>> t_act((size_t) n_acc, std::vector<float>((size_t) ne0, 0.0f));
+            std::vector<std::thread> threads;
+            threads.reserve((size_t) n_acc);
+            const int64_t rows_per = (n_rows_s1 + n_acc - 1) / n_acc;
+            for (int ti = 0; ti < n_acc; ++ti) {
+                const int64_t r0 = (int64_t) ti * rows_per;
+                const int64_t r1 = std::min(n_rows_s1, r0 + rows_per);
+                threads.emplace_back([&, ti, r0, r1]() {
+                    float * acc = t_val[(size_t) ti].data();
+                    float * act = t_act[(size_t) ti].data();
+                    for (int64_t row = r0; row < r1; ++row) {
+                        const float * x = (const float *) (data + row * src1->nb[1]);
+                        for (int64_t j = 0; j < ne0; ++j) {
+                            const float v = x[j];
+                            acc[j] += v * v;
+                            act[j] += v;
+                        }
+                    }
+                });
+            }
+            for (auto & th : threads) {
+                th.join();
+            }
+            float * acc = e.values.data();
+            float * act = e.activations.data();
+            for (int ti = 0; ti < n_acc; ++ti) {
+                const float * sv = t_val[(size_t) ti].data();
+                const float * sa = t_act[(size_t) ti].data();
+                for (int64_t j = 0; j < ne0; ++j) {
+                    acc[j] += sv[j];
+                    act[j] += sa[j];
+                }
+            }
+        } else {
+            for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+                for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
+                    const int64_t mat_id = (i3 % src0->ne[3]) * src0->ne[2] + (i2 % src0->ne[2]);
+                    float * acc = e.values.data() + mat_id * ne0;
+                    float * act = e.activations.data() + mat_id * ne0;
+                    for (int64_t row = 0; row < n_rows_s1; ++row) {
+                        const float * x = (const float *) (data + row * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
+                        for (int64_t j = 0; j < ne0; ++j) {
+                            const float v = x[j];
+                            acc[j] += v * v;
+                            act[j] += v;
+                        }
                     }
                 }
             }
