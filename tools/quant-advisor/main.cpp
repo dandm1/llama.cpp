@@ -438,12 +438,15 @@ int cmd_eval_gguf(int argc, char ** argv) {
         std::fprintf(stderr, "eval-gguf failed: %s\n", err.c_str());
         return 1;
     }
-    std::printf("eval-gguf overall: mean_kld=%.6e p95_kld=%.6e max_kld=%.6e top1_drop=%.4f top5_drop=%.4f (n=%lld)\n",
+    std::printf("eval-gguf overall: mean_kld=%.6e p95_kld=%.6e max_kld=%.6e top1_drop=%.4f top5_drop=%.4f ppl=%.4f (ref=%.4f, dPPL=%+.4f) (n=%lld)\n",
         m.overall.mean_kld, m.overall.p95_kld, m.overall.max_kld,
-        m.overall.top1_drop, m.overall.top5_drop, (long long) m.overall.n_tokens);
+        m.overall.top1_drop, m.overall.top5_drop,
+        m.overall.cand_ppl, m.overall.ref_ppl, m.overall.delta_ppl,
+        (long long) m.overall.n_tokens);
     for (const auto & [lbl, cm] : m.by_corpus) {
-        std::printf("  %-14s mean_kld=%.6e p95_kld=%.6e top1_drop=%.4f (n=%lld)\n",
-            lbl.c_str(), cm.mean_kld, cm.p95_kld, cm.top1_drop, (long long) cm.n_tokens);
+        std::printf("  %-14s mean_kld=%.6e p95_kld=%.6e top1_drop=%.4f ppl=%.4f (ref=%.4f, dPPL=%+.4f) (n=%lld)\n",
+            lbl.c_str(), cm.mean_kld, cm.p95_kld, cm.top1_drop,
+            cm.cand_ppl, cm.ref_ppl, cm.delta_ppl, (long long) cm.n_tokens);
     }
     if (!out_json.empty()) {
         std::ofstream fout(out_json);
@@ -453,6 +456,9 @@ int cmd_eval_gguf(int argc, char ** argv) {
              << ", \"max_kld\": " << m.overall.max_kld
              << ", \"top1_drop\": " << m.overall.top1_drop
              << ", \"top5_drop\": " << m.overall.top5_drop
+             << ", \"ref_ppl\": " << m.overall.ref_ppl
+             << ", \"cand_ppl\": " << m.overall.cand_ppl
+             << ", \"delta_ppl\": " << m.overall.delta_ppl
              << ", \"n_tokens\": " << m.overall.n_tokens << "},\n"
              << "  \"by_corpus\": {\n";
         size_t idx = 0;
@@ -462,6 +468,9 @@ int cmd_eval_gguf(int argc, char ** argv) {
                  << ", \"max_kld\": " << cm.max_kld
                  << ", \"top1_drop\": " << cm.top1_drop
                  << ", \"top5_drop\": " << cm.top5_drop
+                 << ", \"ref_ppl\": " << cm.ref_ppl
+                 << ", \"cand_ppl\": " << cm.cand_ppl
+                 << ", \"delta_ppl\": " << cm.delta_ppl
                  << ", \"n_tokens\": " << cm.n_tokens << "}"
                  << (++idx < m.by_corpus.size() ? "," : "") << "\n";
         }

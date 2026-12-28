@@ -43,6 +43,9 @@ json corpus_metrics_to_json(const quant_advisor_corpus_metrics & m) {
         { "top1_drop", m.top1_drop },
         { "top5_drop", m.top5_drop },
         { "kld_se",    m.kld_se    },
+        { "ref_ppl",   m.ref_ppl   },
+        { "cand_ppl",  m.cand_ppl  },
+        { "delta_ppl", m.delta_ppl },
         { "n_tokens",  m.n_tokens  },
     };
 }
@@ -55,6 +58,9 @@ quant_advisor_corpus_metrics corpus_metrics_from_json(const json & j) {
     m.top1_drop = j.value("top1_drop", 0.0);
     m.top5_drop = j.value("top5_drop", 0.0);
     m.kld_se    = j.value("kld_se",    0.0);
+    m.ref_ppl   = j.value("ref_ppl",   0.0);
+    m.cand_ppl  = j.value("cand_ppl",  0.0);
+    m.delta_ppl = j.value("delta_ppl", 0.0);
     m.n_tokens  = j.value("n_tokens",  (uint32_t) 0);
     return m;
 }
@@ -249,6 +255,7 @@ quant_advisor_corpus_metrics quant_advisor_metrics::weighted(const std::map<std:
     }
     quant_advisor_corpus_metrics out;
     double wsum = 0.0;
+    double w_ref_nll = 0.0, w_cand_nll = 0.0, w_ppl = 0.0;
     for (const auto & [name, cm] : by_corpus) {
         auto it = corpus_weights.find(name);
         const double w = it != corpus_weights.end() ? it->second : 0.0;
@@ -261,6 +268,12 @@ quant_advisor_corpus_metrics quant_advisor_metrics::weighted(const std::map<std:
         out.top1_drop += w * cm.top1_drop;
         out.top5_drop += w * cm.top5_drop;
         out.kld_se    += w * cm.kld_se;
+        out.delta_ppl += w * cm.delta_ppl;
+        if (cm.ref_ppl > 0.0 && cm.cand_ppl > 0.0) {
+            w_ref_nll  += w * std::log(cm.ref_ppl);
+            w_cand_nll += w * std::log(cm.cand_ppl);
+            w_ppl      += w;
+        }
         out.n_tokens  += cm.n_tokens;
         wsum          += w;
     }
@@ -272,6 +285,13 @@ quant_advisor_corpus_metrics quant_advisor_metrics::weighted(const std::map<std:
     out.top1_drop /= wsum;
     out.top5_drop /= wsum;
     out.kld_se    /= wsum;
+    if (w_ppl > 0.0) {
+        out.ref_ppl   = std::exp(w_ref_nll / w_ppl);
+        out.cand_ppl  = std::exp(w_cand_nll / w_ppl);
+        out.delta_ppl = out.cand_ppl - out.ref_ppl;
+    } else {
+        out.delta_ppl /= wsum;
+    }
     return out;
 }
 

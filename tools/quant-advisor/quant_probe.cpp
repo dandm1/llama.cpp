@@ -78,12 +78,15 @@ int32_t compute_log_softmax_fp16(int n_vocab, const float * logits, uint16_t * o
 
 struct token_score {
     double kld       = 0.0;
+    double ref_nll   = 0.0;
+    double cand_nll  = 0.0;
+    bool   has_nll   = false;
     bool   top1_miss = false;
     bool   top5_miss = false;
 };
 
-// Compare candidate logits against reference FP16 log-probabilities & ref_top1
-token_score score_token_logits(int n_vocab, const float * logits, const uint16_t * ref_logp_fp16, int32_t ref_top1) {
+// Compare candidate logits against reference FP16 log-probabilities, ref_top1, and ground-truth next token
+token_score score_token_logits(int n_vocab, const float * logits, const uint16_t * ref_logp_fp16, int32_t ref_top1, int32_t target_tok) {
     float max_v = logits[0];
     int32_t cand_top1 = 0;
     for (int i = 1; i < n_vocab; ++i) {
@@ -123,6 +126,11 @@ token_score score_token_logits(int n_vocab, const float * logits, const uint16_t
     ts.kld       = std::max(0.0, kld);
     ts.top1_miss = (cand_top1 != ref_top1);
     ts.top5_miss = (better >= 5);
+    if (target_tok >= 0 && target_tok < n_vocab) {
+        ts.ref_nll  = -(double) ggml_fp16_to_fp32(ref_logp_fp16[target_tok]);
+        ts.cand_nll = -((double) logits[target_tok] - log_z);
+        ts.has_nll  = true;
+    }
     return ts;
 }
 
@@ -190,11 +198,18 @@ quant_advisor_corpus_metrics aggregate_scores(const std::vector<token_score> & s
     std::vector<double> klds;
     klds.reserve(scores.size());
     double sum = 0.0, sum2 = 0.0;
+    double sum_ref_nll = 0.0, sum_cand_nll = 0.0;
+    size_t n_nll = 0;
     size_t t1 = 0, t5 = 0;
     for (const auto & s : scores) {
         klds.push_back(s.kld);
         sum  += s.kld;
         sum2 += s.kld * s.kld;
+        if (s.has_nll) {
+            sum_ref_nll  += s.ref_nll;
+            sum_cand_nll += s.cand_nll;
+            ++n_nll;
+        }
         t1   += s.top1_miss ? 1 : 0;
         t5   += s.top5_miss ? 1 : 0;
     }
@@ -208,6 +223,11 @@ quant_advisor_corpus_metrics aggregate_scores(const std::vector<token_score> & s
     m.max_kld   = klds.back();
     m.top1_drop = (double) t1 / (double) n;
     m.top5_drop = (double) t5 / (double) n;
+    if (n_nll > 0) {
+        m.ref_ppl   = std::exp(sum_ref_nll  / (double) n_nll);
+        m.cand_ppl  = std::exp(sum_cand_nll / (double) n_nll);
+        m.delta_ppl = m.cand_ppl - m.ref_ppl;
+    }
     return m;
 }
 
@@ -221,6 +241,9 @@ quant_advisor_metrics subtract_metrics(const quant_advisor_metrics & a, const qu
         r.top1_drop = x.top1_drop - y.top1_drop;
         r.top5_drop = x.top5_drop - y.top5_drop;
         r.kld_se    = std::sqrt(x.kld_se * x.kld_se + y.kld_se * y.kld_se);
+        r.ref_ppl   = x.ref_ppl;
+        r.cand_ppl  = x.cand_ppl;
+        r.delta_ppl = x.cand_ppl - y.cand_ppl;
         r.n_tokens  = x.n_tokens;
         return r;
     };
@@ -746,6 +769,7 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
                     int32_t bi;
                     size_t  ci;
                     size_t  idx;
+                    int32_t target_tok;
                 };
                 std::vector<score_item> to_score;
                 to_score.reserve((size_t) B * (size_t) cur);
@@ -765,7 +789,9 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
                         batch.logits[bi]         = want_logit ? 1 : 0;
                         if (want_logit) {
                             const size_t idx = (size_t) job.chunk * (size_t) rc.n_scored + (size_t) (p - rc.first_tok);
-                            to_score.push_back({ bi, job.ci, idx });
+                            const size_t next_pos = (size_t) (chunk_off + p + 1);
+                            const int32_t target_tok = next_pos < rc.tokens.size() ? (int32_t) rc.tokens[next_pos] : -1;
+                            to_score.push_back({ bi, job.ci, idx, target_tok });
                         }
                     }
                 }
@@ -790,7 +816,8 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
                             rc.n_vocab,
                             lg,
                             rc.base_logp.data() + it.idx * (size_t) rc.n_vocab,
-                            rc.ref_top1[it.idx]);
+                            rc.ref_top1[it.idx],
+                            it.target_tok);
                     });
                     if (null_logit) {
                         llama_batch_free(batch);
@@ -816,11 +843,14 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
             [&](int32_t c, const float * logits) {
                 parallel_for_n(rc.n_scored, n_threads, [&](int i) {
                     const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
+                    const size_t next_pos = (size_t) (c * rc.n_ctx + rc.first_tok + i + 1);
+                    const int32_t target_tok = next_pos < rc.tokens.size() ? (int32_t) rc.tokens[next_pos] : -1;
                     c_scores[idx] = score_token_logits(
                         rc.n_vocab,
                         logits + (size_t) i * (size_t) rc.n_vocab,
                         rc.base_logp.data() + idx * (size_t) rc.n_vocab,
-                        rc.ref_top1[idx]);
+                        rc.ref_top1[idx],
+                        target_tok);
                 });
             }, err);
         if (!ok) {

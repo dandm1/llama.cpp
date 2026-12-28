@@ -44,6 +44,9 @@ struct quant_advisor_corpus_metrics {
     double   top1_drop = 0.0; // fraction of tokens where argmax differs from reference
     double   top5_drop = 0.0; // fraction of tokens where reference argmax falls outside top-5
     double   kld_se    = 0.0;
+    double   ref_ppl   = 0.0; // perplexity of reference model on scored ground-truth tokens
+    double   cand_ppl  = 0.0; // perplexity of candidate model on scored ground-truth tokens
+    double   delta_ppl = 0.0; // cand_ppl - ref_ppl (directional quality delta)
     uint32_t n_tokens  = 0;
 };
 
