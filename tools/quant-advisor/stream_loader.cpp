@@ -240,36 +240,82 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
     out_bytes.resize(total_bytes);
 
     // Fast path 0: unquantized target (F32 / BF16 / F16)
+    // Slice at <= 1 GiB (keeps every payload inside /dev/shm IPC), reuse scratch buffers,
+    // and convert returned F32 directly without ever re-reading fallback tensors a second time!
     if (is_unquantized_float(target_type)) {
-        int fmt = QA_CUDA_SRC_F32;
-        std::vector<uint8_t> nat_data;
-        std::vector<uint8_t> nat_scales;
-        std::string nat_err;
-        if (src.read_rows_native(name, 0, n_rows, fmt, nat_data, nat_scales, nat_err)) {
-            const bool exact_match =
-                (target_type == GGML_TYPE_F32  && fmt == QA_CUDA_SRC_F32)  ||
-                (target_type == GGML_TYPE_BF16 && fmt == QA_CUDA_SRC_BF16) ||
-                (target_type == GGML_TYPE_F16  && fmt == QA_CUDA_SRC_F16);
-            if (exact_match && nat_data.size() >= total_bytes) {
-                if (!prefetch_next.empty()) {
-                    src.prefetch(prefetch_next);
-                }
-                std::memcpy(out_bytes.data(), nat_data.data(), total_bytes);
-                return true;
-            }
-        }
-        // Fallback: read F32 slices and convert in parallel
-        const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((256ull * 1024 * 1024) / std::max<size_t>(1, (size_t) n_per_row * 4)));
-        std::vector<float> f32_buf;
+        std::vector<uint8_t> local_nat_data;
+        std::vector<uint8_t> local_nat_scales;
+        std::vector<uint8_t> & nat_data   = scratch_data   ? *scratch_data   : local_nat_data;
+        std::vector<uint8_t> & nat_scales = scratch_scales ? *scratch_scales : local_nat_scales;
+        const size_t max_in_row_b = std::max<size_t>(1, (size_t) n_per_row * 4);
+        const int64_t slice_rows  = std::max<int64_t>(1, (int64_t) ((1024ull * 1024 * 1024) / max_in_row_b));
+        bool saw_exact_native = false;
+        bool saw_fallback     = false;
+
         for (int64_t r0 = 0; r0 < n_rows; r0 += slice_rows) {
             const int64_t nr = std::min(slice_rows, n_rows - r0);
+            int fmt = QA_CUDA_SRC_F32;
+            std::string nat_err;
+            const auto t_r0 = std::chrono::steady_clock::now();
+            const bool nat_ok = src.read_rows_native(name, r0, nr, fmt, nat_data, nat_scales, nat_err);
+            const auto t_r1 = std::chrono::steady_clock::now();
+            if (stats) {
+                stats->read_ipc_sec += std::chrono::duration<double>(t_r1 - t_r0).count();
+            }
+            if (r0 == 0 && !prefetch_next.empty()) {
+                src.prefetch(prefetch_next);
+            }
+
+            uint8_t * dst = out_bytes.data() + (size_t) r0 * row_bytes;
+            const size_t dst_bytes = (size_t) nr * row_bytes;
+            const bool exact_match = nat_ok && (
+                (target_type == GGML_TYPE_F32  && fmt == QA_CUDA_SRC_F32)  ||
+                (target_type == GGML_TYPE_BF16 && fmt == QA_CUDA_SRC_BF16) ||
+                (target_type == GGML_TYPE_F16  && fmt == QA_CUDA_SRC_F16));
+            if (exact_match && nat_data.size() >= dst_bytes) {
+                saw_exact_native = true;
+                std::memcpy(dst, nat_data.data(), dst_bytes);
+                continue;
+            }
+            // Non-exact native response carrying F32 (e.g. RoPE-permuted attn_q/k or 1D norms):
+            // convert directly in parallel without issuing a second read_rows_f32 IPC!
+            if (nat_ok && fmt == QA_CUDA_SRC_F32 && nat_data.size() >= (size_t) nr * (size_t) n_per_row * sizeof(float)) {
+                saw_fallback = true;
+                const auto t_c0 = std::chrono::steady_clock::now();
+                const float * sp_all = reinterpret_cast<const float *>(nat_data.data());
+                const int64_t chunk  = std::max<int64_t>(1, nr / nt);
+                const int n_jobs     = (int) ((nr + chunk - 1) / chunk);
+                parallel_for_sl(n_jobs, nt, [&](int j) {
+                    const int64_t s0 = (int64_t) j * chunk;
+                    const int64_t sn = std::min(chunk, nr - s0);
+                    if (sn <= 0) { return; }
+                    const float * sp = sp_all + (size_t) s0 * (size_t) n_per_row;
+                    uint8_t * dp = dst + (size_t) s0 * row_bytes;
+                    if (target_type == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(sp, (ggml_fp16_t *) dp, sn * n_per_row);
+                    } else {
+                        ggml_fp32_to_bf16_row(sp, (ggml_bf16_t *) dp, sn * n_per_row);
+                    }
+                });
+                if (stats) {
+                    stats->quant_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c0).count();
+                }
+                continue;
+            }
+            // Last-resort fallback (e.g. MXFP8/FP8/BF16 source -> different unquantized float target)
+            saw_fallback = true;
+            std::vector<float> f32_buf;
+            const auto t_f0 = std::chrono::steady_clock::now();
             if (!src.read_rows_f32(name, r0, nr, f32_buf, err)) {
                 return false;
             }
-            uint8_t * dst = out_bytes.data() + (size_t) r0 * row_bytes;
+            if (stats) {
+                stats->read_ipc_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_f0).count();
+            }
             if (target_type == GGML_TYPE_F32) {
-                std::memcpy(dst, f32_buf.data(), (size_t) nr * row_bytes);
+                std::memcpy(dst, f32_buf.data(), dst_bytes);
             } else {
+                const auto t_c0 = std::chrono::steady_clock::now();
                 const int64_t chunk = std::max<int64_t>(1, nr / nt);
                 const int n_jobs = (int) ((nr + chunk - 1) / chunk);
                 parallel_for_sl(n_jobs, nt, [&](int j) {
@@ -284,7 +330,13 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                         ggml_fp32_to_bf16_row(sp, (ggml_bf16_t *) dp, sn * n_per_row);
                     }
                 });
+                if (stats) {
+                    stats->quant_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c0).count();
+                }
             }
+        }
+        if (stats) {
+            if (saw_exact_native && !saw_fallback) { stats->n_native_fast++; } else { stats->n_f32_fallback++; }
         }
         return true;
     }
@@ -780,8 +832,13 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         ++n_filled;
         bytes_filled += ti.nbytes;
         if ((n_filled % 200) == 0 || i + 1 == fixed_order.size()) {
-            LOG_INF("%s: populated %zu/%zu tensors (%.2f GiB, fixed backbone)\n",
-                __func__, n_filled, n_to_fill, (double) bytes_filled / (1024.0 * 1024.0 * 1024.0));
+            const double fx_el = std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load_start).count());
+            const double fx_gb = (double) bytes_filled / (1024.0 * 1024.0 * 1024.0);
+            LOG_INF("%s: populated %zu/%zu tensors (%.2f / %.2f GiB, fixed backbone | %.2f GiB/s | read=%.1fs quant=%.1fs h2d=%.1fs | native=%zu f32=%zu)\n",
+                __func__, n_filled, n_to_fill, fx_gb,
+                (double) fixed_bytes / (1024.0 * 1024.0 * 1024.0),
+                fx_gb / fx_el, load_stats.read_ipc_sec, load_stats.quant_sec, load_h2d_sec,
+                load_stats.n_native_fast, load_stats.n_f32_fallback);
         }
     }
 

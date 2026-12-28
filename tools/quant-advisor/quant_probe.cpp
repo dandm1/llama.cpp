@@ -1767,16 +1767,18 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
     const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
 
     // Helper: create context with packed chunks + flash attention + stream/imatrix callback.
-    // Caps n_batch on long-context runs (>=4096) and auto-halves pack down to 1 on VRAM OOM!
+    // Keeps n_batch == seq_ctx * p (so llama_decode accepts packed batches), caps n_ubatch <= 4096
+    // for long-context imatrix to bound compute buffer VRAM, and auto-halves pack down to 1 on OOM.
     auto make_ctx = [&](int32_t seq_ctx, int requested_pack, quant_advisor_imatrix_collector * col, int & actual_pack_out) -> llama_context * {
         stream.imatrix_collector = col;
         int p = std::max(1, requested_pack);
         while (p >= 1) {
             llama_context_params cp  = llama_context_default_params();
             cp.n_ctx                 = (uint32_t) (seq_ctx * p);
-            const uint32_t max_b     = (seq_ctx >= 4096) ? 4096u : (uint32_t) (seq_ctx * p);
-            cp.n_batch               = std::min<uint32_t>((uint32_t) (seq_ctx * p), max_b);
-            cp.n_ubatch              = cp.n_batch;
+            cp.n_batch               = (uint32_t) (seq_ctx * p);
+            cp.n_ubatch              = (col != nullptr && seq_ctx >= 4096)
+                ? std::min<uint32_t>(cp.n_batch, 4096u)
+                : cp.n_batch;
             cp.n_seq_max             = (uint32_t) p;
             cp.n_outputs_max         = 0;
             cp.n_outputs_max_per_seq = 0;
@@ -1898,7 +1900,9 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
             }
         }
         if (!opts.long_imatrix_path.empty()) {
-            const int long_pack = std::max(1, std::min(opts.pack_chunks, 4));
+            // At 4096+ tokens/chunk, pack=1 already saturates GPU Tensor Cores while keeping
+            // KV cache and compute buffer VRAM 4x smaller than pack=4.
+            const int long_pack = (opts.long_ctx >= 4096) ? 1 : std::max(1, std::min(opts.pack_chunks, 2));
             const std::string dst = (im_dir / "long_ctx.imatrix").string();
             if (!collect_one_imatrix("long_ctx", opts.long_imatrix_path, dst, opts.long_ctx, opts.long_imatrix_chunks, long_pack)) {
                 return false;
@@ -2029,7 +2033,8 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
     if (!capture_ref_set(opts.val_corpora, opts.val_ctx, opts.pack_chunks, (out_dir / "ref_val.bin").string())) {
         return false;
     }
-    if (!capture_ref_set(opts.val_long_corpora, opts.val_long_ctx, std::max(1, std::min(opts.pack_chunks, 4)), (out_dir / "ref_val_long.bin").string())) {
+    const int val_long_pack = (opts.val_long_ctx >= 4096) ? 1 : std::max(1, std::min(opts.pack_chunks, 2));
+    if (!capture_ref_set(opts.val_long_corpora, opts.val_long_ctx, val_long_pack, (out_dir / "ref_val_long.bin").string())) {
         return false;
     }
 

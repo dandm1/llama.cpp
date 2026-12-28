@@ -529,17 +529,34 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
 
 _BUF_POOL_LOCK = threading.Lock()
 _BUF_POOL_U8: list[np.ndarray] = []
+_IO_POOL_LOCK = threading.Lock()
+_IO_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_io_pool(max_workers: int = 16) -> ThreadPoolExecutor:
+    global _IO_POOL
+    if _IO_POOL is None:
+        with _IO_POOL_LOCK:
+            if _IO_POOL is None:
+                _IO_POOL = ThreadPoolExecutor(max_workers=max(1, max_workers))
+    return _IO_POOL
 
 
 def _alloc_u8_buf(nbytes: int) -> np.ndarray:
-    """Reuse pre-faulted large uint8 arrays on high-RAM hosts to avoid per-tensor mmap/munmap
-    TLB shootdowns across 100+ CPU cores."""
-    if nbytes >= 64 * 1024 * 1024 and not _should_drop_page_cache():
+    """Reuse pre-faulted uint8 arrays on high-RAM hosts to avoid per-tensor mmap/munmap
+    page faults and TLB shootdowns across 100+ CPU cores."""
+    if nbytes >= 16 * 1024 * 1024 and not _should_drop_page_cache():
         with _BUF_POOL_LOCK:
+            best_i = -1
+            best_sz = 0
             for i, arr in enumerate(_BUF_POOL_U8):
-                if arr.nbytes >= nbytes and arr.nbytes <= nbytes * 2:
-                    _BUF_POOL_U8.pop(i)
-                    return arr[:nbytes]
+                if arr.nbytes >= nbytes and arr.nbytes <= max(nbytes * 2, nbytes + 64 * 1024 * 1024):
+                    if best_i < 0 or arr.nbytes < best_sz:
+                        best_i = i
+                        best_sz = arr.nbytes
+            if best_i >= 0:
+                arr = _BUF_POOL_U8.pop(best_i)
+                return arr[:nbytes]
     return np.empty(nbytes, dtype=np.uint8)
 
 
@@ -547,15 +564,25 @@ def release_u8_buf(arr: np.ndarray | None) -> None:
     if arr is None or _should_drop_page_cache():
         return
     base = arr.base if isinstance(arr.base, np.ndarray) else arr
-    if base.dtype != np.uint8 or base.ndim != 1 or base.nbytes < 64 * 1024 * 1024:
+    if base.dtype != np.uint8 or base.ndim != 1 or base.nbytes < 16 * 1024 * 1024:
         return
     with _BUF_POOL_LOCK:
-        if len(_BUF_POOL_U8) < 4:
+        if len(_BUF_POOL_U8) < 8:
             _BUF_POOL_U8.append(base)
+
+
+_HAS_PREADV = hasattr(os, "preadv")
 
 
 def _pread_exact(fd: int, offset: int, size: int, dst_mv: memoryview) -> None:
     done = 0
+    if _HAS_PREADV:
+        while done < size:
+            n = os.preadv(fd, [dst_mv[done:size]], offset + done)
+            if n <= 0:
+                raise EOFError(f"short preadv at offset={offset + done}, remaining={size - done}")
+            done += n
+        return
     while done < size:
         chunk = os.pread(fd, size - done, offset + done)
         if not chunk:
@@ -645,10 +672,38 @@ def read_native_rows(
     def _read_file(path: Path) -> None:
         fd = os.open(str(path), os.O_RDONLY)
         try:
-            for foff, sz, doff, is_scale in ops_by_file.get(path, ()):
+            f_ops = ops_by_file.get(path, ())
+            # For a single large contiguous read (e.g. 256 MB dense BF16 or 3 GB 3D tensor),
+            # parallelize preadv across 8 threads to hit ~25+ GB/s from page cache.
+            if (
+                len(all_paths) == 1
+                and len(f_ops) == 1
+                and io_threads > 1
+                and f_ops[0][1] >= 32 * 1024 * 1024
+            ):
+                foff, sz, doff, is_scale = f_ops[0]
                 target = s_mv if is_scale else w_mv
                 assert target is not None
-                _pread_exact(fd, foff, sz, target[doff : doff + sz])
+                n_chunks = min(io_threads, 8, max(2, sz // (16 * 1024 * 1024)))
+                step = (sz + n_chunks - 1) // n_chunks
+                sub_tasks = []
+                for ci in range(n_chunks):
+                    cs = ci * step
+                    ce = min(sz, cs + step)
+                    if cs < ce:
+                        sub_tasks.append((foff + cs, ce - cs, doff + cs))
+
+                def _read_sub(arg: tuple[int, int, int]) -> None:
+                    s_off, s_sz, s_doff = arg
+                    _pread_exact(fd, s_off, s_sz, target[s_doff : s_doff + s_sz])
+
+                for _ in _get_io_pool(io_threads).map(_read_sub, sub_tasks):
+                    pass
+            else:
+                for foff, sz, doff, is_scale in f_ops:
+                    target = s_mv if is_scale else w_mv
+                    assert target is not None
+                    _pread_exact(fd, foff, sz, target[doff : doff + sz])
             if s_out_f32 is not None:
                 br = max(1, src.scale_block_r)
                 sc_raw = src.scale_cols
@@ -673,9 +728,8 @@ def read_native_rows(
 
     try:
         if len(all_paths) > 1 and io_threads > 1:
-            with ThreadPoolExecutor(max_workers=min(io_threads, len(all_paths))) as ex:
-                for _ in ex.map(_read_file, all_paths):
-                    pass
+            for _ in _get_io_pool(io_threads).map(_read_file, all_paths):
+                pass
         else:
             for p in all_paths:
                 _read_file(p)
