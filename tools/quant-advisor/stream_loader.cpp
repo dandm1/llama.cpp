@@ -481,6 +481,7 @@ void quant_advisor_stream_model::close() {
         }
     }
     owned_buffers.clear();
+    standalone_buf_idx.clear();
     moe_layers.clear();
     layer_to_idx.clear();
     trigger_to_layer.clear();
@@ -494,6 +495,30 @@ void quant_advisor_stream_model::close() {
         std::filesystem::remove(generated_skeleton_path, ec);
         generated_skeleton_path.clear();
     }
+}
+
+bool quant_advisor_stream_model::replace_standalone_buffer(ggml_backend_buffer_t old_buf,
+                                                           ggml_backend_buffer_t new_buf) {
+    if (old_buf != nullptr && new_buf == nullptr) {
+        const auto it = standalone_buf_idx.find(old_buf);
+        if (it == standalone_buf_idx.end()) {
+            return false;
+        }
+        const size_t idx = it->second;
+        standalone_buf_idx.erase(it);
+        if (idx < owned_buffers.size() && owned_buffers[idx] == old_buf) {
+            owned_buffers[idx] = nullptr;
+        }
+        ggml_backend_buffer_free(old_buf);
+        return true;
+    }
+    if (old_buf == nullptr && new_buf != nullptr) {
+        const size_t idx = owned_buffers.size();
+        owned_buffers.push_back(new_buf);
+        standalone_buf_idx[new_buf] = idx;
+        return true;
+    }
+    return false;
 }
 
 bool quant_advisor_stream_model::materialize_tensor_bytes(const std::string & name,
@@ -676,6 +701,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
             }
         }
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        standalone_buf_idx[buf] = owned_buffers.size();
         owned_buffers.push_back(buf);
 
         ti.t->buffer = buf;

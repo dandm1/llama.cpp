@@ -3710,3 +3710,314 @@ int qa_cuda_imatrix_reduce_moe(
 }
 
 } // extern "C"
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// GPU-accelerated exact double-accumulated KLD / top1 / top5 / NLL scoring
+// ---------------------------------------------------------------------------
+
+__global__ void qa_score_logits_kernel(
+    const float    * __restrict__ logits,       // [B, n_vocab]
+    const uint16_t * __restrict__ ref_logp,     // [B, n_vocab] IEEE FP16
+    const int32_t  * __restrict__ ref_top1_arr, // [B]
+    const int32_t  * __restrict__ target_arr,   // [B]
+    int                           n_vocab,
+    qa_cuda_token_score * __restrict__ out_arr) {
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float    * lg = logits   + (size_t) tok * (size_t) n_vocab;
+    const uint16_t * rp = ref_logp + (size_t) tok * (size_t) n_vocab;
+    const int32_t ref_top1   = ref_top1_arr[tok];
+    const int32_t target_tok = target_arr[tok];
+    const float   ref_val    = (ref_top1 >= 0 && ref_top1 < n_vocab) ? lg[ref_top1] : -INFINITY;
+
+    __shared__ float   sh_max[256];
+    __shared__ int32_t sh_idx[256];
+    __shared__ int32_t sh_better[256];
+    __shared__ double  sh_sum_exp[256];
+    __shared__ double  sh_sum_p_lp[256];
+    __shared__ double  sh_sum_p_logit[256];
+    __shared__ double  sh_sum_p[256];
+
+    // Pass 1: find max logit, argmax (smallest index on ties), and count strictly > ref_val
+    float   local_max = -INFINITY;
+    int32_t local_idx = 0;
+    int32_t local_bet = 0;
+    for (int i = tid; i < n_vocab; i += 256) {
+        const float v = lg[i];
+        if (v > local_max || (v == local_max && i < local_idx)) {
+            local_max = v;
+            local_idx = i;
+        }
+        if (v > ref_val) {
+            ++local_bet;
+        }
+    }
+    sh_max[tid]    = local_max;
+    sh_idx[tid]    = local_idx;
+    sh_better[tid] = local_bet;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float   om = sh_max[tid + s];
+            const int32_t oi = sh_idx[tid + s];
+            if (om > sh_max[tid] || (om == sh_max[tid] && oi < sh_idx[tid])) {
+                sh_max[tid] = om;
+                sh_idx[tid] = oi;
+            }
+            sh_better[tid] += sh_better[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float   max_v     = sh_max[0];
+    const int32_t cand_top1 = sh_idx[0];
+    const int32_t better    = sh_better[0];
+
+    // Pass 2: exact double-precision log_z and KLD terms
+    double sum_exp     = 0.0;
+    double sum_p_lp    = 0.0;
+    double sum_p_logit = 0.0;
+    double sum_p       = 0.0;
+    const double d_max = (double) max_v;
+    for (int i = tid; i < n_vocab; i += 256) {
+        const double v = (double) lg[i];
+        sum_exp += exp(v - d_max);
+        const double lp_ref = (double) __half2float(__ushort_as_half(rp[i]));
+        const double p_ref  = exp(lp_ref);
+        if (p_ref > 1e-12) {
+            sum_p_lp    += p_ref * lp_ref;
+            sum_p_logit += p_ref * v;
+            sum_p       += p_ref;
+        }
+    }
+    sh_sum_exp[tid]     = sum_exp;
+    sh_sum_p_lp[tid]    = sum_p_lp;
+    sh_sum_p_logit[tid] = sum_p_logit;
+    sh_sum_p[tid]       = sum_p;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_sum_exp[tid]     += sh_sum_exp[tid + s];
+            sh_sum_p_lp[tid]    += sh_sum_p_lp[tid + s];
+            sh_sum_p_logit[tid] += sh_sum_p_logit[tid + s];
+            sh_sum_p[tid]       += sh_sum_p[tid + s];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const double log_z = d_max + log(sh_sum_exp[0]);
+        const double kld   = sh_sum_p_lp[0] - sh_sum_p_logit[0] + sh_sum_p[0] * log_z;
+        qa_cuda_token_score ts;
+        ts.kld       = kld > 0.0 ? kld : 0.0;
+        ts.top1_miss = (cand_top1 != ref_top1) ? 1 : 0;
+        ts.top5_miss = (better >= 5) ? 1 : 0;
+        if (target_tok >= 0 && target_tok < n_vocab) {
+            ts.ref_nll  = -(double) __half2float(__ushort_as_half(rp[target_tok]));
+            ts.cand_nll = -((double) lg[target_tok] - log_z);
+            ts.has_nll  = 1;
+        } else {
+            ts.ref_nll  = 0.0;
+            ts.cand_nll = 0.0;
+            ts.has_nll  = 0;
+        }
+        out_arr[tok] = ts;
+    }
+}
+
+struct qa_score_scratch {
+    std::mutex mu;
+    int        dev_id    = -1;
+    int        cap_toks  = 0;
+    int        cap_vocab = 0;
+    cudaStream_t streams[2]   = { nullptr, nullptr };
+    float    * h_logits[2]    = { nullptr, nullptr };
+    uint16_t * h_ref_lp[2]    = { nullptr, nullptr };
+    int32_t  * h_meta[2]      = { nullptr, nullptr }; // [2 * cap_toks]
+    qa_cuda_token_score * h_out[2] = { nullptr, nullptr };
+    float    * d_logits[2]    = { nullptr, nullptr };
+    uint16_t * d_ref_lp[2]    = { nullptr, nullptr };
+    int32_t  * d_meta[2]      = { nullptr, nullptr };
+    qa_cuda_token_score * d_out[2] = { nullptr, nullptr };
+
+    void free_all() {
+        if (dev_id >= 0) {
+            (void) cudaSetDevice(dev_id);
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (streams[s])  { cudaStreamDestroy(streams[s]); streams[s] = nullptr; }
+            if (h_logits[s]) { cudaFreeHost(h_logits[s]);     h_logits[s] = nullptr; }
+            if (h_ref_lp[s]) { cudaFreeHost(h_ref_lp[s]);     h_ref_lp[s] = nullptr; }
+            if (h_meta[s])   { cudaFreeHost(h_meta[s]);       h_meta[s] = nullptr; }
+            if (h_out[s])    { cudaFreeHost(h_out[s]);        h_out[s] = nullptr; }
+            if (d_logits[s]) { cudaFree(d_logits[s]);         d_logits[s] = nullptr; }
+            if (d_ref_lp[s]) { cudaFree(d_ref_lp[s]);         d_ref_lp[s] = nullptr; }
+            if (d_meta[s])   { cudaFree(d_meta[s]);           d_meta[s] = nullptr; }
+            if (d_out[s])    { cudaFree(d_out[s]);            d_out[s] = nullptr; }
+        }
+        cap_toks  = 0;
+        cap_vocab = 0;
+        dev_id    = -1;
+    }
+
+    ~qa_score_scratch() {
+        free_all();
+    }
+};
+
+qa_score_scratch g_qa_score_pool;
+
+} // namespace
+
+extern "C" {
+
+int qa_cuda_score_logits_batch(
+    int                      n_tokens,
+    int                      n_vocab,
+    const float * const    * logits_ptrs,
+    const uint16_t * const * ref_logp_ptrs,
+    const int32_t          * ref_top1,
+    const int32_t          * target_tok,
+    qa_cuda_token_score    * out_scores) {
+    if (n_tokens <= 0 || n_vocab <= 0 || !logits_ptrs || !ref_logp_ptrs || !ref_top1 || !target_tok || !out_scores) {
+        return -1;
+    }
+    if (qa_cuda_quant_available() <= 0) {
+        return -1;
+    }
+
+    constexpr int CHUNK_TOKS = 32;
+    const int need_toks = n_tokens < CHUNK_TOKS ? n_tokens : CHUNK_TOKS;
+
+    int saved_dev = 0;
+    (void) cudaGetDevice(&saved_dev);
+
+    std::lock_guard<std::mutex> lk(g_qa_score_pool.mu);
+
+    // Pick GPU with the most free VRAM when initializing or reallocating
+    if (g_qa_score_pool.dev_id < 0 || g_qa_score_pool.cap_vocab < n_vocab || g_qa_score_pool.cap_toks < need_toks) {
+        g_qa_score_pool.free_all();
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+            (void) cudaSetDevice(saved_dev);
+            return -1;
+        }
+        int best_dev = -1;
+        size_t best_free = 0;
+        for (int d = 0; d < n_dev; ++d) {
+            if (cudaSetDevice(d) != cudaSuccess) { continue; }
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > best_free) {
+                best_free = fb;
+                best_dev  = d;
+            }
+        }
+        const size_t lg_bytes = (size_t) CHUNK_TOKS * (size_t) n_vocab * sizeof(float);
+        const size_t rp_bytes = (size_t) CHUNK_TOKS * (size_t) n_vocab * sizeof(uint16_t);
+        const size_t total_vram = 2u * (lg_bytes + rp_bytes + 4096u);
+        if (best_dev < 0 || best_free < total_vram + (256ull * 1024 * 1024)) {
+            (void) cudaSetDevice(saved_dev);
+            return -2;
+        }
+        if (cudaSetDevice(best_dev) != cudaSuccess) {
+            (void) cudaSetDevice(saved_dev);
+            return -2;
+        }
+        g_qa_score_pool.dev_id = best_dev;
+        bool ok = true;
+        for (int s = 0; s < 2 && ok; ++s) {
+            if (cudaStreamCreateWithFlags(&g_qa_score_pool.streams[s], cudaStreamNonBlocking) != cudaSuccess ||
+                cudaHostAlloc(&g_qa_score_pool.h_logits[s], lg_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&g_qa_score_pool.h_ref_lp[s], rp_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&g_qa_score_pool.h_meta[s],   (size_t) (2 * CHUNK_TOKS) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&g_qa_score_pool.h_out[s],    (size_t) CHUNK_TOKS * sizeof(qa_cuda_token_score), cudaHostAllocDefault) != cudaSuccess ||
+                cudaMalloc(&g_qa_score_pool.d_logits[s], lg_bytes) != cudaSuccess ||
+                cudaMalloc(&g_qa_score_pool.d_ref_lp[s], rp_bytes) != cudaSuccess ||
+                cudaMalloc(&g_qa_score_pool.d_meta[s],   (size_t) (2 * CHUNK_TOKS) * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&g_qa_score_pool.d_out[s],    (size_t) CHUNK_TOKS * sizeof(qa_cuda_token_score)) != cudaSuccess) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            g_qa_score_pool.free_all();
+            (void) cudaSetDevice(saved_dev);
+            return -3;
+        }
+        g_qa_score_pool.cap_toks  = CHUNK_TOKS;
+        g_qa_score_pool.cap_vocab = n_vocab;
+    } else {
+        if (cudaSetDevice(g_qa_score_pool.dev_id) != cudaSuccess) {
+            (void) cudaSetDevice(saved_dev);
+            return -2;
+        }
+    }
+
+    int slot_start[2] = { -1, -1 };
+    int slot_count[2] = { 0, 0 };
+    int cur_slot = 0;
+
+    auto drain_slot = [&](int s) -> bool {
+        if (slot_count[s] <= 0) {
+            return true;
+        }
+        if (cudaStreamSynchronize(g_qa_score_pool.streams[s]) != cudaSuccess) {
+            return false;
+        }
+        std::memcpy(out_scores + slot_start[s], g_qa_score_pool.h_out[s],
+                    (size_t) slot_count[s] * sizeof(qa_cuda_token_score));
+        slot_count[s] = 0;
+        slot_start[s] = -1;
+        return true;
+    };
+
+    const size_t lg_row_b = (size_t) n_vocab * sizeof(float);
+    const size_t rp_row_b = (size_t) n_vocab * sizeof(uint16_t);
+    bool ok = true;
+    for (int t0 = 0; t0 < n_tokens && ok; t0 += CHUNK_TOKS) {
+        const int s = cur_slot;
+        cur_slot ^= 1;
+        if (!drain_slot(s)) {
+            ok = false;
+            break;
+        }
+        const int B = (n_tokens - t0) < CHUNK_TOKS ? (n_tokens - t0) : CHUNK_TOKS;
+        for (int i = 0; i < B; ++i) {
+            std::memcpy(g_qa_score_pool.h_logits[s] + (size_t) i * (size_t) n_vocab, logits_ptrs[t0 + i], lg_row_b);
+            std::memcpy(g_qa_score_pool.h_ref_lp[s] + (size_t) i * (size_t) n_vocab, ref_logp_ptrs[t0 + i], rp_row_b);
+            g_qa_score_pool.h_meta[s][i]              = ref_top1[t0 + i];
+            g_qa_score_pool.h_meta[s][CHUNK_TOKS + i] = target_tok[t0 + i];
+        }
+        cudaStream_t st = g_qa_score_pool.streams[s];
+        if (cudaMemcpyAsync(g_qa_score_pool.d_logits[s], g_qa_score_pool.h_logits[s], (size_t) B * lg_row_b, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(g_qa_score_pool.d_ref_lp[s], g_qa_score_pool.h_ref_lp[s], (size_t) B * rp_row_b, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(g_qa_score_pool.d_meta[s],   g_qa_score_pool.h_meta[s],   (size_t) (2 * CHUNK_TOKS) * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        qa_score_logits_kernel<<<(unsigned int) B, 256u, 0, st>>>(
+            g_qa_score_pool.d_logits[s],
+            g_qa_score_pool.d_ref_lp[s],
+            g_qa_score_pool.d_meta[s],
+            g_qa_score_pool.d_meta[s] + CHUNK_TOKS,
+            n_vocab,
+            g_qa_score_pool.d_out[s]);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(g_qa_score_pool.h_out[s], g_qa_score_pool.d_out[s], (size_t) B * sizeof(qa_cuda_token_score), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        slot_start[s] = t0;
+        slot_count[s] = B;
+    }
+    if (!drain_slot(0) || !drain_slot(1)) {
+        ok = false;
+    }
+    (void) cudaSetDevice(saved_dev);
+    return ok ? 0 : -4;
+}
+
+} // extern "C"

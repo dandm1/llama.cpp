@@ -91,4 +91,22 @@ int qa_cuda_imatrix_reduce_moe(
     return -1;
 }
 
+int qa_cuda_score_logits_batch(
+    int                  n_tokens,
+    int                  n_vocab,
+    const float * const * logits_ptrs,
+    const uint16_t * const * ref_logp_ptrs,
+    const int32_t      * ref_top1,
+    const int32_t      * target_tok,
+    qa_cuda_token_score * out_scores) {
+    (void) n_tokens;
+    (void) n_vocab;
+    (void) logits_ptrs;
+    (void) ref_logp_ptrs;
+    (void) ref_top1;
+    (void) target_tok;
+    (void) out_scores;
+    return -1;
+}
+
 } // extern "C"

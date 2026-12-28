@@ -263,6 +263,11 @@ void quant_advisor_source_index::clear_native_cache() const {
     native_cache_bytes = 0;
 }
 
+const quant_advisor_source_index::native_cache_entry * quant_advisor_source_index::find_native_cache(const std::string & name) const {
+    const auto it = native_cache.find(name);
+    return it != native_cache.end() ? &it->second : nullptr;
+}
+
 bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::string> & names,
                                                       size_t max_bytes,
                                                       std::string & err) const {
@@ -917,6 +922,7 @@ namespace {
 
 bool restore_saved_entry(quant_advisor_saved_tensor & sv,
                          const quant_advisor_source_index * source,
+                         const std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> & replace_owned_buffer,
                          std::string & err) {
     if (!sv.tensor) {
         return true;
@@ -944,15 +950,40 @@ bool restore_saved_entry(quant_advisor_saved_tensor & sv,
             }
         }
     } else {
+        if (sv.temp_buffer) {
+            ggml_backend_buffer_free(sv.temp_buffer);
+            sv.temp_buffer = nullptr;
+        }
         sv.tensor->type = sv.orig_type;
         for (int d = 0; d < 4; ++d) {
             sv.tensor->nb[d] = sv.orig_nb[d];
         }
-        sv.tensor->data   = sv.orig_data;
-        sv.tensor->buffer = sv.orig_buffer;
-        if (sv.temp_buffer) {
-            ggml_backend_buffer_free(sv.temp_buffer);
-            sv.temp_buffer = nullptr;
+        if (sv.evicted_orig) {
+            ggml_backend_buffer_type_t rbuft = sv.evicted_orig_buft ? sv.evicted_orig_buft : ggml_backend_cpu_buffer_type();
+            const size_t alloc_sz = std::max(ggml_backend_buft_get_alloc_size(rbuft, sv.tensor), sv.evicted_orig_bytes.size() + 256);
+            ggml_backend_buffer_t rbuf = ggml_backend_buft_alloc_buffer(rbuft, alloc_sz);
+            if (!rbuf) {
+                rbuft = ggml_backend_cpu_buffer_type();
+                rbuf  = ggml_backend_buft_alloc_buffer(rbuft, std::max(ggml_backend_buft_get_alloc_size(rbuft, sv.tensor), sv.evicted_orig_bytes.size() + 256));
+            }
+            if (!rbuf) {
+                err = "swapper: failed restoring evicted buffer for " + sv.src_name;
+                return false;
+            }
+            ggml_backend_buffer_set_usage(rbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            sv.tensor->buffer = rbuf;
+            sv.tensor->data   = ggml_backend_buffer_get_base(rbuf);
+            ggml_backend_buffer_init_tensor(rbuf, sv.tensor);
+            ggml_backend_tensor_set(sv.tensor, sv.evicted_orig_bytes.data(), 0, sv.evicted_orig_bytes.size());
+            if (replace_owned_buffer) {
+                replace_owned_buffer(nullptr, rbuf);
+            }
+            sv.evicted_orig_bytes.clear();
+            sv.evicted_orig_bytes.shrink_to_fit();
+            sv.evicted_orig = false;
+        } else {
+            sv.tensor->data   = sv.orig_data;
+            sv.tensor->buffer = sv.orig_buffer;
         }
     }
     return true;
@@ -967,6 +998,7 @@ bool swap_single_tensor(const llama_model * model,
                         std::vector<quant_advisor_saved_tensor> & saved,
                         bool & types_changed,
                         std::string & err,
+                        const std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> & replace_owned_buffer,
                         const std::string & prefetch_next = "") {
     const auto * st = src.find(name);
     if (!st) {
@@ -1030,6 +1062,27 @@ bool swap_single_tensor(const llama_model * model,
     }
 
     // Phase 2 & 2b fast path: direct native (MXFP8/BF16/F16/F32) -> multi-GPU CUDA quantization
+    if (!used_cuda && qa_cuda_quant_available() > 0 && qa_cuda_quant_supports_type((int) eff_type)) {
+        // Zero-copy fast path when full native tensor is already resident in host-RAM native_cache
+        const auto * cached_nat = src.find_native_cache(name);
+        if (cached_nat && cached_nat->n_rows == n_rows && cached_nat->ne0 == n_per_row) {
+            const int rc = qa_cuda_quantize_rows(
+                (int) eff_type,
+                cached_nat->fmt,
+                cached_nat->data.data(),
+                cached_nat->scales.empty() ? nullptr : cached_nat->scales.data(),
+                quantized_all.data(),
+                n_rows,
+                n_per_row,
+                rows_per_expert,
+                imat_ptr,
+                imat_ptr ? n_experts : 0,
+                256);
+            if (rc == 0) {
+                used_cuda = true;
+            }
+        }
+    }
     if (!used_cuda && qa_cuda_quant_available() > 0 && qa_cuda_quant_supports_type((int) eff_type)) {
         // Align slice rows to rows_per_expert when n_experts > 1 so imatrix indexing per slice is exact
         const int64_t target_rows_cuda = std::max<int64_t>(rows_per_slice, (int64_t) ((512ull * 1024 * 1024) / std::max<size_t>(1, (size_t) n_per_row)));
@@ -1149,6 +1202,7 @@ bool swap_single_tensor(const llama_model * model,
             }
             sv.orig_data   = t->data;
             sv.orig_buffer = t->buffer;
+            const size_t orig_nbytes = ggml_nbytes(t);
 
             recompute_strides(t, eff_type);
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(sv.orig_buffer);
@@ -1172,9 +1226,38 @@ bool swap_single_tensor(const llama_model * model,
             if (orig_is_gpu) {
                 size_t free_b = 0, total_b = 0;
                 ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
-                const size_t res = (orig_dev == gpu0_dev) ? (12288ull * 1024 * 1024) : gpu_reserve;
+                const size_t res = (orig_dev == gpu0_dev) ? (10240ull * 1024 * 1024) : gpu_reserve;
                 if (free_b < need_size + res) {
                     orig_has_room = false;
+                }
+            }
+            // Tight-VRAM eviction: when swapping a standalone stream-loaded GPU weight buffer
+            // (e.g. full-recipe `verify` on 1xH100 or 6xH200) and free VRAM is tight, evict the
+            // old larger weight buffer to host RAM and free its GPU allocation FIRST so the
+            // smaller quantized replacement stays 100% on GPU (splits=1 instead of spilling to CPU!).
+            if (orig_is_gpu && !orig_has_room && replace_owned_buffer && sv.orig_buffer && orig_nbytes > 0) {
+                t->type = sv.orig_type;
+                for (int d = 0; d < 4; ++d) {
+                    t->nb[d] = sv.orig_nb[d];
+                }
+                sv.evicted_orig_bytes.resize(orig_nbytes);
+                ggml_backend_tensor_get(t, sv.evicted_orig_bytes.data(), 0, orig_nbytes);
+                if (replace_owned_buffer(sv.orig_buffer, nullptr)) {
+                    sv.evicted_orig      = true;
+                    sv.evicted_orig_buft = buft;
+                    sv.orig_buffer       = nullptr;
+                    sv.orig_data         = nullptr;
+                    recompute_strides(t, eff_type);
+                    size_t free_after = 0, total_after = 0;
+                    ggml_backend_dev_memory(orig_dev, &free_after, &total_after);
+                    const size_t evict_res = (orig_dev == gpu0_dev) ? (6144ull * 1024 * 1024) : (2048ull * 1024 * 1024);
+                    if (free_after >= need_size + evict_res) {
+                        orig_has_room = true;
+                    }
+                } else {
+                    sv.evicted_orig_bytes.clear();
+                    sv.evicted_orig_bytes.shrink_to_fit();
+                    recompute_strides(t, eff_type);
                 }
             }
             if (orig_has_room) {
@@ -1283,7 +1366,7 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
     for (size_t i = 0; i < to_swap.size(); ++i) {
         const auto & [name, eff_type] = to_swap[i];
         const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, next_name)) {
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, replace_owned_buffer, next_name)) {
             restore(err);
             return false;
         }
@@ -1358,7 +1441,7 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
                 if (!sv.in_place) {
                     any_type_changed = true;
                 }
-                if (!restore_saved_entry(sv, source, err)) {
+                if (!restore_saved_entry(sv, source, replace_owned_buffer, err)) {
                     return false;
                 }
             } else {
@@ -1384,7 +1467,7 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
         const auto & [name, eff_type] = to_swap[i];
         const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
         bool local_changed = false;
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, next_name)) {
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, replace_owned_buffer, next_name)) {
             return false;
         }
         if (local_changed) {
@@ -1400,7 +1483,7 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
 bool quant_advisor_swap_guard::restore(std::string & err) {
     bool all_ok = true;
     for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
-        if (!restore_saved_entry(*it, source, err)) {
+        if (!restore_saved_entry(*it, source, replace_owned_buffer, err)) {
             all_ok = false;
         }
     }
@@ -1408,4 +1491,18 @@ bool quant_advisor_swap_guard::restore(std::string & err) {
     applied_types.clear();
     types_changed = false;
     return all_ok;
+}
+
+void quant_advisor_swap_guard::discard_for_teardown() {
+    for (auto & sv : saved) {
+        if (sv.temp_buffer) {
+            ggml_backend_buffer_free(sv.temp_buffer);
+            sv.temp_buffer = nullptr;
+        }
+        sv.evicted_orig_bytes.clear();
+        sv.evicted_orig_bytes.shrink_to_fit();
+    }
+    saved.clear();
+    applied_types.clear();
+    types_changed = false;
 }

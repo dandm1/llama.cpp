@@ -15,6 +15,7 @@
 #include "schema.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -73,6 +74,7 @@ struct quant_advisor_source_index {
     // so multi-quant sweeps read NVMe once per band instead of once per quant type.
     bool cache_native_tensors(const std::vector<std::string> & names, size_t max_bytes, std::string & err) const;
     void clear_native_cache() const;
+    const native_cache_entry * find_native_cache(const std::string & name) const;
 
     // Read rows [row0, row0 + nr) of tensor `name` as contiguous FP32 (works identically for GGUF & safetensors).
     bool read_rows_f32(const std::string & name, int64_t row0, int64_t nr, std::vector<float> & f32_out, std::string & err) const;
@@ -120,6 +122,10 @@ struct quant_advisor_saved_tensor {
     void *                  orig_data   = nullptr;
     ggml_backend_buffer_t   orig_buffer = nullptr;
     ggml_backend_buffer_t   temp_buffer = nullptr;
+    // Tight-VRAM eviction state (when orig_buffer was a standalone GPU buffer evicted to host RAM)
+    bool                       evicted_orig      = false;
+    ggml_backend_buffer_type_t evicted_orig_buft = nullptr;
+    std::vector<uint8_t>       evicted_orig_bytes;
 };
 
 struct quant_advisor_swap_guard {
@@ -127,6 +133,8 @@ struct quant_advisor_swap_guard {
     std::vector<quant_advisor_saved_tensor> saved;
     std::map<std::string, ggml_type>        applied_types;
     bool                                    types_changed = false;
+    // Optional callback into quant_advisor_stream_model::replace_standalone_buffer for VRAM eviction
+    std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> replace_owned_buffer;
 
     quant_advisor_swap_guard() = default;
     ~quant_advisor_swap_guard();
@@ -153,4 +161,8 @@ struct quant_advisor_swap_guard {
                      int n_threads = 0);
 
     bool restore(std::string & err);
+
+    // Fast teardown path when the owning llama_model is about to be destroyed:
+    // frees temporary swap buffers without re-uploading evicted original tensors to GPU.
+    void discard_for_teardown();
 };

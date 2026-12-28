@@ -1,6 +1,7 @@
 #include "quant_probe.h"
 
 #include "common.h"
+#include "cuda_quantize.h"
 #include "imatrix_collect.h"
 #include "inspect.h"
 #include "llama-ext.h"
@@ -425,12 +426,11 @@ bool quant_advisor_load_ref_logits(const std::string & path,
 }
 
 quant_advisor_eval_session::~quant_advisor_eval_session() {
-    std::string ignore_err;
-    active_guard.restore(ignore_err);
     if (ctx) {
         llama_free(ctx);
         ctx = nullptr;
     }
+    active_guard.discard_for_teardown();
     if (stream_model) {
         stream_model->close();
         stream_model.reset();
@@ -628,6 +628,9 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                 return false;
             }
             model = stream_model->model;
+            active_guard.replace_owned_buffer = [sm = stream_model.get()](ggml_backend_buffer_t old_b, ggml_backend_buffer_t new_b) {
+                return sm->replace_standalone_buffer(old_b, new_b);
+            };
         } else {
             model = llama_model_load_from_file(work_model_path.c_str(), mparams);
             if (!model) {
@@ -843,26 +846,66 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
                 }
 
                 if (!to_score.empty()) {
+                    const int n_sc = (int) to_score.size();
+                    const int32_t v0 = ref_corpora[to_score[0].ci].n_vocab;
+                    bool uniform_vocab = true;
                     bool null_logit = false;
-                    parallel_for_n((int) to_score.size(), n_threads, [&](int k) {
+                    std::vector<const float *>    lg_ptrs((size_t) n_sc);
+                    std::vector<const uint16_t *> rp_ptrs((size_t) n_sc);
+                    std::vector<int32_t>          r_top1((size_t) n_sc);
+                    std::vector<int32_t>          t_tok((size_t) n_sc);
+                    for (int k = 0; k < n_sc; ++k) {
                         const auto & it = to_score[(size_t) k];
                         const float * lg = llama_get_logits_ith(ctx, it.bi);
                         if (!lg) {
                             null_logit = true;
-                            return;
+                            break;
                         }
                         const auto & rc = ref_corpora[it.ci];
-                        per_corpus[it.ci][it.idx] = score_token_logits(
-                            rc.n_vocab,
-                            lg,
-                            rc.base_logp.data() + it.idx * (size_t) rc.n_vocab,
-                            rc.ref_top1[it.idx],
-                            it.target_tok);
-                    });
+                        if (rc.n_vocab != v0) {
+                            uniform_vocab = false;
+                        }
+                        lg_ptrs[(size_t) k] = lg;
+                        rp_ptrs[(size_t) k] = rc.base_logp.data() + it.idx * (size_t) rc.n_vocab;
+                        r_top1[(size_t) k]  = rc.ref_top1[it.idx];
+                        t_tok[(size_t) k]   = it.target_tok;
+                    }
                     if (null_logit) {
                         llama_batch_free(batch);
                         err = "null logits from llama_get_logits_ith during packed evaluation";
                         return false;
+                    }
+
+                    bool scored_on_gpu = false;
+                    if (uniform_vocab && qa_cuda_quant_available() > 0) {
+                        std::vector<qa_cuda_token_score> gpu_sc((size_t) n_sc);
+                        if (qa_cuda_score_logits_batch(n_sc, v0, lg_ptrs.data(), rp_ptrs.data(),
+                                                       r_top1.data(), t_tok.data(), gpu_sc.data()) == 0) {
+                            for (int k = 0; k < n_sc; ++k) {
+                                const auto & it = to_score[(size_t) k];
+                                token_score ts;
+                                ts.kld       = gpu_sc[(size_t) k].kld;
+                                ts.ref_nll   = gpu_sc[(size_t) k].ref_nll;
+                                ts.cand_nll  = gpu_sc[(size_t) k].cand_nll;
+                                ts.has_nll   = gpu_sc[(size_t) k].has_nll != 0;
+                                ts.top1_miss = gpu_sc[(size_t) k].top1_miss != 0;
+                                ts.top5_miss = gpu_sc[(size_t) k].top5_miss != 0;
+                                per_corpus[it.ci][it.idx] = ts;
+                            }
+                            scored_on_gpu = true;
+                        }
+                    }
+                    if (!scored_on_gpu) {
+                        parallel_for_n(n_sc, n_threads, [&](int k) {
+                            const auto & it = to_score[(size_t) k];
+                            const auto & rc = ref_corpora[it.ci];
+                            per_corpus[it.ci][it.idx] = score_token_logits(
+                                rc.n_vocab,
+                                lg_ptrs[(size_t) k],
+                                rp_ptrs[(size_t) k],
+                                r_top1[(size_t) k],
+                                t_tok[(size_t) k]);
+                        });
                     }
                 }
             }
@@ -881,17 +924,50 @@ bool quant_advisor_eval_session::evaluate_current(quant_advisor_metrics & out, s
         std::vector<token_score> c_scores((size_t) rc.n_chunks * (size_t) rc.n_scored);
         const bool ok = decode_corpus_chunks(ctx, rc.tokens, rc.n_ctx, rc.n_chunks, rc.first_tok,
             [&](int32_t c, const float * logits) {
-                parallel_for_n(rc.n_scored, n_threads, [&](int i) {
-                    const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
-                    const size_t next_pos = (size_t) (c * rc.n_ctx + rc.first_tok + i + 1);
-                    const int32_t target_tok = next_pos < rc.tokens.size() ? (int32_t) rc.tokens[next_pos] : -1;
-                    c_scores[idx] = score_token_logits(
-                        rc.n_vocab,
-                        logits + (size_t) i * (size_t) rc.n_vocab,
-                        rc.base_logp.data() + idx * (size_t) rc.n_vocab,
-                        rc.ref_top1[idx],
-                        target_tok);
-                });
+                bool scored_gpu = false;
+                if (qa_cuda_quant_available() > 0 && rc.n_scored > 0) {
+                    std::vector<const float *>    lg_ptrs((size_t) rc.n_scored);
+                    std::vector<const uint16_t *> rp_ptrs((size_t) rc.n_scored);
+                    std::vector<int32_t>          r_top1((size_t) rc.n_scored);
+                    std::vector<int32_t>          t_tok((size_t) rc.n_scored);
+                    for (int i = 0; i < rc.n_scored; ++i) {
+                        const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
+                        const size_t next_pos = (size_t) (c * rc.n_ctx + rc.first_tok + i + 1);
+                        lg_ptrs[(size_t) i] = logits + (size_t) i * (size_t) rc.n_vocab;
+                        rp_ptrs[(size_t) i] = rc.base_logp.data() + idx * (size_t) rc.n_vocab;
+                        r_top1[(size_t) i]  = rc.ref_top1[idx];
+                        t_tok[(size_t) i]   = next_pos < rc.tokens.size() ? (int32_t) rc.tokens[next_pos] : -1;
+                    }
+                    std::vector<qa_cuda_token_score> gpu_sc((size_t) rc.n_scored);
+                    if (qa_cuda_score_logits_batch(rc.n_scored, rc.n_vocab, lg_ptrs.data(), rp_ptrs.data(),
+                                                   r_top1.data(), t_tok.data(), gpu_sc.data()) == 0) {
+                        for (int i = 0; i < rc.n_scored; ++i) {
+                            const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
+                            token_score ts;
+                            ts.kld       = gpu_sc[(size_t) i].kld;
+                            ts.ref_nll   = gpu_sc[(size_t) i].ref_nll;
+                            ts.cand_nll  = gpu_sc[(size_t) i].cand_nll;
+                            ts.has_nll   = gpu_sc[(size_t) i].has_nll != 0;
+                            ts.top1_miss = gpu_sc[(size_t) i].top1_miss != 0;
+                            ts.top5_miss = gpu_sc[(size_t) i].top5_miss != 0;
+                            c_scores[idx] = ts;
+                        }
+                        scored_gpu = true;
+                    }
+                }
+                if (!scored_gpu) {
+                    parallel_for_n(rc.n_scored, n_threads, [&](int i) {
+                        const size_t idx = (size_t) c * (size_t) rc.n_scored + (size_t) i;
+                        const size_t next_pos = (size_t) (c * rc.n_ctx + rc.first_tok + i + 1);
+                        const int32_t target_tok = next_pos < rc.tokens.size() ? (int32_t) rc.tokens[next_pos] : -1;
+                        c_scores[idx] = score_token_logits(
+                            rc.n_vocab,
+                            logits + (size_t) i * (size_t) rc.n_vocab,
+                            rc.base_logp.data() + idx * (size_t) rc.n_vocab,
+                            rc.ref_top1[idx],
+                            target_tok);
+                    });
+                }
             }, err);
         if (!ok) {
             return false;
@@ -907,6 +983,7 @@ bool quant_advisor_eval_session::evaluate_overrides(const std::map<std::string, 
                                                     quant_advisor_metrics & out,
                                                     std::string & err) {
     quant_advisor_swap_guard guard;
+    guard.replace_owned_buffer = active_guard.replace_owned_buffer;
     if (!guard.apply(model, source, has_imatrix ? &imatrix : nullptr, overrides, err, n_quant_threads)) {
         return false;
     }
@@ -1441,13 +1518,17 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 continue;
             }
             try_cache_group_raw(g);
+            const auto it_bt = anchor->base_group_types.find(g.id);
+            const ggml_type g_anchor_type = it_bt != anchor->base_group_types.end()
+                ? quant_advisor_parse_type(it_bt->second)
+                : GGML_TYPE_COUNT;
             for (const ggml_type q : ladder) {
                 if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
                     continue;
                 }
                 std::map<std::string, ggml_type> ov;
                 bool any_loaded = false;
-                bool all_match_cur = true;
+                bool all_match_cur = (!sess.source.has_lora && g_anchor_type == q);
                 for (const size_t ti : g.tensor_indices) {
                     if (inv.tensors[ti].quantizable) {
                         const std::string & tname = inv.tensors[ti].name;
@@ -1455,12 +1536,6 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                         const auto copies = llama_quant_get_tensors(sess.model, tname.c_str());
                         if (!copies.empty()) {
                             any_loaded = true;
-                            const ggml_type eff = quant_advisor_effective_type(inv.tensors[ti].ne, true, inv.tensors[ti].fixed_type, q);
-                            for (const ggml_tensor * ct : copies) {
-                                if (ct->type != eff) {
-                                    all_match_cur = false;
-                                }
-                            }
                         }
                     }
                 }
@@ -1472,7 +1547,8 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 if (!any_loaded || all_match_cur) {
                     cand_m = anchor->base_metrics;
                 } else {
-                    if (!sess.evaluate_overrides(ov, cand_m, err)) {
+                    size_t n_sw = 0;
+                    if (!sess.evaluate_overrides_incremental(ov, cand_m, n_sw, err)) {
                         sess.source.clear_native_cache();
                         return false;
                     }
@@ -1505,6 +1581,10 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                     std::string save_err;
                     out.save(opts.sensitivity_path, save_err);
                 }
+            }
+            {
+                std::string reset_err;
+                sess.reset_incremental_swaps(reset_err);
             }
             sess.source.clear_native_cache();
         }

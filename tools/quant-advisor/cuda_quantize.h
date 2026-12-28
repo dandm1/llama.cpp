@@ -95,6 +95,28 @@ int qa_cuda_imatrix_reduce_moe(
     float         * h_sum_out,
     int64_t       * h_counts_out);
 
+typedef struct qa_cuda_token_score {
+    double  kld;
+    double  ref_nll;
+    double  cand_nll;
+    int32_t has_nll;
+    int32_t top1_miss;
+    int32_t top5_miss;
+} qa_cuda_token_score;
+
+// GPU-accelerated exact double-accumulated KLD / top1 / top5 / NLL scoring for a batch of tokens.
+// `logits_ptrs[t]` points to `n_vocab` host FP32 candidate logits for token `t`.
+// `ref_logp_ptrs[t]` points to `n_vocab` host IEEE FP16 reference log-probabilities for token `t`.
+// Returns 0 on success, non-zero to fall back to CPU.
+int qa_cuda_score_logits_batch(
+    int                  n_tokens,
+    int                  n_vocab,
+    const float * const * logits_ptrs,
+    const uint16_t * const * ref_logp_ptrs,
+    const int32_t      * ref_top1,
+    const int32_t      * target_tok,
+    qa_cuda_token_score * out_scores);
+
 #ifdef __cplusplus
 }
 #endif

@@ -70,6 +70,13 @@ struct quant_advisor_stream_model {
 
     // Owned backend buffers (freed after llama_model_free)
     std::vector<ggml_backend_buffer_t> owned_buffers;
+    // Standalone 1-to-1 per-tensor buffers (safe to evict & free on tight-VRAM swaps)
+    std::unordered_map<ggml_backend_buffer_t, size_t> standalone_buf_idx;
+
+    // Replace/evict a standalone owned buffer:
+    //   - (old_buf != nullptr, new_buf == nullptr): frees old_buf and removes it from owned_buffers (returns true iff standalone)
+    //   - (old_buf == nullptr, new_buf != nullptr): registers a restored standalone buffer into owned_buffers
+    bool replace_standalone_buffer(ggml_backend_buffer_t old_buf, ggml_backend_buffer_t new_buf);
 
     // Tier C ring-streaming state
     struct moe_layer_tensors {
