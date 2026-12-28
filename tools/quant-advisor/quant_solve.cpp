@@ -24,6 +24,35 @@ int64_t kv_bytes_per_layer(const quant_advisor_inventory & inv, uint32_t n_ctx, 
     return (int64_t) ((k_row + v_row) * (size_t) n_ctx);
 }
 
+// Interpolate seconds per stack byte for a single fit_advisor_moe_rate entry at batch b
+double interp_moe_spb_ubatch(const fit_advisor_moe_rate & mr, uint32_t b) {
+    auto it = mr.points.lower_bound((int) b);
+    if (it == mr.points.end()) {
+        return mr.points.rbegin()->second * ((double) b / (double) mr.points.rbegin()->first);
+    }
+    if (it == mr.points.begin() || it->first == (int) b) {
+        return it->second;
+    }
+    auto prev = std::prev(it);
+    const double t = (double) ((int) b - prev->first) / (double) (it->first - prev->first);
+    return prev->second + t * (it->second - prev->second);
+}
+
+// Effective fraction of an MoE stack's weight bytes read/processed across batch b tokens
+double moe_active_stack_frac(int n_expert, int n_expert_used, uint32_t b) {
+    if (n_expert <= 0 || n_expert_used <= 0) {
+        return 1.0;
+    }
+    const double p = std::clamp((double) n_expert_used / (double) n_expert, 1e-4, 1.0);
+    if (b <= 1) {
+        return p;
+    }
+    // Expected fraction of distinct experts touched by b tokens, blending bandwidth (distinct)
+    // and compute (total token-expert pairs) smoothly across batch sizes
+    const double distinct = 1.0 - std::pow(1.0 - p, (double) b);
+    return std::max(p, distinct);
+}
+
 // Compute seconds per weight byte from a device's matmul or moe rate table at batch b
 double rate_s_per_byte(const fit_advisor_device_measurements * meas,
                        const quant_advisor_inventory & inv,
@@ -38,19 +67,56 @@ double rate_s_per_byte(const fit_advisor_device_measurements * meas,
         const fit_advisor_moe_rate * mr = meas->find_moe(type, (int) inv.n_expert, (int) inv.n_expert_used,
                                                          (int64_t) inv.n_embd, (int64_t) inv.n_ff_exp);
         if (mr && mr->supported && !mr->points.empty()) {
-            // linear interpolation on per-token stack time
-            auto it = mr->points.lower_bound((int) b);
-            double spb_ubatch = 0.0;
-            if (it == mr->points.end()) {
-                spb_ubatch = mr->points.rbegin()->second * ((double) b / (double) mr->points.rbegin()->first);
-            } else if (it == mr->points.begin() || it->first == (int) b) {
-                spb_ubatch = it->second;
-            } else {
-                auto prev = std::prev(it);
-                const double t = (double) ((int) b - prev->first) / (double) (it->first - prev->first);
-                spb_ubatch = prev->second + t * (it->second - prev->second);
+            return interp_moe_spb_ubatch(*mr, b) / (double) b;
+        }
+
+        // Cross-geometry interpolation: collect all measured MoE entries for this quant type,
+        // normalize each to seconds-per-active-byte, and log-linearly interpolate on expert
+        // matrix size log2(k * m) (clamped to [min, max] measured size for safe extrapolation).
+        const std::string tprefix = std::string(ggml_type_name(type)) + "/";
+        const std::string texact  = ggml_type_name(type);
+        struct moe_sample {
+            double log_elems;
+            double spb_active;
+        };
+        std::vector<moe_sample> samples;
+        for (const auto & [key, val] : meas->moe) {
+            if (!val.supported || val.points.empty() || val.n_expert <= 0 || val.n_expert_used <= 0) {
+                continue;
             }
-            return spb_ubatch / (double) b;
+            if (key != texact && key.rfind(tprefix, 0) != 0) {
+                continue;
+            }
+            const double elems = (val.k > 0 && val.m > 0) ? (double) val.k * (double) val.m : 4e6;
+            const double af    = moe_active_stack_frac(val.n_expert, val.n_expert_used, b);
+            const double spb_u = interp_moe_spb_ubatch(val, b);
+            if (af > 0.0 && spb_u > 0.0) {
+                samples.push_back({ std::log2(std::max(1.0, elems)), spb_u / af });
+            }
+        }
+        if (!samples.empty()) {
+            std::sort(samples.begin(), samples.end(),
+                [](const moe_sample & a, const moe_sample & b_s) { return a.log_elems < b_s.log_elems; });
+            const double target_elems = (inv.n_embd > 0 && inv.n_ff_exp > 0)
+                ? (double) inv.n_embd * (double) inv.n_ff_exp : 4e6;
+            const double target_log   = std::log2(std::max(1.0, target_elems));
+            double spb_active = samples.front().spb_active;
+            if (target_log <= samples.front().log_elems || samples.size() == 1) {
+                spb_active = samples.front().spb_active;
+            } else if (target_log >= samples.back().log_elems) {
+                spb_active = samples.back().spb_active;
+            } else {
+                for (size_t i = 1; i < samples.size(); ++i) {
+                    if (target_log <= samples[i].log_elems) {
+                        const double denom = samples[i].log_elems - samples[i - 1].log_elems;
+                        const double w = denom > 1e-6 ? (target_log - samples[i - 1].log_elems) / denom : 0.0;
+                        spb_active = samples[i - 1].spb_active + w * (samples[i].spb_active - samples[i - 1].spb_active);
+                        break;
+                    }
+                }
+            }
+            const double target_af = moe_active_stack_frac((int) inv.n_expert, (int) inv.n_expert_used, b);
+            return (spb_active * target_af) / (double) b;
         }
     }
 

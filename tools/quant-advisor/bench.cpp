@@ -86,10 +86,18 @@ bool quant_advisor_bench(const quant_advisor_bench_options & opts,
             mopts.moe_m         = (int64_t) inv.n_ff_exp;
         }
     } else {
-        mopts.head_size   = 128;
-        mopts.head_size_v = 128;
-        mopts.n_head      = 32;
-        mopts.n_head_kv   = 8;
+        // Model-agnostic default: measure compact MoE (e64x8, 2048x1024) + hd128 in pass 1,
+        // then frontier MoE (e256x8, 6144x2048) + hd256 in pass 2 so `solve` can interpolate
+        // smoothly across any dense or MoE architecture without re-benching per model!
+        mopts.head_size     = 128;
+        mopts.head_size_v   = 128;
+        mopts.n_head        = 32;
+        mopts.n_head_kv     = 8;
+        mopts.moe_types     = ladder;
+        mopts.n_expert      = 64;
+        mopts.n_expert_used = 8;
+        mopts.moe_k         = 2048;
+        mopts.moe_m         = 1024;
     }
 
     // Enumerate all GPU / accelerator devices first, then CPU last (matching fit-advisor convention)
@@ -137,6 +145,22 @@ bool quant_advisor_bench(const quant_advisor_bench_options & opts,
         const auto fp = fit_advisor_fingerprint(dev, is_cpu ? n_threads : 0);
 
         const auto & meas = out.measurements.ensure(dev, mopts, opts.force);
+        if (!has_inv) {
+            // Pass 2 (incremental, force=false): append frontier large-MoE + hd256 attention
+            fit_advisor_measure_options mopts_large = mopts;
+            mopts_large.weight_types.clear();
+            mopts_large.measure_copy  = false;
+            mopts_large.head_size     = 256;
+            mopts_large.head_size_v   = 256;
+            mopts_large.n_head        = 24;
+            mopts_large.n_head_kv     = 4;
+            mopts_large.moe_types     = ladder;
+            mopts_large.n_expert      = 256;
+            mopts_large.n_expert_used = 8;
+            mopts_large.moe_k         = 6144;
+            mopts_large.moe_m         = 2048;
+            (void) out.measurements.ensure(dev, mopts_large, /*force=*/false);
+        }
 
         quant_advisor_hw_device hd;
         hd.name              = ggml_backend_dev_name(dev);

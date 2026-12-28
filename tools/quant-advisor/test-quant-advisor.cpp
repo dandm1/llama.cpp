@@ -574,6 +574,107 @@ void test_inprocess_imatrix_collector_roundtrip() {
     std::printf("[PASS] test_inprocess_imatrix_collector_roundtrip\n");
 }
 
+void test_moe_cross_geometry_interpolation() {
+    // Target model: intermediate MoE shape e128x6 (4096x1536) NOT directly present in hardware cache
+    quant_advisor_inventory inv;
+    inv.model_name    = "mid-moe-test";
+    inv.arch          = "qwen3moe";
+    inv.n_layer       = 2;
+    inv.n_embd        = 4096;
+    inv.n_ff_exp      = 1536;
+    inv.n_expert      = 128;
+    inv.n_expert_used = 6;
+    inv.n_head        = 32;
+    inv.n_head_kv     = 8;
+    inv.head_size     = 128;
+    inv.head_size_v   = 128;
+
+    for (int il = 0; il < 2; ++il) {
+        quant_advisor_tensor_desc td;
+        td.name        = "blk." + std::to_string(il) + ".ffn_down_exps.weight";
+        td.layer       = il;
+        td.kind        = FIT_ADVISOR_TENSOR_FFN_EXPS;
+        td.ne[0]       = 1536;
+        td.ne[1]       = 4096;
+        td.ne[2]       = 128;
+        td.ne[3]       = 1;
+        td.quantizable = true;
+        const size_t ti = inv.tensors.size();
+        inv.tensors.push_back(td);
+
+        quant_advisor_group_desc g;
+        g.id          = "L0" + std::to_string(il) + "_ffn_exps_down";
+        g.layer_begin = il;
+        g.layer_end   = il + 1;
+        g.kind        = FIT_ADVISOR_TENSOR_FFN_EXPS;
+        g.tensor_indices.push_back(ti);
+        inv.groups.push_back(g);
+    }
+
+    quant_advisor_sensitivity sens;
+    sens.corpora = { "general" };
+    quant_advisor_anchor anc;
+    anc.name = "a0";
+    for (const auto & g : inv.groups) {
+        quant_advisor_probe_entry pe;
+        pe.group_id   = g.id;
+        pe.type       = GGML_TYPE_Q4_K;
+        pe.kld_probed = true;
+        anc.entries.push_back(pe);
+    }
+    sens.anchors.push_back(anc);
+
+    auto make_hw = [&](double active_bw_small, double active_bw_large) {
+        quant_advisor_hardware hw;
+        hw.hostname = "interp-host";
+        quant_advisor_hw_device gpu;
+        gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+        gpu.total_memory = 24ll * 1024 * 1024 * 1024;
+        gpu.free_memory  = 22ll * 1024 * 1024 * 1024;
+        gpu.margin       = 1ll  * 1024 * 1024 * 1024;
+        hw.devices.push_back(gpu);
+
+        fit_advisor_device_measurements dm;
+        // Put intentionally huge dense matmul (10 TB/s) so we prove solver uses MoE interpolation, NOT matmul fallback!
+        fit_advisor_matmul_rate mm;
+        mm.supported = true; mm.bytes_per_s = 10000e9; mm.s_per_byte_b1 = 1.0 / 10000e9;
+        dm.matmul["q4_K"] = mm;
+
+        // Canonical compact MoE (e64x8, 2048x1024): active frac at b=1 is 8/64 = 0.125
+        fit_advisor_moe_rate mr_small;
+        mr_small.supported = true; mr_small.n_expert = 64; mr_small.n_expert_used = 8;
+        mr_small.k = 2048; mr_small.m = 1024;
+        mr_small.points[1]   = (8.0 / 64.0) / active_bw_small;
+        mr_small.points[512] = 1.0 / active_bw_small;
+        dm.moe[fit_advisor_moe_key(GGML_TYPE_Q4_K, 64, 8, 2048, 1024)] = mr_small;
+
+        // Canonical frontier MoE (e256x8, 6144x2048): active frac at b=1 is 8/256 = 0.03125
+        fit_advisor_moe_rate mr_large;
+        mr_large.supported = true; mr_large.n_expert = 256; mr_large.n_expert_used = 8;
+        mr_large.k = 6144; mr_large.m = 2048;
+        mr_large.points[1]   = (8.0 / 256.0) / active_bw_large;
+        mr_large.points[512] = 1.0 / active_bw_large;
+        dm.moe[fit_advisor_moe_key(GGML_TYPE_Q4_K, 256, 8, 6144, 2048)] = mr_large;
+
+        hw.measurements.devices["gpu0"] = dm;
+        return hw;
+    };
+
+    quant_advisor_solve_options opts;
+    opts.ladder  = { GGML_TYPE_Q4_K };
+    opts.n_ctx   = 4096;
+    opts.allow_mtp = false;
+
+    const auto r_low  = quant_advisor_solve(inv, sens, make_hw(200e9, 200e9), opts);
+    const auto r_mid  = quant_advisor_solve(inv, sens, make_hw(200e9, 600e9), opts);
+    const auto r_high = quant_advisor_solve(inv, sens, make_hw(600e9, 600e9), opts);
+    CHECK(r_low.ok && r_mid.ok && r_high.ok);
+    CHECK(r_mid.recipe.predicted_gen_tps > r_low.recipe.predicted_gen_tps * 1.15);
+    CHECK(r_mid.recipe.predicted_gen_tps < r_high.recipe.predicted_gen_tps * 0.90);
+    std::printf("[PASS] test_moe_cross_geometry_interpolation (low=%.1f < mid=%.1f < high=%.1f tok/s)\n",
+        r_low.recipe.predicted_gen_tps, r_mid.recipe.predicted_gen_tps, r_high.recipe.predicted_gen_tps);
+}
+
 } // namespace
 
 int main() {
@@ -585,6 +686,7 @@ int main() {
     test_coexistence_constraints_gpu_subset_and_reserves();
     test_window_and_verify_section_partitioning();
     test_inprocess_imatrix_collector_roundtrip();
+    test_moe_cross_geometry_interpolation();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
