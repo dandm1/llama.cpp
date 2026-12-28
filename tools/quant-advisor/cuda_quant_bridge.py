@@ -18,6 +18,7 @@ import ctypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -438,6 +439,33 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
     return None
 
 
+_BUF_POOL_LOCK = threading.Lock()
+_BUF_POOL_U8: list[np.ndarray] = []
+
+
+def _alloc_u8_buf(nbytes: int) -> np.ndarray:
+    """Reuse pre-faulted large uint8 arrays on high-RAM hosts to avoid per-tensor mmap/munmap
+    TLB shootdowns across 100+ CPU cores."""
+    if nbytes >= 64 * 1024 * 1024 and not _should_drop_page_cache():
+        with _BUF_POOL_LOCK:
+            for i, arr in enumerate(_BUF_POOL_U8):
+                if arr.nbytes >= nbytes and arr.nbytes <= nbytes * 2:
+                    _BUF_POOL_U8.pop(i)
+                    return arr[:nbytes]
+    return np.empty(nbytes, dtype=np.uint8)
+
+
+def release_u8_buf(arr: np.ndarray | None) -> None:
+    if arr is None or _should_drop_page_cache():
+        return
+    base = arr.base if isinstance(arr.base, np.ndarray) else arr
+    if base.dtype != np.uint8 or base.ndim != 1 or base.nbytes < 64 * 1024 * 1024:
+        return
+    with _BUF_POOL_LOCK:
+        if len(_BUF_POOL_U8) < 4:
+            _BUF_POOL_U8.append(base)
+
+
 def _pread_exact(fd: int, offset: int, size: int, dst_mv: memoryview) -> None:
     done = 0
     while done < size:
@@ -473,8 +501,8 @@ def read_native_rows(
     else:
         scale_row_bytes = 0
 
-    w_out = np.empty(nr * row_bytes, dtype=np.uint8)
-    s_out = np.empty(nr * scale_row_bytes, dtype=np.uint8) if scale_row_bytes > 0 else None
+    w_out = _alloc_u8_buf(nr * row_bytes)
+    s_out = _alloc_u8_buf(nr * scale_row_bytes) if scale_row_bytes > 0 else None
     s_out_f32 = s_out.view(np.float32).reshape(nr, n_sc128) if (s_out is not None and src.fmt == QA_CUDA_SRC_FP8_BLOCK128) else None
 
     # Build exact list of (file_path, file_off, nbytes, dst_off, is_scale) read ops

@@ -224,7 +224,9 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                                       std::vector<uint8_t> & out_bytes,
                                       std::string & err,
                                       int n_threads,
-                                      const std::string & prefetch_next) {
+                                      const std::string & prefetch_next,
+                                      std::vector<uint8_t> * scratch_data,
+                                      std::vector<uint8_t> * scratch_scales) {
     const int64_t n_per_row       = ne[0];
     const int64_t rows_per_expert = std::max<int64_t>(1, ne[1]);
     const int64_t n_experts       = std::max<int64_t>(1, ne[2] * ne[3]);
@@ -305,8 +307,10 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
             cuda_slice = exp_per * rows_per_expert;
         }
 
-        std::vector<uint8_t> nat_data;
-        std::vector<uint8_t> nat_scales;
+        std::vector<uint8_t> local_nat_data;
+        std::vector<uint8_t> local_nat_scales;
+        std::vector<uint8_t> & nat_data   = scratch_data   ? *scratch_data   : local_nat_data;
+        std::vector<uint8_t> & nat_scales = scratch_scales ? *scratch_scales : local_nat_scales;
         bool used_cuda = true;
         for (int64_t r0 = 0; r0 < n_rows; r0 += cuda_slice) {
             const int64_t nr = std::min(cuda_slice, n_rows - r0);
@@ -557,6 +561,11 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         return ggml_backend_cpu_buffer_type();
     };
 
+    // Reusable scratch buffers across persistent tensor loads (avoids per-tensor 3+ GiB mmap/munmap TLB shootdowns)
+    std::vector<uint8_t> load_out_scratch;
+    std::vector<uint8_t> load_nat_data_scratch;
+    std::vector<uint8_t> load_nat_scales_scratch;
+
     // Helper: allocate standalone buffer for a single persistent tensor and populate it from source
     auto alloc_and_fill_tensor = [&](const t_info & ti, ggml_backend_buffer_type_t buft, const std::string & prefetch_next = "") -> bool {
         const size_t alloc_sz = std::max(ggml_backend_buft_get_alloc_size(buft, ti.t), ti.nbytes + 256);
@@ -577,11 +586,12 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         ti.t->data   = ggml_backend_buffer_get_base(buf);
         ggml_backend_buffer_init_tensor(buf, ti.t);
 
-        std::vector<uint8_t> bytes;
-        if (!materialize_tensor_bytes(ti.name, ti.t->ne, ti.t->type, bytes, err, prefetch_next)) {
+        if (!quant_advisor_materialize_tensor(*src_ref, imat_ref, ti.name, ti.t->ne, ti.t->type,
+                                              load_out_scratch, err, n_threads, prefetch_next,
+                                              &load_nat_data_scratch, &load_nat_scales_scratch)) {
             return false;
         }
-        ggml_backend_tensor_set(ti.t, bytes.data(), 0, bytes.size());
+        ggml_backend_tensor_set(ti.t, load_out_scratch.data(), 0, load_out_scratch.size());
         return true;
     };
 

@@ -175,4 +175,6 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
                                       std::vector<uint8_t> & out_bytes,
                                       std::string & err,
                                       int n_threads = 0,
-                                      const std::string & prefetch_next = "");
+                                      const std::string & prefetch_next = "",
+                                      std::vector<uint8_t> * scratch_data = nullptr,
+                                      std::vector<uint8_t> * scratch_scales = nullptr);

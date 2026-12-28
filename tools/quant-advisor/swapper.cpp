@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,9 @@
 #include <thread>
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -197,10 +201,13 @@ std::string quant_advisor_detect_repo_root(const std::string & explicit_root) {
 
 struct quant_advisor_source_index::bridge_proc {
 #ifndef _WIN32
-    pid_t      pid    = -1;
-    int        in_fd  = -1; // parent writes to child's stdin
-    int        out_fd = -1; // parent reads from child's stdout
-    std::mutex mu;
+    pid_t       pid      = -1;
+    int         in_fd    = -1; // parent writes to child's stdin
+    int         out_fd   = -1; // parent reads from child's stdout
+    std::string shm_path;
+    uint8_t   * shm_ptr  = nullptr;
+    size_t      shm_size = 0;
+    std::mutex  mu;
 #endif
 
     ~bridge_proc() {
@@ -223,6 +230,15 @@ struct quant_advisor_source_index::bridge_proc {
             int st = 0;
             ::waitpid(pid, &st, 0);
             pid = -1;
+        }
+        if (shm_ptr) {
+            ::munmap(shm_ptr, shm_size);
+            shm_ptr  = nullptr;
+            shm_size = 0;
+        }
+        if (!shm_path.empty()) {
+            ::unlink(shm_path.c_str());
+            shm_path.clear();
         }
 #endif
     }
@@ -380,6 +396,46 @@ bool quant_advisor_source_index::open(const std::string & path, std::string & er
             err = std::string("failed to parse safetensors_provider LIST: ") + ex.what();
             close();
             return false;
+        }
+
+        // Optional zero-copy /dev/shm IPC buffer (1.5 GiB) when >=4 GiB free on /dev/shm
+        // Eliminates multi-GB kernel pipe copies while falling back cleanly to pipes on small /dev/shm.
+        {
+            struct statvfs sv{};
+            const size_t want_shm = 1536ull * 1024 * 1024;
+            if (::statvfs("/dev/shm", &sv) == 0 &&
+                (size_t) sv.f_bavail * (size_t) sv.f_frsize >= 4ull * 1024 * 1024 * 1024) {
+                static std::atomic<uint64_t> shm_seq{ 0 };
+                const std::string spath = "/dev/shm/qa_ipc_" + std::to_string(::getpid()) + "_" +
+                                          std::to_string(++shm_seq) + ".bin";
+                const int sfd = ::open(spath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+                if (sfd >= 0) {
+                    if (::ftruncate(sfd, (off_t) want_shm) == 0) {
+                        void * ptr = ::mmap(nullptr, want_shm, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+                        ::close(sfd);
+                        if (ptr != MAP_FAILED) {
+                            const std::string attach_req = "SHM_ATTACH " + spath + " " + std::to_string(want_shm) + "\n";
+                            std::string ack;
+                            if (write_all(bridge->in_fd, attach_req.data(), attach_req.size()) &&
+                                read_line(bridge->out_fd, ack) && ack == "OK") {
+                                bridge->shm_path = spath;
+                                bridge->shm_ptr  = static_cast<uint8_t *>(ptr);
+                                bridge->shm_size = want_shm;
+                                LOG_INF("%s: enabled zero-copy /dev/shm IPC (%zu MiB at %s)\n",
+                                    __func__, want_shm / (1024 * 1024), spath.c_str());
+                            } else {
+                                ::munmap(ptr, want_shm);
+                                ::unlink(spath.c_str());
+                            }
+                        } else {
+                            ::unlink(spath.c_str());
+                        }
+                    } else {
+                        ::close(sfd);
+                        ::unlink(spath.c_str());
+                    }
+                }
+            }
         }
 
         LOG_INF("%s: indexed %zu lazy tensors directly from safetensors dir %s (zero BF16 GGUF copy)\n",
@@ -588,8 +644,17 @@ bool quant_advisor_source_index::read_rows_native(const std::string & name,
             err = "safetensors bridge returned empty native payload for " + name;
             return false;
         }
-        fmt_out = (int) hdr.fmt_id;
+        const bool via_shm = (hdr.fmt_id & 0x80000000u) != 0u;
+        fmt_out = (int) (hdr.fmt_id & 0x7FFFFFFFu);
         data_out.resize((size_t) hdr.data_bytes);
+        if (via_shm && bridge->shm_ptr && hdr.data_bytes + hdr.scale_bytes <= bridge->shm_size) {
+            std::memcpy(data_out.data(), bridge->shm_ptr, (size_t) hdr.data_bytes);
+            if (hdr.scale_bytes > 0) {
+                scales_out.resize((size_t) hdr.scale_bytes);
+                std::memcpy(scales_out.data(), bridge->shm_ptr + (size_t) hdr.data_bytes, (size_t) hdr.scale_bytes);
+            }
+            return true;
+        }
         if (!read_all(bridge->out_fd, data_out.data(), (size_t) hdr.data_bytes)) {
             err = "safetensors bridge truncated native data for " + name;
             return false;

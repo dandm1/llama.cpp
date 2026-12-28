@@ -29,6 +29,7 @@ import ctypes
 import gc
 import json
 import logging
+import mmap
 import os
 import struct
 import sys
@@ -43,10 +44,17 @@ _LIBC: Any = None
 
 
 def _malloc_trim() -> None:
-    """Ask glibc to return freed anonymous arena pages to the OS immediately."""
+    """Ask glibc to return freed anonymous arena pages to the OS on memory-constrained hosts.
+    Skipped on high-RAM (>=512 GiB) hosts where munmap triggers expensive cross-core TLB shootdowns."""
     global _LIBC
     if sys.platform != "linux":
         return
+    try:
+        from cuda_quant_bridge import _should_drop_page_cache
+        if not _should_drop_page_cache():
+            return
+    except Exception:
+        pass
     if _LIBC is None:
         try:
             _LIBC = ctypes.CDLL("libc.so.6")
@@ -231,6 +239,7 @@ def main() -> int:
         NativeSource,
         extract_native_source,
         read_native_rows,
+        release_u8_buf,
     )
 
     # Cache native MXFP8/BF16/F16 descriptors lazily per tensor name
@@ -282,6 +291,39 @@ def main() -> int:
 
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
+    shm_file: Any = None
+    shm_mm: Any = None
+    shm_mv: memoryview | None = None
+    shm_size: int = 0
+
+    def _close_shm() -> None:
+        nonlocal shm_file, shm_mm, shm_mv, shm_size
+        if shm_mv is not None:
+            shm_mv.release()
+            shm_mv = None
+        if shm_mm is not None:
+            shm_mm.close()
+            shm_mm = None
+        if shm_file is not None:
+            shm_file.close()
+            shm_file = None
+        shm_size = 0
+
+    def _send_native_payload(fmt_id: int, w_view: Any, s_view: Any) -> None:
+        w_len = len(w_view)
+        s_len = len(s_view)
+        if shm_mv is not None and (w_len + s_len) <= shm_size:
+            shm_mv[0:w_len] = w_view
+            if s_len:
+                shm_mv[w_len : w_len + s_len] = s_view
+            _write_all_pipe(struct.pack("<IQQ", fmt_id | 0x80000000, w_len, s_len))
+            stdout_buf.flush()
+            return
+        _write_all_pipe(struct.pack("<IQQ", fmt_id, w_len, s_len))
+        _write_all_pipe(w_view)
+        if s_len:
+            _write_all_pipe(s_view)
+        stdout_buf.flush()
 
     def _write_all_pipe(data: Any) -> None:
         """Write arbitrary-sized buffers safely in <=64 MiB chunks so Linux's 2 GiB write() cap
@@ -308,7 +350,28 @@ def main() -> int:
         if line == "QUIT":
             _drop_prefetch()
             prefetch_pool.shutdown(wait=True)
+            _close_shm()
             break
+
+        if line.startswith("SHM_ATTACH "):
+            parts = line.split()
+            ok = False
+            if len(parts) == 3:
+                try:
+                    _close_shm()
+                    spath = parts[1]
+                    ssz = int(parts[2])
+                    shm_file = open(spath, "r+b")
+                    shm_mm = mmap.mmap(shm_file.fileno(), ssz)
+                    shm_mv = memoryview(shm_mm)
+                    shm_size = ssz
+                    ok = True
+                except Exception as exc:
+                    sys.stderr.write(f"safetensors_provider: SHM_ATTACH failed: {exc}\n")
+                    _close_shm()
+            stdout_buf.write(b"OK\n" if ok else b"ERR\n")
+            stdout_buf.flush()
+            continue
 
         if line == "LIST":
             entries = []
@@ -377,16 +440,15 @@ def main() -> int:
                         fmt_id, w_all, s_all = cached_native_val
                         w_view = memoryview(w_all)[row0 * row_bytes : (row0 + nr) * row_bytes]
                         s_view = memoryview(s_all)[row0 * scale_rb : (row0 + nr) * scale_rb] if s_all is not None else b""
-                        _write_all_pipe(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
-                        _write_all_pipe(w_view)
-                        if len(s_view):
-                            _write_all_pipe(s_view)
-                        stdout_buf.flush()
+                        _send_native_payload(fmt_id, w_view, s_view)
                         if row0 + nr >= total_rows:
                             cur_b = w_all.nbytes
-                            del w_view, s_view, w_all, s_all
+                            del w_view, s_view
                             cached_native_val = None
                             cached_native_name = None
+                            release_u8_buf(w_all)
+                            release_u8_buf(s_all)
+                            del w_all, s_all
                             if cur_b >= TRIM_THRESHOLD_BYTES:
                                 _malloc_trim()
                     elif prefetch_name == name and prefetch_kind == "native" and prefetch_fut is not None:
@@ -398,29 +460,27 @@ def main() -> int:
                         fmt_id, w_all, s_all = cached_native_val
                         w_view = memoryview(w_all)[row0 * row_bytes : (row0 + nr) * row_bytes]
                         s_view = memoryview(s_all)[row0 * scale_rb : (row0 + nr) * scale_rb] if s_all is not None else b""
-                        _write_all_pipe(struct.pack("<IQQ", fmt_id, len(w_view), len(s_view)))
-                        _write_all_pipe(w_view)
-                        if len(s_view):
-                            _write_all_pipe(s_view)
-                        stdout_buf.flush()
+                        _send_native_payload(fmt_id, w_view, s_view)
                         if row0 + nr >= total_rows:
                             cur_b = w_all.nbytes
-                            del w_view, s_view, w_all, s_all
+                            del w_view, s_view
                             cached_native_val = None
                             cached_native_name = None
+                            release_u8_buf(w_all)
+                            release_u8_buf(s_all)
+                            del w_all, s_all
                             if cur_b >= TRIM_THRESHOLD_BYTES:
                                 _malloc_trim()
                     else:
                         w_arr, s_arr = read_native_rows(nsrc, row0, nr)
                         w_mv = memoryview(w_arr)
                         s_mv = memoryview(s_arr) if s_arr is not None else b""
-                        _write_all_pipe(struct.pack("<IQQ", nsrc.fmt, len(w_mv), len(s_mv)))
-                        _write_all_pipe(w_mv)
-                        if len(s_mv):
-                            _write_all_pipe(s_mv)
-                        stdout_buf.flush()
+                        _send_native_payload(nsrc.fmt, w_mv, s_mv)
                         cur_b = w_arr.nbytes
-                        del w_mv, s_mv, w_arr, s_arr
+                        del w_mv, s_mv
+                        release_u8_buf(w_arr)
+                        release_u8_buf(s_arr)
+                        del w_arr, s_arr
                         if cur_b >= TRIM_THRESHOLD_BYTES:
                             _malloc_trim()
                 else:
@@ -452,9 +512,7 @@ def main() -> int:
                         cached_name = None
                         if cur_bytes >= TRIM_THRESHOLD_BYTES:
                             _malloc_trim()
-                    _write_all_pipe(struct.pack("<IQQ", QA_CUDA_SRC_F32, len(raw), 0))
-                    _write_all_pipe(raw)
-                    stdout_buf.flush()
+                    _send_native_payload(QA_CUDA_SRC_F32, raw, b"")
             except Exception as exc:
                 sys.stderr.write(f"safetensors_provider: error reading native {name}: {exc}\n")
                 stdout_buf.write(struct.pack("<IQQ", 0, 0, 0))

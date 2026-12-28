@@ -3050,6 +3050,83 @@ std::vector<int> qa_parse_allowed_devices(int dev_count) {
     return out;
 }
 
+struct qa_gpu_scratch_pool {
+    std::mutex   mu;
+    cudaStream_t streams[2]  = { nullptr, nullptr };
+    void       * d_src[2]    = { nullptr, nullptr };
+    size_t       d_src_cap   = 0;
+    uint8_t    * d_scales[2] = { nullptr, nullptr };
+    size_t       d_scl_cap   = 0;
+    void       * d_dst[2]    = { nullptr, nullptr };
+    size_t       d_dst_cap   = 0;
+    uint8_t    * h_src[2]    = { nullptr, nullptr };
+    size_t       h_src_cap   = 0;
+    uint8_t    * h_scales[2] = { nullptr, nullptr };
+    size_t       h_scl_cap   = 0;
+    uint8_t    * h_dst[2]    = { nullptr, nullptr };
+    size_t       h_dst_cap   = 0;
+    float      * d_imat      = nullptr;
+    size_t       d_imat_cap  = 0;
+    bool         pinned_ok   = true;
+};
+
+constexpr int QA_MAX_POOLED_GPUS = 16;
+qa_gpu_scratch_pool g_qa_pools[QA_MAX_POOLED_GPUS];
+
+bool qa_ensure_dev_buf(void * (&bufs)[2], size_t & cap, size_t need) {
+    if (need == 0 || cap >= need) return true;
+    for (int s = 0; s < 2; ++s) {
+        if (bufs[s]) { cudaFree(bufs[s]); bufs[s] = nullptr; }
+    }
+    cap = 0;
+    for (int s = 0; s < 2; ++s) {
+        if (cudaMalloc(&bufs[s], need) != cudaSuccess) {
+            for (int k = 0; k < 2; ++k) {
+                if (bufs[k]) { cudaFree(bufs[k]); bufs[k] = nullptr; }
+            }
+            return false;
+        }
+    }
+    cap = need;
+    return true;
+}
+
+bool qa_ensure_dev_u8(uint8_t * (&bufs)[2], size_t & cap, size_t need) {
+    if (need == 0 || cap >= need) return true;
+    for (int s = 0; s < 2; ++s) {
+        if (bufs[s]) { cudaFree(bufs[s]); bufs[s] = nullptr; }
+    }
+    cap = 0;
+    for (int s = 0; s < 2; ++s) {
+        if (cudaMalloc(&bufs[s], need) != cudaSuccess) {
+            for (int k = 0; k < 2; ++k) {
+                if (bufs[k]) { cudaFree(bufs[k]); bufs[k] = nullptr; }
+            }
+            return false;
+        }
+    }
+    cap = need;
+    return true;
+}
+
+bool qa_ensure_pinned_u8(uint8_t * (&bufs)[2], size_t & cap, size_t need) {
+    if (need == 0 || cap >= need) return true;
+    for (int s = 0; s < 2; ++s) {
+        if (bufs[s]) { cudaFreeHost(bufs[s]); bufs[s] = nullptr; }
+    }
+    cap = 0;
+    for (int s = 0; s < 2; ++s) {
+        if (cudaHostAlloc(&bufs[s], need, cudaHostAllocDefault) != cudaSuccess) {
+            for (int k = 0; k < 2; ++k) {
+                if (bufs[k]) { cudaFreeHost(bufs[k]); bufs[k] = nullptr; }
+            }
+            return false;
+        }
+    }
+    cap = need;
+    return true;
+}
+
 bool qa_run_gpu_shard(
     const qa_gpu_worker_info & w,
     int                        target_type,
@@ -3064,6 +3141,7 @@ bool qa_run_gpu_shard(
     const float              * imatrix,
     int64_t                    imatrix_n_experts) {
     if (row_count <= 0) return true;
+    if (w.dev_id < 0 || w.dev_id >= QA_MAX_POOLED_GPUS) return false;
     if (cudaSetDevice(w.dev_id) != cudaSuccess) return false;
     (void) cudaDeviceSetCacheConfig(cudaFuncCachePreferL1);
 
@@ -3079,18 +3157,20 @@ bool qa_run_gpu_shard(
         ? (size_t) imatrix_n_experts * (size_t) n_per_row * sizeof(float)
         : 0u;
 
-    const size_t avail_for_streams = (w.budget_bytes > imat_bytes + 16ull * 1024 * 1024)
-        ? (w.budget_bytes - imat_bytes)
-        : 0u;
+    // Cap per-GPU pooled working set to <= 128 MiB (2 slots x <=64 MiB) so streams stay fast
+    // and never bloat VRAM on smaller workstation GPUs.
+    const size_t max_pool_bytes = std::min<size_t>(w.budget_bytes, 128ull * 1024 * 1024);
+    const size_t avail_for_streams = (max_pool_bytes > imat_bytes + 8ull * 1024 * 1024)
+        ? (max_pool_bytes - imat_bytes)
+        : (w.budget_bytes > imat_bytes + 8ull * 1024 * 1024 ? (w.budget_bytes - imat_bytes) : 0u);
     const size_t per_row_vram = src_rb + scale_rb + dst_rb;
     if (avail_for_streams < 2u * per_row_vram || per_row_vram == 0) {
         return false;
     }
 
-    // 2 double-buffered streams; cap each chunk so H2D/compute/D2H pipeline smoothly
+    // 2 double-buffered streams; ~16-32 MiB chunks pipeline H2D/compute/D2H smoothly
     int64_t chunk_rows = (int64_t) (avail_for_streams / (2u * per_row_vram));
     chunk_rows = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, row_count));
-    // Align down to 32 rows when chunk_rows > 64 for cleaner memory coalescing
     if (chunk_rows > 64) {
         chunk_rows = (chunk_rows / 32) * 32;
     }
@@ -3099,76 +3179,113 @@ bool qa_run_gpu_shard(
     const size_t chunk_scale_bytes = (size_t) chunk_rows * scale_rb;
     const size_t chunk_dst_bytes   = (size_t) chunk_rows * dst_rb;
 
-    float        * d_imat      = nullptr;
-    void         * d_src[2]    = { nullptr, nullptr };
-    uint8_t      * d_scales[2] = { nullptr, nullptr };
-    void         * d_dst[2]    = { nullptr, nullptr };
-    cudaStream_t   streams[2]  = { nullptr, nullptr };
-
-    auto cleanup = [&]() {
-        for (int s = 0; s < 2; ++s) {
-            if (streams[s])  cudaStreamDestroy(streams[s]);
-            if (d_src[s])    cudaFree(d_src[s]);
-            if (d_scales[s]) cudaFree(d_scales[s]);
-            if (d_dst[s])    cudaFree(d_dst[s]);
-        }
-        if (d_imat) cudaFree(d_imat);
-    };
-
-    if (imat_bytes > 0) {
-        if (cudaMalloc(&d_imat, imat_bytes) != cudaSuccess ||
-            cudaMemcpy(d_imat, imatrix, imat_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cleanup();
-            return false;
-        }
-    }
+    qa_gpu_scratch_pool & pool = g_qa_pools[w.dev_id];
+    std::lock_guard<std::mutex> lk(pool.mu);
 
     for (int s = 0; s < 2; ++s) {
-        if (cudaStreamCreateWithFlags(&streams[s], cudaStreamNonBlocking) != cudaSuccess ||
-            cudaMalloc(&d_src[s], chunk_src_bytes) != cudaSuccess ||
-            cudaMalloc(&d_dst[s], chunk_dst_bytes) != cudaSuccess ||
-            (chunk_scale_bytes > 0 && cudaMalloc(&d_scales[s], chunk_scale_bytes) != cudaSuccess)) {
-            cleanup();
-            return false;
-        }
-    }
-
-    int slot = 0;
-    for (int64_t off = 0; off < row_count; off += chunk_rows) {
-        const int64_t nr = std::min(chunk_rows, row_count - off);
-        const int64_t g_row = row_start + off;
-        cudaStream_t st = streams[slot];
-
-        if (cudaMemcpyAsync(d_src[slot], src_base + (size_t) g_row * src_rb, (size_t) nr * src_rb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            cleanup();
-            return false;
-        }
-        if (chunk_scale_bytes > 0) {
-            if (cudaMemcpyAsync(d_scales[slot], scale_base + (size_t) g_row * scale_rb, (size_t) nr * scale_rb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                cleanup();
+        if (!pool.streams[s]) {
+            if (cudaStreamCreateWithFlags(&pool.streams[s], cudaStreamNonBlocking) != cudaSuccess) {
                 return false;
             }
         }
-        if (qa_launch_quant_kernel(target_type, src_fmt, d_src[slot], d_scales[slot], d_dst[slot], d_imat, iq_tbl,
+    }
+
+    if (imat_bytes > 0) {
+        if (pool.d_imat_cap < imat_bytes) {
+            if (pool.d_imat) { cudaFree(pool.d_imat); pool.d_imat = nullptr; pool.d_imat_cap = 0; }
+            if (cudaMalloc(&pool.d_imat, imat_bytes) != cudaSuccess) {
+                return false;
+            }
+            pool.d_imat_cap = imat_bytes;
+        }
+        if (cudaMemcpyAsync(pool.d_imat, imatrix, imat_bytes, cudaMemcpyHostToDevice, pool.streams[0]) != cudaSuccess ||
+            cudaStreamSynchronize(pool.streams[0]) != cudaSuccess) {
+            return false;
+        }
+    }
+
+    if (!qa_ensure_dev_buf(pool.d_src, pool.d_src_cap, chunk_src_bytes) ||
+        !qa_ensure_dev_buf(pool.d_dst, pool.d_dst_cap, chunk_dst_bytes) ||
+        (chunk_scale_bytes > 0 && !qa_ensure_dev_u8(pool.d_scales, pool.d_scl_cap, chunk_scale_bytes))) {
+        return false;
+    }
+
+    bool use_pinned = pool.pinned_ok;
+    if (use_pinned) {
+        if (!qa_ensure_pinned_u8(pool.h_src, pool.h_src_cap, chunk_src_bytes) ||
+            !qa_ensure_pinned_u8(pool.h_dst, pool.h_dst_cap, chunk_dst_bytes) ||
+            (chunk_scale_bytes > 0 && !qa_ensure_pinned_u8(pool.h_scales, pool.h_scl_cap, chunk_scale_bytes))) {
+            pool.pinned_ok = false;
+            use_pinned = false;
+        }
+    }
+
+    uint8_t * pending_dst[2]   = { nullptr, nullptr };
+    size_t    pending_bytes[2] = { 0, 0 };
+
+    auto drain_slot = [&](int s) -> bool {
+        if (pending_bytes[s] == 0) return true;
+        if (cudaStreamSynchronize(pool.streams[s]) != cudaSuccess) return false;
+        if (use_pinned) {
+            std::memcpy(pending_dst[s], pool.h_dst[s], pending_bytes[s]);
+        }
+        pending_dst[s]   = nullptr;
+        pending_bytes[s] = 0;
+        return true;
+    };
+
+    int slot = 0;
+    for (int64_t off = 0; off < row_count; off += chunk_rows) {
+        if (!drain_slot(slot)) {
+            return false;
+        }
+        const int64_t nr = std::min(chunk_rows, row_count - off);
+        const int64_t g_row = row_start + off;
+        cudaStream_t st = pool.streams[slot];
+
+        const size_t n_src_b = (size_t) nr * src_rb;
+        const size_t n_scl_b = (size_t) nr * scale_rb;
+        const size_t n_dst_b = (size_t) nr * dst_rb;
+
+        const void * h_src_ptr = src_base + (size_t) g_row * src_rb;
+        const void * h_scl_ptr = scale_base ? (scale_base + (size_t) g_row * scale_rb) : nullptr;
+        void       * h_dst_ptr = dst_base + (size_t) g_row * dst_rb;
+
+        if (use_pinned) {
+            std::memcpy(pool.h_src[slot], h_src_ptr, n_src_b);
+            h_src_ptr = pool.h_src[slot];
+            if (n_scl_b > 0) {
+                std::memcpy(pool.h_scales[slot], h_scl_ptr, n_scl_b);
+                h_scl_ptr = pool.h_scales[slot];
+            }
+            h_dst_ptr = pool.h_dst[slot];
+        }
+
+        if (cudaMemcpyAsync(pool.d_src[slot], h_src_ptr, n_src_b, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            return false;
+        }
+        if (n_scl_b > 0) {
+            if (cudaMemcpyAsync(pool.d_scales[slot], h_scl_ptr, n_scl_b, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (qa_launch_quant_kernel(target_type, src_fmt, pool.d_src[slot], pool.d_scales[slot], pool.d_dst[slot],
+                                   imat_bytes > 0 ? pool.d_imat : nullptr, iq_tbl,
                                    nr, n_per_row, g_row, rows_per_expert, imatrix_n_experts, st) != cudaSuccess) {
-            cleanup();
             return false;
         }
-        if (cudaMemcpyAsync(dst_base + (size_t) g_row * dst_rb, d_dst[slot], (size_t) nr * dst_rb, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
-            cleanup();
+        if (cudaMemcpyAsync(h_dst_ptr, pool.d_dst[slot], n_dst_b, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
             return false;
         }
+        pending_dst[slot]   = dst_base + (size_t) g_row * dst_rb;
+        pending_bytes[slot] = n_dst_b;
         slot ^= 1;
     }
 
-    bool ok = true;
-    for (int s = 0; s < 2; ++s) {
-        if (cudaStreamSynchronize(streams[s]) != cudaSuccess) {
-            ok = false;
-        }
+    if (!drain_slot(0) || !drain_slot(1)) {
+        return false;
     }
-    cleanup();
-    return ok;
+    return true;
 }
 
 } // namespace
