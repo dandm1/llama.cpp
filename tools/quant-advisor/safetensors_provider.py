@@ -308,10 +308,7 @@ def main() -> int:
 
     def _get_native_desc(name: str, ti_obj: Any) -> NativeSource | None:
         if name not in native_desc_cache:
-            if isinstance(ti_obj.tensor, gguf.LazyChunkedTensor):
-                native_desc_cache[name] = None
-            else:
-                native_desc_cache[name] = extract_native_source(ti_obj.tensor, tuple(ti_obj.shape))
+            native_desc_cache[name] = extract_native_source(ti_obj.tensor, tuple(ti_obj.shape))
         return native_desc_cache[name]
 
     # Single-tensor cache so consecutive row-slices of the same tensor only materialize once

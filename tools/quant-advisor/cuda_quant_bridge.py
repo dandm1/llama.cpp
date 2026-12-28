@@ -389,6 +389,63 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
     """Attempt to extract a zero-dequant NativeSource (MXFP8/FP8_BLOCK128/BF16/F16) from a GGUF LazyBase tensor."""
     import gguf
 
+    # Case 0: Unscaled raw BF16/F16 gguf.LazyChunkedTensor shards (e.g. Qwen4 per_layer_token_embd.weight)
+    if isinstance(lazy_tensor, gguf.LazyChunkedTensor):
+        if lazy_tensor._qtype is None and not lazy_tensor._byteswap and len(lazy_tensor._chunks) > 0 and len(expected_shape) == 2:
+            w_refs: list[DataRangeRef] = []
+            r_per: int | None = None
+            ne0_ch: int | None = None
+            fmt_ch: int | None = None
+            ok = True
+            for fn_ch in lazy_tensor._chunks:
+                cl = getattr(fn_ch, "__closure__", None)
+                fn_name = getattr(fn_ch, "__qualname__", "")
+                if not cl or "_load_ple_shard" not in fn_name:
+                    ok = False
+                    break
+                shard_name: str | None = None
+                keep_fp8 = True
+                model_obj: Any = None
+                for cell in cl:
+                    val = cell.cell_contents
+                    if isinstance(val, bool):
+                        keep_fp8 = val
+                    elif isinstance(val, str):
+                        shard_name = val
+                    elif hasattr(val, "model_tensors") and hasattr(val, "_ple_scale"):
+                        model_obj = val
+                if keep_fp8 or shard_name is None or model_obj is None or getattr(model_obj, "_ple_scale", None) is not None:
+                    ok = False
+                    break
+                gen = model_obj.model_tensors.get(shard_name)
+                if gen is None:
+                    ok = False
+                    break
+                leaf = _peel_from_local_tensor(_peel_to_float(gen()))
+                if leaf is None:
+                    ok = False
+                    break
+                ref, lshape, ldtype = leaf
+                dt_n = _norm_dtype(ldtype)
+                if dt_n not in ("bf16", "f16") or len(lshape) != 2:
+                    ok = False
+                    break
+                c_fmt = QA_CUDA_SRC_BF16 if dt_n == "bf16" else QA_CUDA_SRC_F16
+                cr, cc = int(lshape[0]), int(lshape[1])
+                if ref.size != cr * cc * 2:
+                    ok = False
+                    break
+                if r_per is None:
+                    r_per, ne0_ch, fmt_ch = cr, cc, c_fmt
+                elif cr != r_per or cc != ne0_ch or c_fmt != fmt_ch:
+                    ok = False
+                    break
+                w_refs.append(ref)
+            if ok and r_per is not None and ne0_ch is not None and fmt_ch is not None:
+                if tuple(expected_shape) == (len(w_refs) * r_per, ne0_ch):
+                    return NativeSource(fmt_ch, tuple(expected_shape), r_per, ne0_ch, w_refs, None)
+        return None
+
     if not isinstance(lazy_tensor, gguf.LazyBase):
         return None
 
@@ -523,6 +580,56 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
                 return NativeSource(QA_CUDA_SRC_BF16, tuple(lshape), n_rows, ne0, [ref], None)
             if _norm_dtype(ldtype) == "f16" and ref.size == n_rows * ne0 * 2:
                 return NativeSource(QA_CUDA_SRC_F16, tuple(lshape), n_rows, ne0, [ref], None)
+
+    # Case 3b: Contiguous row-slice (`__getitem__`) of a 2D or 3D BF16/F16 LocalTensor
+    # (e.g. fused MoE `gate_up_proj[..., :H, :]` / `gate_up_proj[..., H:, :]` in Qwen4 / Qwen3.5 / GLM)
+    if isinstance(inner, gguf.LazyBase) and "__getitem__" in _func_name(inner) and isinstance(inner._args, (tuple, list)) and len(inner._args) == 2:
+        base_leaf = _peel_from_local_tensor(_peel_to_float(inner._args[0]))
+        idx_spec = inner._args[1]
+        if base_leaf is not None and isinstance(idx_spec, tuple):
+            ref, lshape, ldtype = base_leaf
+            dt_n = _norm_dtype(ldtype)
+            if dt_n in ("bf16", "f16") and len(lshape) in (2, 3) and ref.size == int(np.prod(lshape)) * 2:
+                fmt = QA_CUDA_SRC_BF16 if dt_n == "bf16" else QA_CUDA_SRC_F16
+                # Expand Ellipsis into slice(None) entries
+                expanded: list[Any] = []
+                n_ell = sum(1 for x in idx_spec if x is Ellipsis)
+                if n_ell <= 1:
+                    for x in idx_spec:
+                        if x is Ellipsis:
+                            expanded.extend([slice(None)] * (len(lshape) - (len(idx_spec) - 1)))
+                        else:
+                            expanded.append(x)
+                if len(expanded) == len(lshape) and all(isinstance(s, slice) for s in expanded):
+                    norm = [s.indices(int(d)) for s, d in zip(expanded, lshape)]
+                    # Innermost dim must be a full contiguous slice with stride 1
+                    w_start, w_stop, w_step = norm[-1]
+                    if w_start == 0 and w_stop == int(lshape[-1]) and w_step == 1:
+                        W = int(lshape[-1])
+                        if len(lshape) == 3:
+                            e_start, e_stop, e_step = norm[0]
+                            r_start, r_stop, r_step = norm[1]
+                            if e_step == 1 and r_step == 1 and r_stop > r_start and e_stop > e_start:
+                                E_out = e_stop - e_start
+                                R_out = r_stop - r_start
+                                H_full = int(lshape[1])
+                                if tuple(expected_shape) == (E_out, R_out, W):
+                                    w_refs = [
+                                        DataRangeRef(
+                                            ref.filename,
+                                            ref.offset + ((e * H_full) + r_start) * W * 2,
+                                            R_out * W * 2,
+                                        )
+                                        for e in range(e_start, e_stop)
+                                    ]
+                                    return NativeSource(fmt, tuple(expected_shape), R_out, W, w_refs, None)
+                        elif len(lshape) == 2:
+                            r_start, r_stop, r_step = norm[0]
+                            if r_step == 1 and r_stop > r_start:
+                                R_out = r_stop - r_start
+                                if tuple(expected_shape) == (R_out, W):
+                                    w_ref = DataRangeRef(ref.filename, ref.offset + r_start * W * 2, R_out * W * 2)
+                                    return NativeSource(fmt, tuple(expected_shape), R_out, W, [w_ref], None)
 
     return None
 
