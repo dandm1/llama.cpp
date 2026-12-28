@@ -21,10 +21,11 @@ extern "C" {
 #endif
 
 typedef enum qa_cuda_src_fmt {
-    QA_CUDA_SRC_F32   = 0, // float[n_rows * n_per_row]
-    QA_CUDA_SRC_BF16  = 1, // uint16_t BF16[n_rows * n_per_row]
-    QA_CUDA_SRC_F16   = 2, // uint16_t IEEE FP16[n_rows * n_per_row]
-    QA_CUDA_SRC_MXFP8 = 3, // uint8_t FP8 E4M3FN[n_rows * n_per_row] + uint8_t UE8M0 scales[n_rows * (n_per_row/32)]
+    QA_CUDA_SRC_F32          = 0, // float[n_rows * n_per_row]
+    QA_CUDA_SRC_BF16         = 1, // uint16_t BF16[n_rows * n_per_row]
+    QA_CUDA_SRC_F16          = 2, // uint16_t IEEE FP16[n_rows * n_per_row]
+    QA_CUDA_SRC_MXFP8        = 3, // uint8_t FP8 E4M3FN[n_rows * n_per_row] + uint8_t UE8M0 scales[n_rows * (n_per_row/32)]
+    QA_CUDA_SRC_FP8_BLOCK128 = 4, // uint8_t FP8 E4M3FN[n_rows * n_per_row] + float32 scales[n_rows * ceil(n_per_row/128)]
 } qa_cuda_src_fmt;
 
 // Returns the number of usable CUDA devices (0 on CPU-only builds or if QA_NO_CUDA_QUANT=1).

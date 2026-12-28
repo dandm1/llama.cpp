@@ -29,6 +29,7 @@ QA_CUDA_SRC_F32 = 0
 QA_CUDA_SRC_BF16 = 1
 QA_CUDA_SRC_F16 = 2
 QA_CUDA_SRC_MXFP8 = 3
+QA_CUDA_SRC_FP8_BLOCK128 = 4
 
 
 @dataclass
@@ -45,7 +46,10 @@ class NativeSource:
     rows_per_item: int                      # rows per shard/expert item
     ne0: int                                # row width
     weight_refs: list[DataRangeRef]         # 1 ref (2D) or n_experts refs (3D stacked)
-    scale_refs: list[DataRangeRef] | None   # parallel UE8M0 scale refs for MXFP8, else None
+    scale_refs: list[DataRangeRef] | None   # parallel scale refs for MXFP8 or FP8_BLOCK128, else None
+    scale_dtype: str = "u8"                 # "u8" (MXFP8 UE8M0) or "f32"/"bf16"/"f16" (FP8 block128)
+    scale_cols: int = 0                     # raw columns in each scale tensor
+    scale_block_r: int = 1                  # row repeat factor for FP8 block scales (e.g. 128)
 
 
 def drop_file_page_cache(ranges_by_file: dict[Path, list[tuple[int, int]]]) -> None:
@@ -206,8 +210,63 @@ def _match_mxfp8_mul(node: Any) -> tuple[DataRangeRef, DataRangeRef, int, int] |
     return (w_ref, s_ref, rows, cols)
 
 
+def _match_fp8_block128_mul(node: Any) -> tuple[DataRangeRef, DataRangeRef, int, int, str, int, int] | None:
+    """Match conversion/base.py:dequant_simple(fp8_e4m3fn, f32/bf16/f16 scale, block_size=(R, 128))."""
+    import gguf
+
+    if not isinstance(node, gguf.LazyBase):
+        return None
+    if "__mul__" not in _func_name(node):
+        return None
+    if not isinstance(node._args, (tuple, list)) or len(node._args) != 2:
+        return None
+
+    lhs_inner = _peel_to_float(node._args[0])
+    w_info = _peel_from_local_tensor(lhs_inner)
+    if w_info is None:
+        return None
+    w_ref, w_shape, w_dtype = w_info
+    if _norm_dtype(w_dtype) != "fp8_e4m3" or len(w_shape) != 2:
+        return None
+    rows, cols = w_shape
+    if rows <= 0 or cols <= 0 or w_ref.size != rows * cols:
+        return None
+
+    leaves: list[tuple[DataRangeRef, tuple[int, ...], Any]] = []
+    ops: set[str] = set()
+    if not _collect_local_tensors_and_ops(node._args[1], leaves, ops):
+        return None
+    if len(leaves) != 1 or "exp2" in ops:
+        return None
+    s_ref, s_shape, s_dtype = leaves[0]
+    sdt = _norm_dtype(s_dtype)
+    if sdt not in ("f32", "bf16", "f16"):
+        return None
+    s_elem_b = 4 if sdt == "f32" else 2
+
+    # Accept 2D (sr, sc) or ModelOpt 4D (sr, 1, sc, 1)
+    if len(s_shape) == 4 and s_shape[1] == 1 and s_shape[3] == 1:
+        sr, sc = s_shape[0], s_shape[2]
+    elif len(s_shape) == 2:
+        sr, sc = s_shape
+    else:
+        return None
+    if sr <= 0 or sc <= 0 or s_ref.size != sr * sc * s_elem_b:
+        return None
+
+    n_sc128 = (cols + 127) // 128
+    if sc != n_sc128 and sc != 1:
+        return None
+    if sr > rows:
+        return None
+    block_r = (rows + sr - 1) // sr
+    if (rows + block_r - 1) // block_r != sr:
+        return None
+    return (w_ref, s_ref, rows, cols, sdt, sc, block_r)
+
+
 def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> NativeSource | None:
-    """Attempt to extract a zero-dequant NativeSource (MXFP8/BF16/F16) from a GGUF LazyBase tensor."""
+    """Attempt to extract a zero-dequant NativeSource (MXFP8/FP8_BLOCK128/BF16/F16) from a GGUF LazyBase tensor."""
     import gguf
 
     if not isinstance(lazy_tensor, gguf.LazyBase):
@@ -227,12 +286,13 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
     if not isinstance(node, gguf.LazyBase):
         return None
 
-    # Case 1: Stacked 3D MXFP8 MoE tensor (`torch.stack([dequant_simple(...), ...], dim=0)`)
+    # Case 1: Stacked 3D MXFP8 or FP8_BLOCK128 MoE tensor (`torch.stack([dequant_simple(...), ...], dim=0)`)
     fn = _func_name(node)
     if "stack" in fn and isinstance(node._args, (tuple, list)) and len(node._args) == 1:
         dim = node._kwargs.get("dim", 0) if isinstance(node._kwargs, dict) else 0
         items = node._args[0]
         if dim == 0 and isinstance(items, (list, tuple)) and len(items) > 0:
+            # 1a: MXFP8
             w_refs: list[DataRangeRef] = []
             s_refs: list[DataRangeRef] = []
             r_exp: int | None = None
@@ -261,7 +321,43 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
                     scale_refs=s_refs,
                 )
 
-    # Case 2: Single 2D MXFP8 tensor
+            # 1b: FP8 blockwise (128-col F32/BF16/F16 scales, e.g. GLM-5.2-FP8 / DeepSeek-V3)
+            w_refs = []
+            s_refs = []
+            r_exp = None
+            ne0 = None
+            s_dt: str | None = None
+            s_cols: int | None = None
+            s_br: int | None = None
+            ok = True
+            for it in items:
+                mb = _match_fp8_block128_mul(it)
+                if mb is None:
+                    ok = False
+                    break
+                wr, sr, r, c, dt, sc, br = mb
+                if r_exp is None:
+                    r_exp, ne0, s_dt, s_cols, s_br = r, c, dt, sc, br
+                elif r != r_exp or c != ne0 or dt != s_dt or sc != s_cols or br != s_br:
+                    ok = False
+                    break
+                w_refs.append(wr)
+                s_refs.append(sr)
+            if ok and r_exp is not None and ne0 is not None and s_dt is not None and s_cols is not None and s_br is not None:
+                if tuple(expected_shape) == (len(items), r_exp, ne0):
+                    return NativeSource(
+                        fmt=QA_CUDA_SRC_FP8_BLOCK128,
+                        shape=tuple(expected_shape),
+                        rows_per_item=r_exp,
+                        ne0=ne0,
+                        weight_refs=w_refs,
+                        scale_refs=s_refs,
+                        scale_dtype=s_dt,
+                        scale_cols=s_cols,
+                        scale_block_r=s_br,
+                    )
+
+    # Case 2: Single 2D MXFP8 or FP8_BLOCK128 tensor
     m = _match_mxfp8_mul(node)
     if m is not None:
         wr, sr, r, c = m
@@ -273,6 +369,21 @@ def extract_native_source(lazy_tensor: Any, expected_shape: tuple[int, ...]) -> 
                 ne0=c,
                 weight_refs=[wr],
                 scale_refs=[sr],
+            )
+    mb = _match_fp8_block128_mul(node)
+    if mb is not None:
+        wr, sr, r, c, dt, sc, br = mb
+        if tuple(expected_shape) == (r, c):
+            return NativeSource(
+                fmt=QA_CUDA_SRC_FP8_BLOCK128,
+                shape=tuple(expected_shape),
+                rows_per_item=r,
+                ne0=c,
+                weight_refs=[wr],
+                scale_refs=[sr],
+                scale_dtype=dt,
+                scale_cols=sc,
+                scale_block_r=br,
             )
 
     # Case 3: Direct unmodified BF16 / F16 leaf tensor
@@ -315,15 +426,25 @@ def read_native_rows(
         QA_CUDA_SRC_BF16: 2,
         QA_CUDA_SRC_F16: 2,
         QA_CUDA_SRC_MXFP8: 1,
+        QA_CUDA_SRC_FP8_BLOCK128: 1,
     }[src.fmt]
     row_bytes = src.ne0 * elem_bytes
-    scale_row_bytes = (src.ne0 // 32) if src.fmt == QA_CUDA_SRC_MXFP8 else 0
+    n_sc128 = (src.ne0 + 127) // 128
+    if src.fmt == QA_CUDA_SRC_MXFP8:
+        scale_row_bytes = src.ne0 // 32
+    elif src.fmt == QA_CUDA_SRC_FP8_BLOCK128:
+        scale_row_bytes = n_sc128 * 4
+    else:
+        scale_row_bytes = 0
 
     w_out = np.empty(nr * row_bytes, dtype=np.uint8)
     s_out = np.empty(nr * scale_row_bytes, dtype=np.uint8) if scale_row_bytes > 0 else None
+    s_out_f32 = s_out.view(np.float32).reshape(nr, n_sc128) if (s_out is not None and src.fmt == QA_CUDA_SRC_FP8_BLOCK128) else None
 
     # Build exact list of (file_path, file_off, nbytes, dst_off, is_scale) read ops
     ops_by_file: dict[Path, list[tuple[int, int, int, bool]]] = {}
+    # For FP8_BLOCK128: (file_path, file_off, nbytes, n_sr, dst_row0, take, off_in_block)
+    fp8_scale_ops: dict[Path, list[tuple[int, int, int, int, int, int]]] = {}
     ranges_by_file: dict[Path, list[tuple[int, int]]] = {}
 
     r_cur = row0
@@ -342,37 +463,70 @@ def read_native_rows(
 
         if src.scale_refs is not None and scale_row_bytes > 0:
             sref = src.scale_refs[item_idx]
-            s_off = sref.offset + local_r0 * scale_row_bytes
-            s_sz = take * scale_row_bytes
-            dst_s_off = (r_cur - row0) * scale_row_bytes
-            ops_by_file.setdefault(sref.filename, []).append((s_off, s_sz, dst_s_off, True))
-            ranges_by_file.setdefault(sref.filename, []).append((s_off, s_sz))
+            if src.fmt == QA_CUDA_SRC_MXFP8:
+                s_off = sref.offset + local_r0 * scale_row_bytes
+                s_sz = take * scale_row_bytes
+                dst_s_off = (r_cur - row0) * scale_row_bytes
+                ops_by_file.setdefault(sref.filename, []).append((s_off, s_sz, dst_s_off, True))
+                ranges_by_file.setdefault(sref.filename, []).append((s_off, s_sz))
+            elif src.fmt == QA_CUDA_SRC_FP8_BLOCK128:
+                br = max(1, src.scale_block_r)
+                sr0 = local_r0 // br
+                sr1 = (local_r0 + take - 1) // br + 1
+                n_sr = sr1 - sr0
+                s_elem_b = 4 if src.scale_dtype == "f32" else 2
+                s_raw_rb = src.scale_cols * s_elem_b
+                s_off = sref.offset + sr0 * s_raw_rb
+                s_sz = n_sr * s_raw_rb
+                fp8_scale_ops.setdefault(sref.filename, []).append(
+                    (s_off, s_sz, n_sr, r_cur - row0, take, local_r0 - sr0 * br)
+                )
+                ranges_by_file.setdefault(sref.filename, []).append((s_off, s_sz))
 
         r_cur += take
 
     w_mv = memoryview(w_out)
     s_mv = memoryview(s_out) if s_out is not None else None
 
-    def _read_file(item: tuple[Path, list[tuple[int, int, int, bool]]]) -> None:
-        path, ops = item
+    all_paths = list(dict.fromkeys(list(ops_by_file.keys()) + list(fp8_scale_ops.keys())))
+
+    def _read_file(path: Path) -> None:
         fd = os.open(str(path), os.O_RDONLY)
         try:
-            for foff, sz, doff, is_scale in ops:
+            for foff, sz, doff, is_scale in ops_by_file.get(path, ()):
                 target = s_mv if is_scale else w_mv
                 assert target is not None
                 _pread_exact(fd, foff, sz, target[doff : doff + sz])
+            if s_out_f32 is not None:
+                br = max(1, src.scale_block_r)
+                sc_raw = src.scale_cols
+                sdt = src.scale_dtype
+                for foff, sz, n_sr, dst_r0, take, off_blk in fp8_scale_ops.get(path, ()):
+                    tmp = bytearray(sz)
+                    _pread_exact(fd, foff, sz, memoryview(tmp))
+                    if sdt == "f32":
+                        arr = np.frombuffer(tmp, dtype=np.float32).reshape(n_sr, sc_raw)
+                    elif sdt == "f16":
+                        arr = np.frombuffer(tmp, dtype=np.float16).astype(np.float32).reshape(n_sr, sc_raw)
+                    else:  # bf16
+                        u32 = np.frombuffer(tmp, dtype=np.uint16).astype(np.uint32) << 16
+                        arr = u32.view(np.float32).reshape(n_sr, sc_raw)
+                    exp = np.repeat(arr, br, axis=0)[off_blk : off_blk + take]
+                    if sc_raw == 1 and n_sc128 > 1:
+                        s_out_f32[dst_r0 : dst_r0 + take, :] = exp
+                    else:
+                        s_out_f32[dst_r0 : dst_r0 + take, :] = exp
         finally:
             os.close(fd)
 
     try:
-        items = list(ops_by_file.items())
-        if len(items) > 1 and io_threads > 1:
-            with ThreadPoolExecutor(max_workers=min(io_threads, len(items))) as ex:
-                for _ in ex.map(_read_file, items):
+        if len(all_paths) > 1 and io_threads > 1:
+            with ThreadPoolExecutor(max_workers=min(io_threads, len(all_paths))) as ex:
+                for _ in ex.map(_read_file, all_paths):
                     pass
         else:
-            for it in items:
-                _read_file(it)
+            for p in all_paths:
+                _read_file(p)
     finally:
         drop_file_page_cache(ranges_by_file)
 

@@ -105,6 +105,13 @@ __device__ __forceinline__ void qa_load_block_f32(
                 og[l] = qa_decode_fp8_e4m3fn(pg[l]) * sc;
             }
         }
+    } else if constexpr (SrcFmt == QA_CUDA_SRC_FP8_BLOCK128) {
+        const uint8_t * p = static_cast<const uint8_t *>(src_data) + base;
+        const int64_t n_sc = (n_per_row + 127) >> 7;
+        const float * s = reinterpret_cast<const float *>(src_scales) + row_local * n_sc;
+        for (int i = 0; i < N; ++i) {
+            out[i] = qa_decode_fp8_e4m3fn(p[i]) * s[(col0 + i) >> 7];
+        }
     }
 }
 
@@ -2974,6 +2981,9 @@ cudaError_t qa_launch_quant_kernel(
         case QA_CUDA_SRC_MXFP8:
             return qa_launch_quant_kernel_fmt<QA_CUDA_SRC_MXFP8>(
                 target_type, d_src, d_scales, d_dst, d_imat, iq_tbl, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
+        case QA_CUDA_SRC_FP8_BLOCK128:
+            return qa_launch_quant_kernel_fmt<QA_CUDA_SRC_FP8_BLOCK128>(
+                target_type, d_src, d_scales, d_dst, d_imat, iq_tbl, nr, n_per_row, global_row0, rows_per_expert, imatrix_n_experts, stream);
         default:
             return cudaErrorInvalidValue;
     }
@@ -2992,16 +3002,23 @@ struct qa_gpu_worker_info {
 
 size_t qa_src_row_bytes(int src_fmt, int64_t n_per_row) {
     switch (src_fmt) {
-        case QA_CUDA_SRC_F32:   return (size_t) n_per_row * 4u;
-        case QA_CUDA_SRC_BF16:  return (size_t) n_per_row * 2u;
-        case QA_CUDA_SRC_F16:   return (size_t) n_per_row * 2u;
-        case QA_CUDA_SRC_MXFP8: return (size_t) n_per_row * 1u;
-        default:                return 0;
+        case QA_CUDA_SRC_F32:          return (size_t) n_per_row * 4u;
+        case QA_CUDA_SRC_BF16:         return (size_t) n_per_row * 2u;
+        case QA_CUDA_SRC_F16:          return (size_t) n_per_row * 2u;
+        case QA_CUDA_SRC_MXFP8:        return (size_t) n_per_row * 1u;
+        case QA_CUDA_SRC_FP8_BLOCK128: return (size_t) n_per_row * 1u;
+        default:                       return 0;
     }
 }
 
 size_t qa_scale_row_bytes(int src_fmt, int64_t n_per_row) {
-    return src_fmt == QA_CUDA_SRC_MXFP8 ? (size_t) (n_per_row >> 5) : 0u;
+    if (src_fmt == QA_CUDA_SRC_MXFP8) {
+        return (size_t) (n_per_row >> 5);
+    }
+    if (src_fmt == QA_CUDA_SRC_FP8_BLOCK128) {
+        return (size_t) ((n_per_row + 127) >> 7) * sizeof(float);
+    }
+    return 0u;
 }
 
 int qa_parse_env_int(const char * name, int fallback) {
@@ -3209,6 +3226,9 @@ int qa_cuda_quantize_rows(
         return -1;
     }
     if (src_fmt == QA_CUDA_SRC_MXFP8 && (!src_scales || (n_per_row % 32) != 0)) {
+        return -1;
+    }
+    if (src_fmt == QA_CUDA_SRC_FP8_BLOCK128 && !src_scales) {
         return -1;
     }
     const int64_t blck = ggml_blck_size((ggml_type) target_type);

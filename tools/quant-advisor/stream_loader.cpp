@@ -194,7 +194,7 @@ ggml_type quant_advisor_resolve_baseline_type(const std::string & requested,
             std::vector<uint8_t> d, s;
             std::string ignore;
             if (src.read_rows_native(name, 0, 1, fmt, d, s, ignore)) {
-                if (fmt == QA_CUDA_SRC_MXFP8) { return GGML_TYPE_Q8_0; }
+                if (fmt == QA_CUDA_SRC_MXFP8 || fmt == QA_CUDA_SRC_FP8_BLOCK128) { return GGML_TYPE_Q8_0; }
                 if (fmt == QA_CUDA_SRC_BF16)  { return GGML_TYPE_BF16; }
                 if (fmt == QA_CUDA_SRC_F16)   { return GGML_TYPE_F16;  }
                 if (fmt == QA_CUDA_SRC_F32)   { saw_f32 = true; }
@@ -558,7 +558,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     };
 
     // Helper: allocate standalone buffer for a single persistent tensor and populate it from source
-    auto alloc_and_fill_tensor = [&](const t_info & ti, ggml_backend_buffer_type_t buft) -> bool {
+    auto alloc_and_fill_tensor = [&](const t_info & ti, ggml_backend_buffer_type_t buft, const std::string & prefetch_next = "") -> bool {
         const size_t alloc_sz = std::max(ggml_backend_buft_get_alloc_size(buft, ti.t), ti.nbytes + 256);
         ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, alloc_sz);
         if (!buf) {
@@ -578,7 +578,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         ggml_backend_buffer_init_tensor(buf, ti.t);
 
         std::vector<uint8_t> bytes;
-        if (!materialize_tensor_bytes(ti.name, ti.t->ne, ti.t->type, bytes, err)) {
+        if (!materialize_tensor_bytes(ti.name, ti.t->ne, ti.t->type, bytes, err, prefetch_next)) {
             return false;
         }
         ggml_backend_tensor_set(ti.t, bytes.data(), 0, bytes.size());
@@ -698,37 +698,52 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     }
 
     // 6. Populate all persistent tensors (all tensors in Tier A/B; fixed non-MoE tensors in Tier C)
-    size_t n_filled = 0;
-    const size_t n_to_fill = (tier == QUANT_ADVISOR_TIER_RING_STREAM) ? (all_tensors.size() - [&]() {
-        size_t c = 0;
-        for (const auto & [_, v] : moe_by_layer) { c += v.size(); }
-        return c;
-    }()) : all_tensors.size();
-
-    // Fill non-MoE tensors first so they land in VRAM before MoE layers
+    std::vector<const t_info *> fixed_order;
+    std::vector<const t_info *> moe_order;
     for (const auto & ti : all_tensors) {
         if (ti.is_moe) {
-            continue;
+            moe_order.push_back(&ti);
+        } else {
+            fixed_order.push_back(&ti);
         }
+    }
+    const size_t n_to_fill = (tier == QUANT_ADVISOR_TIER_RING_STREAM) ? fixed_order.size() : all_tensors.size();
+    size_t n_filled = 0;
+    size_t bytes_filled = 0;
+
+    // Fill non-MoE tensors first so they land in VRAM before MoE layers (with async prefetch)
+    for (size_t i = 0; i < fixed_order.size(); ++i) {
+        const auto & ti = *fixed_order[i];
+        const std::string next_name = (i + 1 < fixed_order.size())
+            ? fixed_order[i + 1]->name
+            : ((tier != QUANT_ADVISOR_TIER_RING_STREAM && !moe_order.empty()) ? moe_order.front()->name : std::string{});
         ggml_backend_buffer_type_t buft = pick_buft(ti.nbytes + 256, /*prefer_gpu=*/true);
-        if (!alloc_and_fill_tensor(ti, buft)) {
+        if (!alloc_and_fill_tensor(ti, buft, next_name)) {
             return false;
         }
         ++n_filled;
+        bytes_filled += ti.nbytes;
+        if ((n_filled % 200) == 0 || i + 1 == fixed_order.size()) {
+            LOG_INF("%s: populated %zu/%zu tensors (%.2f GiB, fixed backbone)\n",
+                __func__, n_filled, n_to_fill, (double) bytes_filled / (1024.0 * 1024.0 * 1024.0));
+        }
     }
 
     if (tier != QUANT_ADVISOR_TIER_RING_STREAM) {
-        for (const auto & ti : all_tensors) {
-            if (!ti.is_moe) {
-                continue;
-            }
+        for (size_t i = 0; i < moe_order.size(); ++i) {
+            const auto & ti = *moe_order[i];
+            const std::string next_name = (i + 1 < moe_order.size()) ? moe_order[i + 1]->name : std::string{};
             ggml_backend_buffer_type_t buft = pick_buft(ti.nbytes + 256, /*prefer_gpu=*/true);
-            if (!alloc_and_fill_tensor(ti, buft)) {
+            if (!alloc_and_fill_tensor(ti, buft, next_name)) {
                 return false;
             }
             ++n_filled;
-            if ((n_filled % 30) == 0 || n_filled == n_to_fill) {
-                LOG_INF("%s: populated %zu/%zu tensors in memory\n", __func__, n_filled, n_to_fill);
+            bytes_filled += ti.nbytes;
+            if (((i + 1) % 15) == 0 || n_filled == n_to_fill) {
+                LOG_INF("%s: populated %zu/%zu tensors in memory (%.2f / %.2f GiB)\n",
+                    __func__, n_filled, n_to_fill,
+                    (double) bytes_filled / (1024.0 * 1024.0 * 1024.0),
+                    (double) total_bytes / (1024.0 * 1024.0 * 1024.0));
             }
         }
     } else {

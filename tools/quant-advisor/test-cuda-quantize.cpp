@@ -326,6 +326,37 @@ int main(int argc, char ** argv) {
                         ok ? "PASS" : "FAIL", ggml_type_name(t), st.exact_block_pct, st.rel_mse_diff);
             if (!ok) all_pass = false;
         }
+
+        // Test FP8_BLOCK128 (float32 128-col scales, e.g. GLM-5.2-FP8 / DeepSeek-V3) -> Q8_0 / Q4_K / Q2_K / IQ2_XS
+        const int64_t n_sc128 = (n_per_row + 127) / 128;
+        std::vector<float> src_fp8_scales((size_t) (n_rows * n_sc128));
+        std::vector<float> ref_b128_f32((size_t) n_elem);
+        std::uniform_real_distribution<float> sc_dist(0.01f, 0.5f);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            for (int64_t c = 0; c < n_sc128; ++c) {
+                src_fp8_scales[(size_t) (r * n_sc128 + c)] = sc_dist(rng);
+            }
+            for (int64_t col = 0; col < n_per_row; ++col) {
+                const uint8_t b = src_fp8[(size_t) (r * n_per_row + col)];
+                ref_b128_f32[(size_t) (r * n_per_row + col)] =
+                    host_decode_fp8_e4m3fn(b) * src_fp8_scales[(size_t) (r * n_sc128 + (col / 128))];
+            }
+        }
+        for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, GGML_TYPE_IQ2_XS }) {
+            const size_t q_bytes = ggml_row_size(t, n_per_row) * (size_t) n_rows;
+            std::vector<uint8_t> cpu_q(q_bytes), gpu_q(q_bytes);
+            cpu_quantize_tensor(t, ref_b128_f32.data(), cpu_q.data(), n_rows, n_per_row, rows_per_expert, imat.data(), 8);
+            const int rc = qa_cuda_quantize_rows(
+                (int) t, QA_CUDA_SRC_FP8_BLOCK128, src_fp8.data(),
+                reinterpret_cast<const uint8_t *>(src_fp8_scales.data()), gpu_q.data(),
+                n_rows, n_per_row, rows_per_expert, imat.data(), n_experts, 256);
+            const parity_stats st = compare_outputs(t, ref_b128_f32.data(), cpu_q.data(), gpu_q.data(),
+                                                    n_rows, n_per_row, rows_per_expert, imat.data());
+            const bool ok = (rc == 0) && (st.rel_mse_diff < 1e-4) && (st.exact_block_pct >= 98.0);
+            std::printf("[%s] FP8_B128 -> %-6s | exact_blocks=%6.2f%% | rel_diff=%.3e\n",
+                        ok ? "PASS" : "FAIL", ggml_type_name(t), st.exact_block_pct, st.rel_mse_diff);
+            if (!ok) all_pass = false;
+        }
     }
 
     if (do_bench) {

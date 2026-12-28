@@ -340,6 +340,7 @@ def detect_auto_baseline_type(model: Any) -> str:
         QA_CUDA_SRC_BF16,
         QA_CUDA_SRC_F16,
         QA_CUDA_SRC_F32,
+        QA_CUDA_SRC_FP8_BLOCK128,
         QA_CUDA_SRC_MXFP8,
         extract_native_source,
     )
@@ -359,7 +360,7 @@ def detect_auto_baseline_type(model: Any) -> str:
                     continue
                 nsrc = extract_native_source(ti.tensor, tuple(ti.shape))
                 if nsrc is not None:
-                    if nsrc.fmt == QA_CUDA_SRC_MXFP8:
+                    if nsrc.fmt in (QA_CUDA_SRC_MXFP8, QA_CUDA_SRC_FP8_BLOCK128):
                         return "q8_0"
                     if nsrc.fmt == QA_CUDA_SRC_BF16:
                         return "bf16"

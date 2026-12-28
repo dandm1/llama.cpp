@@ -238,6 +238,8 @@ def main() -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from cuda_quant_bridge import (
         QA_CUDA_SRC_F32,
+        QA_CUDA_SRC_FP8_BLOCK128,
+        QA_CUDA_SRC_MXFP8,
         NativeSource,
         extract_native_source,
         read_native_rows,
@@ -359,9 +361,14 @@ def main() -> int:
                 nsrc = _get_native_desc(name, ti)
                 if nsrc is not None:
                     total_rows = int(np.prod(nsrc.shape[:-1])) if len(nsrc.shape) > 1 else 1
-                    elem_bytes = 1 if nsrc.fmt == 3 else 2
+                    elem_bytes = 1 if nsrc.fmt in (QA_CUDA_SRC_MXFP8, QA_CUDA_SRC_FP8_BLOCK128) else 2
                     row_bytes = nsrc.ne0 * elem_bytes
-                    scale_rb = (nsrc.ne0 // 32) if nsrc.fmt == 3 else 0
+                    if nsrc.fmt == QA_CUDA_SRC_MXFP8:
+                        scale_rb = nsrc.ne0 // 32
+                    elif nsrc.fmt == QA_CUDA_SRC_FP8_BLOCK128:
+                        scale_rb = ((nsrc.ne0 + 127) // 128) * 4
+                    else:
+                        scale_rb = 0
 
                     # Use prefetched native buffer if available, else read only the requested [row0, row0+nr) rows directly!
                     if cached_native_name == name and cached_native_val is not None:
