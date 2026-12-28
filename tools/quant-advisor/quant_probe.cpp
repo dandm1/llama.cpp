@@ -14,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -1098,7 +1099,32 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         __func__, anchor->name.c_str(), anchor->base_bpw,
         anchor->base_metrics.overall.mean_kld, anchor->base_metrics.overall.top1_drop);
 
-    // Helper: optionally cache one band's raw native bytes in host RAM when generous free RAM is available
+    // Measure file-backed mmap/host-RAM model footprint so RAM headroom checks never evict
+    // the loaded working model from the OS page cache (preventing severe SSD page-fault thrashing).
+    size_t model_mmap_host_bytes = 0;
+    if (!sess.stream_model) {
+        std::set<const ggml_tensor *> seen_host_t;
+        for (const auto & td : inv.tensors) {
+            const auto copies = llama_quant_get_tensors(sess.model, td.name.c_str());
+            for (const ggml_tensor * ct : copies) {
+                if (ct && ct->buffer && ggml_backend_buffer_is_host(ct->buffer) && seen_host_t.insert(ct).second) {
+                    model_mmap_host_bytes += ggml_nbytes(ct);
+                }
+            }
+        }
+        if (model_mmap_host_bytes > 0) {
+            LOG_INF("%s: working model host/mmap footprint = %.2f GiB (excluded from spare RAM headroom)\n",
+                __func__, (double) model_mmap_host_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
+    auto spare_host_ram_bytes = [&]() -> size_t {
+        const size_t raw_avail = llama_get_memory_available();
+        return raw_avail > model_mmap_host_bytes ? (raw_avail - model_mmap_host_bytes) : 0;
+    };
+
+    // Helper: optionally cache one band's raw native bytes in host RAM when spare RAM can hold
+    // BOTH the raw source tensors AND the largest swapped candidate without evicting mmap'd weights.
     auto try_cache_group_raw = [&](const quant_advisor_group_desc & g) {
         std::vector<std::string> tnames;
         size_t est_raw_bytes = 0;
@@ -1106,16 +1132,23 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
             const auto & td = inv.tensors[ti];
             if (!td.quantizable) { continue; }
             tnames.push_back(td.name);
-            // Conservative upper bound (~2 B/elem for BF16/F16, ~1.05 B/elem for MXFP8)
+            // Conservative upper bound (~2 B/elem for BF16/F16; ~1.03 B/elem for MXFP8)
             est_raw_bytes += (size_t) td.n_elements() * 2u;
         }
-        const size_t free_ram = llama_get_memory_available();
-        constexpr size_t reserve = 16ull * 1024 * 1024 * 1024;
-        if (!tnames.empty() && free_ram > est_raw_bytes + reserve) {
+        size_t max_swap_bytes = 0;
+        for (const ggml_type q : ladder) {
+            max_swap_bytes = std::max(max_swap_bytes, inv.group_bytes(g, q));
+        }
+        const size_t spare_ram = spare_host_ram_bytes();
+        constexpr size_t reserve = 12ull * 1024 * 1024 * 1024;
+        if (!tnames.empty() && spare_ram > est_raw_bytes + max_swap_bytes + reserve) {
             std::string cache_err;
-            if (sess.source.cache_native_tensors(tnames, free_ram - reserve, cache_err)) {
-                LOG_INF("%s: cached raw native tensors for %s in host RAM (%.2f GiB)\n",
-                    __func__, g.id.c_str(), (double) sess.source.native_cache_bytes / (1024.0 * 1024.0 * 1024.0));
+            const size_t budget = spare_ram - max_swap_bytes - reserve;
+            if (sess.source.cache_native_tensors(tnames, budget, cache_err)) {
+                LOG_INF("%s: cached raw native tensors for %s in host RAM (%.2f GiB, spare=%.2f GiB)\n",
+                    __func__, g.id.c_str(),
+                    (double) sess.source.native_cache_bytes / (1024.0 * 1024.0 * 1024.0),
+                    (double) spare_ram / (1024.0 * 1024.0 * 1024.0));
             }
         }
     };
@@ -1144,9 +1177,9 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         }
     }
 
+    size_t window_budget = 0;
     if (use_window_bg) {
         // Compute window memory budget (auto-collapses 100% into VRAM when working anchor is on GPU and VRAM has room!)
-        size_t window_budget = 0;
         if (opts.window_mem_gib > 0.0) {
             window_budget = (size_t) (opts.window_mem_gib * 1024.0 * 1024.0 * 1024.0);
         } else {
@@ -1174,9 +1207,9 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 if (fb > res) { avail_vram += (fb - res); }
                 first_gpu = false;
             }
-            const size_t raw_ram   = llama_get_memory_available();
+            const size_t spare_ram = spare_host_ram_bytes();
             const size_t ram_res   = 16ull * 1024 * 1024 * 1024;
-            const size_t avail_ram = raw_ram > ram_res ? (raw_ram - ram_res) : 0;
+            const size_t avail_ram = spare_ram > ram_res ? (spare_ram - ram_res) : 0;
 
             // Find smallest single group delta to check if VRAM alone can host sliding windows (e.g. 4xH200!)
             size_t min_group_delta = SIZE_MAX;
@@ -1195,6 +1228,13 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                 window_budget = avail_vram;
                 LOG_INF("%s: --window-bg=%s collapsed 100%% into VRAM (free_vram=%.2f GiB, zero CPU spillage)\n",
                     __func__, ggml_type_name(window_bg_type), (double) window_budget / (1024.0 * 1024.0 * 1024.0));
+            } else if (avail_vram + avail_ram < min_group_delta) {
+                LOG_WRN("%s: --window-bg=%s disabled (spare_vram=%.2f GiB + spare_ram=%.2f GiB < min_window=%.2f GiB; avoiding mmap page-cache thrashing)\n",
+                    __func__, ggml_type_name(window_bg_type),
+                    (double) avail_vram / (1024.0 * 1024.0 * 1024.0),
+                    (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
+                    (double) min_group_delta / (1024.0 * 1024.0 * 1024.0));
+                use_window_bg = false;
             } else {
                 window_budget = avail_vram + avail_ram;
                 LOG_INF("%s: --window-bg=%s auto-sized to %.2f GiB (avail_vram=%.2f GiB + avail_ram=%.2f GiB)\n",
@@ -1204,7 +1244,9 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                     (double) avail_ram / (1024.0 * 1024.0 * 1024.0));
             }
         }
+    }
 
+    if (use_window_bg) {
         const auto windows = quant_advisor_partition_windows(inv, anchor->base_group_types, window_bg_type, window_budget);
         LOG_INF("%s: partitioned movable groups into %zu high-precision (%s) window(s)\n",
             __func__, windows.size(), ggml_type_name(window_bg_type));
