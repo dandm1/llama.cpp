@@ -187,6 +187,17 @@ def materialize_f32(ti: Any) -> np.ndarray:
     touched_ranges: dict[Path, list[tuple[int, int]]] = {}
     arr = ti.tensor
     try:
+        if isinstance(arr, gguf.LazyChunkedTensor):
+            parts = []
+            for load_chunk in arr._chunks:
+                ch = load_chunk()
+                if isinstance(ch, torch.Tensor):
+                    ch = ch.detach().to(torch.float32).cpu().contiguous().numpy()
+                else:
+                    ch = np.asarray(ch, dtype=np.float32)
+                parts.append(ch)
+            out = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+            return np.ascontiguousarray(out, dtype=np.float32)
         if isinstance(arr, gguf.LazyBase):
             arr = _eval_lazy_no_cache(arr, touched_ranges)
         elif hasattr(arr, "to_eager"):
@@ -243,11 +254,64 @@ def main() -> int:
     )
 
     # Cache native MXFP8/BF16/F16 descriptors lazily per tensor name
+    import gguf
     native_desc_cache: dict[str, NativeSource | None] = {}
+    # Streaming row-slice support for gguf.LazyChunkedTensor (e.g. Qwen4 per_layer_token_embd.weight)
+    chunked_row_counts: dict[str, list[int]] = {}
+    last_chunk_key: tuple[str, int] | None = None
+    last_chunk_arr: np.ndarray | None = None
+
+    def _read_lazy_chunked_f32(name: str, lct: Any, row0: int, nr: int) -> np.ndarray:
+        nonlocal last_chunk_key, last_chunk_arr
+        ne0 = int(lct.shape[-1])
+        out = np.empty((nr, ne0), dtype=np.float32)
+        counts = chunked_row_counts.setdefault(name, [-1] * len(lct._chunks))
+        cur_row = 0
+        dst_pos = 0
+        want_end = row0 + nr
+        for ci, load_chunk in enumerate(lct._chunks):
+            c_rows = counts[ci]
+            if c_rows >= 0 and cur_row + c_rows <= row0:
+                cur_row += c_rows
+                continue
+            if last_chunk_key == (name, ci) and last_chunk_arr is not None:
+                ch = last_chunk_arr
+            else:
+                last_chunk_arr = None
+                last_chunk_key = None
+                raw_ch = load_chunk()
+                if isinstance(raw_ch, torch.Tensor):
+                    ch = raw_ch.detach().to(torch.float32).cpu().contiguous().numpy()
+                else:
+                    ch = np.ascontiguousarray(raw_ch, dtype=np.float32)
+                ch = ch.reshape(-1, ne0)
+                counts[ci] = int(ch.shape[0])
+                last_chunk_key = (name, ci)
+                last_chunk_arr = ch
+            c_rows = int(ch.shape[0])
+            c_end = cur_row + c_rows
+            if c_end > row0 and cur_row < want_end:
+                ov0 = max(row0, cur_row)
+                ov1 = min(want_end, c_end)
+                take = ov1 - ov0
+                out[dst_pos : dst_pos + take] = ch[ov0 - cur_row : ov1 - cur_row]
+                dst_pos += take
+            cur_row = c_end
+            if dst_pos >= nr:
+                break
+        if dst_pos != nr:
+            raise RuntimeError(f"LazyChunkedTensor {name}: got {dst_pos} rows, expected {nr}")
+        if want_end >= int(np.prod(lct.shape[:-1])):
+            last_chunk_arr = None
+            last_chunk_key = None
+        return out
 
     def _get_native_desc(name: str, ti_obj: Any) -> NativeSource | None:
         if name not in native_desc_cache:
-            native_desc_cache[name] = extract_native_source(ti_obj.tensor, tuple(ti_obj.shape))
+            if isinstance(ti_obj.tensor, gguf.LazyChunkedTensor):
+                native_desc_cache[name] = None
+            else:
+                native_desc_cache[name] = extract_native_source(ti_obj.tensor, tuple(ti_obj.shape))
         return native_desc_cache[name]
 
     # Single-tensor cache so consecutive row-slices of the same tensor only materialize once
@@ -392,7 +456,13 @@ def main() -> int:
             if len(parts) == 2:
                 pname = parts[1]
                 pti = lazy_map.get(pname)
-                if pti is not None and pname != cached_name and pname != cached_native_name and pname != prefetch_name:
+                if (
+                    pti is not None
+                    and not isinstance(pti.tensor, gguf.LazyChunkedTensor)
+                    and pname != cached_name
+                    and pname != cached_native_name
+                    and pname != prefetch_name
+                ):
                     _drop_prefetch()
                     prefetch_name = pname
                     nsrc = _get_native_desc(pname, pti)
@@ -483,6 +553,13 @@ def main() -> int:
                         del w_arr, s_arr
                         if cur_b >= TRIM_THRESHOLD_BYTES:
                             _malloc_trim()
+                elif isinstance(ti.tensor, gguf.LazyChunkedTensor):
+                    # Stream only the requested [row0, row0+nr) slice without loading all shards into RAM!
+                    view = _read_lazy_chunked_f32(name, ti.tensor, row0, nr)
+                    mv = memoryview(view).cast("B")
+                    _send_native_payload(QA_CUDA_SRC_F32, mv, b"")
+                    mv.release()
+                    del view
                 else:
                     # Fallback to F32 materialization (RoPE-permuted, LoRA-merged, non-MXFP8, etc.)
                     if cached_name != name or cached_f32 is None:
@@ -536,6 +613,15 @@ def main() -> int:
                 stdout_buf.flush()
                 continue
             try:
+                if isinstance(ti.tensor, gguf.LazyChunkedTensor):
+                    view = _read_lazy_chunked_f32(name, ti.tensor, row0, nr)
+                    raw = memoryview(view).cast("B")
+                    _write_all_pipe(struct.pack("<Q", len(raw)))
+                    _write_all_pipe(raw)
+                    stdout_buf.flush()
+                    raw.release()
+                    del view
+                    continue
                 if cached_name != name or cached_f32 is None:
                     prev_bytes = cached_f32.nbytes if cached_f32 is not None else 0
                     cached_f32 = None

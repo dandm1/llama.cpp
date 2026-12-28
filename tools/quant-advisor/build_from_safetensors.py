@@ -181,12 +181,74 @@ class StreamingQuantizedTensor:
             read_native_rows,
         )
         from safetensors_provider import materialize_f32
+        import gguf
 
-        dst = np.empty(self.row_bytes * self.n_rows, dtype=np.uint8)
         n_experts = max(1, self.n_rows // self.rows_per_expert)
         has_imat = self.imatrix is not None and len(self.imatrix) == self.ne0 * n_experts
         im_arr = self.imatrix if has_imat else None
         im_exp = n_experts if has_imat else 0
+
+        # Streaming path for gguf.LazyChunkedTensor (e.g. Qwen4 per_layer_token_embd.weight):
+        # quantize and write one shard chunk at a time so 100+ GB tables never blow host RAM.
+        if isinstance(self.src_lazy, gguf.LazyChunkedTensor):
+            written_rows = 0
+            for load_chunk in self.src_lazy._chunks:
+                raw_ch = load_chunk()
+                if isinstance(raw_ch, torch.Tensor):
+                    f32_ch = raw_ch.detach().to(torch.float32).cpu().contiguous().numpy()
+                else:
+                    f32_ch = np.ascontiguousarray(raw_ch, dtype=np.float32)
+                f32_ch = f32_ch.reshape(-1, self.ne0)
+                c_rows = int(f32_ch.shape[0])
+                c_dst = np.empty(self.row_bytes * c_rows, dtype=np.uint8)
+                c_done = False
+                if self.qtype_id in (GGML_TYPE_IDS["f32"], GGML_TYPE_IDS["f16"], GGML_TYPE_IDS["bf16"]):
+                    if self.qtype_id == GGML_TYPE_IDS["f32"]:
+                        raw = f32_ch.view(np.uint8).reshape(-1)
+                    elif self.qtype_id == GGML_TYPE_IDS["f16"]:
+                        raw = f32_ch.astype(np.float16).view(np.uint8).reshape(-1)
+                    else:
+                        raw = torch.from_numpy(f32_ch).to(torch.bfloat16).view(torch.uint16).numpy().view(np.uint8).reshape(-1)
+                    c_dst[: len(raw)] = raw
+                    c_done = True
+                elif self.cuda_quant is not None and self.cuda_quant.supports_type(self.qtype_id):
+                    c_done = self.cuda_quant.quantize_rows(
+                        self.qtype_id,
+                        QA_CUDA_SRC_F32,
+                        f32_ch,
+                        None,
+                        c_dst,
+                        c_rows,
+                        self.ne0,
+                        c_rows,
+                        im_arr if n_experts == 1 else None,
+                        1 if (has_imat and n_experts == 1) else 0,
+                    )
+                if not c_done:
+                    self.ggml_lib.ggml_quantize_init(self.qtype_id)
+                    fb_ones = None if (has_imat and n_experts == 1) else np.ones(self.ne0, dtype=np.float32)
+                    im_ptr = ctypes.cast(
+                        ctypes.c_void_p((self.imatrix if (has_imat and n_experts == 1 and self.imatrix is not None) else fb_ones).ctypes.data),
+                        ctypes.POINTER(ctypes.c_float),
+                    )
+                    self.ggml_lib.ggml_quantize_chunk(
+                        self.qtype_id,
+                        ctypes.cast(ctypes.c_void_p(f32_ch.ctypes.data), ctypes.POINTER(ctypes.c_float)),
+                        ctypes.c_void_p(c_dst.ctypes.data),
+                        0,
+                        c_rows,
+                        self.ne0,
+                        im_ptr,
+                    )
+                c_dst.tofile(fout)
+                written_rows += c_rows
+                del f32_ch, c_dst
+            if written_rows != self.n_rows:
+                raise RuntimeError(f"LazyChunkedTensor wrote {written_rows} rows, expected {self.n_rows}")
+            self.src_lazy = None
+            return
+
+        dst = np.empty(self.row_bytes * self.n_rows, dtype=np.uint8)
 
         used_cuda = False
         freed_bytes = 0
