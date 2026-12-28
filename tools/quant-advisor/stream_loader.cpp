@@ -541,16 +541,31 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     resolved_type = quant_advisor_resolve_baseline_type(opts.baseline_type, src);
     const std::string resolved_name = ggml_type_name(resolved_type);
 
-    // 1. Obtain ~5 MB metadata-only skeleton GGUF
+    // 1. Obtain ~5 MB metadata-only skeleton GGUF (cached in /tmp across profile/verify runs!)
     std::string skel_path = opts.skeleton_gguf_path;
     if (skel_path.empty()) {
         if (std::filesystem::is_directory(opts.source_path)) {
+            const std::string key = opts.source_path + "|" + opts.source_opts.lora_path + "|" +
+                                    (opts.source_opts.no_merge_shared ? "1" : "0");
             skel_path = (std::filesystem::temp_directory_path() /
-                ("qa_skeleton_" + std::to_string((long long) std::hash<std::string>{}(opts.source_path)) + "_" + resolved_name + ".gguf")).string();
-            if (!quant_advisor_generate_skeleton_gguf(opts.source_path, skel_path, resolved_name, resolved_name, opts.source_opts, err)) {
-                return false;
+                ("qa_skeleton_cache_" + std::to_string((unsigned long long) std::hash<std::string>{}(key)) + "_" + resolved_name + ".gguf")).string();
+            bool reuse_cached = std::filesystem::is_regular_file(skel_path);
+            if (reuse_cached) {
+                std::error_code tec;
+                const auto cfg_p = std::filesystem::path(opts.source_path) / "config.json";
+                if (std::filesystem::is_regular_file(cfg_p, tec)) {
+                    const auto t_skel = std::filesystem::last_write_time(skel_path, tec);
+                    const auto t_cfg  = std::filesystem::last_write_time(cfg_p, tec);
+                    if (!tec && t_skel < t_cfg) {
+                        reuse_cached = false;
+                    }
+                }
             }
-            generated_skeleton_path = skel_path;
+            if (!reuse_cached) {
+                if (!quant_advisor_generate_skeleton_gguf(opts.source_path, skel_path, resolved_name, resolved_name, opts.source_opts, err)) {
+                    return false;
+                }
+            }
         } else {
             skel_path = opts.source_path;
         }

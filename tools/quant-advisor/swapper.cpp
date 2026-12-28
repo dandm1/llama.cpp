@@ -288,12 +288,42 @@ bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::str
         native_cache_entry e;
         e.n_rows = total_rows;
         e.ne0    = st->ne[0];
-        if (!read_rows_native(name, 0, total_rows, e.fmt, e.data, e.scales, err)) {
-            clear_native_cache();
-            return false;
-        }
-        if (idx + 1 < names.size()) {
-            prefetch(names[idx + 1]);
+        // Slice reads at <= 1 GiB (worst-case 4 B/elem) so every transfer stays inside zero-copy /dev/shm IPC!
+        const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((1024ull * 1024 * 1024) / std::max<size_t>(1, (size_t) st->ne[0] * 4u)));
+        if (total_rows <= slice_rows) {
+            if (!read_rows_native(name, 0, total_rows, e.fmt, e.data, e.scales, err)) {
+                clear_native_cache();
+                return false;
+            }
+            if (idx + 1 < names.size()) {
+                prefetch(names[idx + 1]);
+            }
+        } else {
+            std::vector<uint8_t> part_d;
+            std::vector<uint8_t> part_s;
+            for (int64_t r0 = 0; r0 < total_rows; r0 += slice_rows) {
+                const int64_t nr = std::min(slice_rows, total_rows - r0);
+                int pfmt = 0;
+                if (!read_rows_native(name, r0, nr, pfmt, part_d, part_s, err)) {
+                    clear_native_cache();
+                    return false;
+                }
+                if (r0 == 0) {
+                    e.fmt = pfmt;
+                    if (idx + 1 < names.size()) {
+                        prefetch(names[idx + 1]);
+                    }
+                    const double scale_est = (double) total_rows / (double) std::max<int64_t>(1, nr);
+                    e.data.reserve((size_t) ((double) part_d.size() * scale_est) + 1024);
+                    if (!part_s.empty()) {
+                        e.scales.reserve((size_t) ((double) part_s.size() * scale_est) + 1024);
+                    }
+                }
+                e.data.insert(e.data.end(), part_d.begin(), part_d.end());
+                if (!part_s.empty()) {
+                    e.scales.insert(e.scales.end(), part_s.begin(), part_s.end());
+                }
+            }
         }
         const size_t entry_bytes = e.data.size() + e.scales.size();
         if (native_cache_bytes + entry_bytes > max_bytes) {

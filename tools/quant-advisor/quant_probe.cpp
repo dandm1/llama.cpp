@@ -1056,11 +1056,6 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
 
     const std::vector<ggml_type> ladder = opts.ladder.empty() ? quant_advisor_default_ladder() : opts.ladder;
 
-    quant_advisor_source_index src_idx;
-    if (!src_idx.open(opts.source_gguf_path, err, opts.source_opts)) {
-        return false;
-    }
-
     quant_advisor_blended_imatrix blended;
     bool has_imat = false;
     if (!opts.imatrix_sources.empty()) {
@@ -1084,6 +1079,10 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
 
     // Tier-0: CPU imatrix-weighted MSE for every non-pinned group x ladder type (single read per tensor!)
     if (!opts.skip_mse) {
+        quant_advisor_source_index src_idx;
+        if (!src_idx.open(opts.source_gguf_path, err, opts.source_opts)) {
+            return false;
+        }
         LOG_INF("%s: computing Tier-0 CPU imatrix-MSE across %zu groups x %zu quant types\n",
             __func__, inv.groups.size(), ladder.size());
         size_t g_done = 0;
@@ -1127,6 +1126,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
             }
             LOG_INF("%s:   [MSE %2zu/%zu] %-18s done\n", __func__, ++g_done, inv.groups.size(), g.id.c_str());
         }
+        src_idx.close(); // release bridge before opening eval_session's own bridge
     }
 
     if (opts.mse_only) {
@@ -1137,7 +1137,6 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     }
 
     // Tier-1: Real multi-corpus KLD probing via in-memory hot-swap around the loaded anchor model
-    src_idx.close(); // release bridge before opening eval_session's own bridge
     quant_advisor_eval_session sess;
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
