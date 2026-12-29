@@ -276,7 +276,22 @@ std::string build_quantize_cmd(const quant_advisor_recipe & r, const quant_advis
     return ss.str();
 }
 
-std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor_solve_options & opts) {
+std::string escape_regex_literal(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char c : s) {
+        if (c == '.' || c == '+' || c == '*' || c == '?' || c == '^' || c == '$' ||
+            c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '|' || c == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::string build_server_ini(const quant_advisor_inventory & inv,
+                             const quant_advisor_recipe & r,
+                             const quant_advisor_solve_options & opts) {
     std::ostringstream ss;
     ss << "[" << (r.model_name.empty() ? "model" : r.model_name) << "-" << r.target_host << "]\n";
     ss << "model = " << opts.output_gguf_hint << "\n";
@@ -286,6 +301,22 @@ std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor
     ss << "cache-type-k = " << ggml_type_name(r.kv_type_k) << "\n";
     ss << "cache-type-v = " << ggml_type_name(r.kv_type_v) << "\n";
     ss << "flash-attn = " << (r.flash_attn ? "on" : "off") << "\n";
+    ss << "fit = off\n";
+    ss << "n-gpu-layers = 999\n";
+
+    bool has_cpu_placement = false;
+    for (const auto & [gid, dev] : r.group_devices) {
+        if (dev == "CPU") { has_cpu_placement = true; break; }
+    }
+    if (!has_cpu_placement) {
+        for (const auto & [il, dev] : r.layer_homes) {
+            if (dev == "CPU") { has_cpu_placement = true; break; }
+        }
+    }
+    if (has_cpu_placement) {
+        ss << "load-mode = none\n";
+    }
+
     if (!opts.allowed_gpus.empty()) {
         std::vector<std::string> gpu_list;
         for (const auto & g : opts.allowed_gpus) {
@@ -320,13 +351,59 @@ std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor
         }
         ss << "\n";
     }
-    // Emit tensor overrides for groups placed away from their layer home
-    std::vector<std::string> ots;
-    for (const auto & [gid, dev] : r.group_devices) {
-        ots.push_back(gid + "=" + dev);
+    // Emit compact override-tensor (-ot) regexes for every group placed away from its layer home (plus global tensors)
+    // Grouped by (device, tensor_suffix) to match llama-fit-advisor's compact ^blk\.(L1|L2)\.suffix$=DEV format.
+    std::map<std::pair<std::string, std::string>, std::set<int32_t>> layer_ot; // (dev, suffix) -> sorted layers
+    std::vector<std::pair<std::string, std::string>> global_ot;                // (dev, exact tensor name)
+    for (const auto & g : inv.groups) {
+        const auto git = r.group_devices.find(g.id);
+        if (git == r.group_devices.end()) {
+            continue;
+        }
+        const std::string & dev = git->second;
+        for (const size_t ti : g.tensor_indices) {
+            if (ti >= inv.tensors.size()) {
+                continue;
+            }
+            const auto & td = inv.tensors[ti];
+            if (td.layer >= 0) {
+                const auto lhit = r.layer_homes.find((uint32_t) td.layer);
+                if (lhit != r.layer_homes.end() && lhit->second == dev) {
+                    continue; // already lands on this layer's home device via override-layer-device
+                }
+                const std::string prefix = "blk." + std::to_string(td.layer) + ".";
+                if (td.name.rfind(prefix, 0) == 0) {
+                    layer_ot[{ dev, td.name.substr(prefix.size()) }].insert(td.layer);
+                } else {
+                    global_ot.emplace_back(dev, td.name);
+                }
+            } else {
+                global_ot.emplace_back(dev, td.name);
+            }
+        }
     }
-    if (!ots.empty()) {
-        ss << "; group placements (" << ots.size() << " groups mapped)\n";
+    std::vector<std::string> ot_rules;
+    for (const auto & [dev, tname] : global_ot) {
+        ot_rules.push_back("^" + escape_regex_literal(tname) + "$=" + dev);
+    }
+    for (const auto & [key, layers] : layer_ot) {
+        const auto & [dev, suffix] = key;
+        std::ostringstream ls;
+        bool first_l = true;
+        for (const int32_t l : layers) {
+            if (!first_l) { ls << "|"; }
+            first_l = false;
+            ls << l;
+        }
+        ot_rules.push_back("^blk\\.(" + ls.str() + ")\\." + escape_regex_literal(suffix) + "$=" + dev);
+    }
+    if (!ot_rules.empty()) {
+        ss << "override-tensor = ";
+        for (size_t i = 0; i < ot_rules.size(); ++i) {
+            if (i > 0) { ss << ","; }
+            ss << ot_rules[i];
+        }
+        ss << "\n";
     }
     return ss.str();
 }
@@ -922,7 +999,7 @@ void quant_advisor_format_recipe_outputs(const quant_advisor_inventory & inv,
         }
     }
     recipe.quantize_cmd = build_quantize_cmd(recipe, opts);
-    recipe.server_ini   = build_server_ini(recipe, opts);
+    recipe.server_ini   = build_server_ini(inv, recipe, opts);
 }
 
 static quant_advisor_hardware apply_coexistence_constraints(const quant_advisor_hardware & hw,

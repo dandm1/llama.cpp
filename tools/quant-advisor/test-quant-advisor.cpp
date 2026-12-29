@@ -949,6 +949,8 @@ void test_dynamic_mem_profile_sizing() {
     const auto r_old = quant_advisor_solve(inv2, sens, hw, opts);
     CHECK(r_old.ok);
     CHECK(r_dyn.recipe.predicted_bytes < r_old.recipe.predicted_bytes);
+    CHECK(r_dyn.recipe.server_ini.find("fit = off") != std::string::npos);
+    CHECK(r_dyn.recipe.server_ini.find("group placements") == std::string::npos);
     std::printf("[PASS] test_dynamic_mem_profile_sizing (dyn=%.1f MiB < old_analytical=%.1f MiB @ 256K)\n",
         (double) r_dyn.recipe.predicted_bytes / (1024.0 * 1024.0),
         (double) r_old.recipe.predicted_bytes / (1024.0 * 1024.0));
