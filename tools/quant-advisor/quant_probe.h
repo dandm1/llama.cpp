@@ -85,7 +85,8 @@ struct quant_advisor_eval_session {
               int  pack_chunks = 1,
               bool op_offload = true,
               int  n_quant_threads_in = 0,
-              const std::string & work_model_type = "");
+              const std::string & work_model_type = "",
+              bool load_mtp = false);
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -126,8 +127,11 @@ struct quant_advisor_profile_options {
     int     pack_chunks     = 1;     // >1 packs independent chunks as parallel seq_ids in one llama_decode
     bool    op_offload      = true;  // false = run CPU-resident layers directly on CPU threads
     bool    probe_kv        = true;
-    int32_t kv_eval_ctx   = 4096;
-    bool    mse_only      = false; // Tier-0 CPU imatrix-MSE only (fast dry run, zero inference)
+    int32_t kv_eval_ctx     = 4096;
+    bool    probe_mtp       = true;  // measure multi-depth per-domain MTP acceptance across quant types when n_layer_nextn > 0
+    int     mtp_max_depth   = 5;     // max speculative draft depth d=1..mtp_max_depth to measure
+    int     mtp_rollout_toks = 32;   // target greedy rollout tokens per prompt for exact multi-depth MTP verification
+    bool    mse_only        = false; // Tier-0 CPU imatrix-MSE only (fast dry run, zero inference)
     bool    skip_mse      = false; // skip Tier-0 MSE and run direct GPU KLD probing only
     bool    parse_special = false; // tokenize special chat control tags (<think>, <|assistant|>, etc.)
     std::string save_ref_logits_path;

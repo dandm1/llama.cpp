@@ -675,6 +675,174 @@ void test_moe_cross_geometry_interpolation() {
         r_low.recipe.predicted_gen_tps, r_mid.recipe.predicted_gen_tps, r_high.recipe.predicted_gen_tps);
 }
 
+void test_mtp_multi_depth_solver() {
+    // 1. Verify exact multi-depth expected tokens/step and domain-weighted linear cum_by_depth averaging
+    quant_advisor_mtp_entry me;
+    me.anchor_name = "a_q8";
+    me.mtp_type    = GGML_TYPE_Q4_K;
+    me.mtp_accept  = 0.75;
+    me.mtp_decay   = 0.80;
+
+    // Code domain: strong multi-depth acceptance (d1..d5 stay high)
+    quant_advisor_mtp_corpus_stats s_code;
+    s_code.accept_by_depth = { 0.92, 0.88, 0.85, 0.80, 0.75 };
+    s_code.cum_by_depth    = { 0.92, 0.92 * 0.88, 0.92 * 0.88 * 0.85, 0.92 * 0.88 * 0.85 * 0.80, 0.92 * 0.88 * 0.85 * 0.80 * 0.75 };
+    s_code.n_positions     = 64;
+    me.by_corpus["code"]   = s_code;
+
+    // Poetry domain: steep drop after d1 (only d1 adds much value)
+    quant_advisor_mtp_corpus_stats s_poetry;
+    s_poetry.accept_by_depth = { 0.50, 0.15, 0.05, 0.02, 0.01 };
+    s_poetry.cum_by_depth    = { 0.50, 0.075, 0.00375, 0.000075, 0.00000075 };
+    s_poetry.n_positions     = 64;
+    me.by_corpus["poetry"]   = s_poetry;
+    me.overall               = s_code;
+
+    // Exact expected tokens/step at d=2 for code = 1 + 0.92 + 0.92*0.88 = 2.7296
+    CHECK(std::abs(s_code.tokens_per_step(2) - (1.0 + 0.92 + 0.92 * 0.88)) < 1e-9);
+    // Exact linear weighting (50/50 code & poetry)
+    const auto w50 = me.weighted({ { "code", 1.0 }, { "poetry", 1.0 } });
+    CHECK(w50.cum_by_depth.size() == 5);
+    CHECK(std::abs(w50.cum_by_depth[0] - 0.5 * (0.92 + 0.50)) < 1e-9);
+    CHECK(std::abs(w50.tokens_per_step(3) - 0.5 * (s_code.tokens_per_step(3) + s_poetry.tokens_per_step(3))) < 1e-9);
+
+    // 2. Build realistic 32-layer hybrid dense-attn + MoE model with 1 MTP layer (layer 32)
+    quant_advisor_inventory inv;
+    inv.model_name    = "mtp-depth-test";
+    inv.arch          = "glm_dsa";
+    inv.n_layer       = 32;
+    inv.n_layer_nextn = 1;
+    inv.n_expert      = 64;
+    inv.n_expert_used = 8;
+    inv.n_embd        = 4096;
+    inv.n_ff_exp      = 2048;
+    inv.n_head        = 32;
+    inv.n_head_kv     = 4;
+    inv.head_size     = 128;
+    inv.head_size_v   = 128;
+    inv.layer_exec_count.assign(33, 1);
+
+    for (int il = 0; il < 33; ++il) {
+        quant_advisor_tensor_desc ta;
+        ta.name        = "blk." + std::to_string(il) + ".attn_q.weight";
+        ta.layer       = il;
+        ta.kind        = FIT_ADVISOR_TENSOR_ATTN;
+        ta.role        = "attn_qkv";
+        ta.ne[0]       = 4096;
+        ta.ne[1]       = 4096;
+        ta.ne[2]       = 1;
+        ta.ne[3]       = 1;
+        ta.quantizable = true;
+        ta.fixed_type  = GGML_TYPE_Q8_0;
+        inv.tensors.push_back(ta);
+
+        quant_advisor_tensor_desc td;
+        td.name        = "blk." + std::to_string(il) + ".ffn_gate_exps.weight";
+        td.layer       = il;
+        td.kind        = FIT_ADVISOR_TENSOR_FFN_EXPS;
+        td.role        = "ffn_exps_gu";
+        td.ne[0]       = 4096;
+        td.ne[1]       = 2048;
+        td.ne[2]       = 64;
+        td.ne[3]       = 1;
+        td.quantizable = true;
+        td.fixed_type  = GGML_TYPE_Q8_0;
+        inv.tensors.push_back(td);
+    }
+    inv.build_default_groups(8);
+    CHECK(inv.trunk_elements() < inv.total_elements());
+    CHECK(inv.trunk_elements() * 33 == inv.total_elements() * 32);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name     = "a_q8";
+    anch.base_bpw = 8.5;
+    for (const auto & g : inv.groups) {
+        if (g.layer_begin >= (int32_t) inv.n_layer) { continue; }
+        for (ggml_type q : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id   = g.id;
+            pe.type       = q;
+            pe.bytes      = inv.group_bytes(g, q);
+            pe.kld_probed = true;
+            pe.delta.overall.mean_kld = (q == GGML_TYPE_Q8_0) ? 0.0 : 0.01;
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    // Add both Q4_K (fast/small) and Q8_0 (same acceptance, larger) MTP entries
+    sens.mtp_entries.push_back(me);
+    quant_advisor_mtp_entry me_q8 = me;
+    me_q8.mtp_type = GGML_TYPE_Q8_0;
+    sens.mtp_entries.push_back(me_q8);
+
+    // Round-trip sensitivity.json with multi-depth mtp_entries
+    const std::string spath = "/tmp/test_qa_mtp_sens.json";
+    std::string err;
+    CHECK(sens.save(spath, err));
+    quant_advisor_sensitivity sens2;
+    CHECK(sens2.load(spath, err));
+    CHECK(sens2.mtp_entries.size() == 2);
+    CHECK(sens2.mtp_entries[0].by_corpus.at("code").accept_by_depth.size() == 5);
+    CHECK(std::abs(sens2.mtp_entries[0].by_corpus.at("poetry").cum_by_depth[1] - 0.075) < 1e-9);
+
+    // Hardware with plenty of VRAM so speed drives MTP depth selection
+    quant_advisor_hardware hw;
+    hw.hostname = "mtp-gpu";
+    quant_advisor_hw_device gpu;
+    gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+    gpu.total_memory = 140ll * 1024 * 1024 * 1024;
+    gpu.free_memory  = 136ll * 1024 * 1024 * 1024;
+    gpu.margin       = 1ll   * 1024 * 1024 * 1024;
+    hw.devices.push_back(gpu);
+
+    fit_advisor_device_measurements dm;
+    for (ggml_type q : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        fit_advisor_matmul_rate mm;
+        mm.supported = true; mm.bytes_per_s = 1000e9; mm.s_per_byte_b1 = 1.0 / 1000e9;
+        dm.matmul[ggml_type_name(q)] = mm;
+    }
+    hw.measurements.devices["gpu0"] = dm;
+
+    // Code-weighted solve (speed mode): should pick MTP ON with deeper draft-max than poetry-weighted solve!
+    quant_advisor_solve_options opts_code;
+    opts_code.ladder         = { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 };
+    opts_code.mode           = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+    opts_code.max_kld        = 1.0;
+    opts_code.n_ctx          = 32768;
+    opts_code.allow_mtp      = true;
+    opts_code.max_mtp_depth  = 5;
+    opts_code.corpus_weights = { { "code", 1.0 } };
+
+    const auto r_code = quant_advisor_solve(inv, sens2, hw, opts_code);
+    CHECK(r_code.ok);
+    CHECK(r_code.recipe.use_mtp);
+    CHECK(r_code.recipe.mtp_draft_n >= 2);
+    CHECK(r_code.recipe.mtp_type == "q4_K"); // cheaper/faster Q4_K beats Q8_0 at equal acceptance
+
+    // Poetry-weighted solve: steep dropoff after d1 should pick shorter depth (<= 1 or off) than code!
+    quant_advisor_solve_options opts_poetry = opts_code;
+    opts_poetry.corpus_weights = { { "poetry", 1.0 } };
+    const auto r_poetry = quant_advisor_solve(inv, sens2, hw, opts_poetry);
+    CHECK(r_poetry.ok);
+    CHECK(!r_poetry.recipe.use_mtp || r_poetry.recipe.mtp_draft_n < r_code.recipe.mtp_draft_n);
+
+    // Verify trunk_elements() bpw when use_mtp == false
+    quant_advisor_solve_options opts_nomtp = opts_code;
+    opts_nomtp.allow_mtp = false;
+    opts_nomtp.ladder    = { GGML_TYPE_Q8_0 };
+    const auto r_nomtp = quant_advisor_solve(inv, sens2, hw, opts_nomtp);
+    CHECK(r_nomtp.ok && !r_nomtp.recipe.use_mtp);
+    CHECK(std::abs(r_nomtp.recipe.predicted_bpw - 8.5) < 0.05);
+
+    std::printf("[PASS] test_mtp_multi_depth_solver (code: mtp=%s d=%u/%s %.1f t/s | poetry: mtp=%s d=%u %.1f t/s | no-mtp bpw=%.2f)\n",
+        r_code.recipe.use_mtp ? "on" : "off", r_code.recipe.mtp_draft_n, r_code.recipe.mtp_type.c_str(), r_code.recipe.predicted_gen_tps,
+        r_poetry.recipe.use_mtp ? "on" : "off", r_poetry.recipe.mtp_draft_n, r_poetry.recipe.predicted_gen_tps,
+        r_nomtp.recipe.predicted_bpw);
+}
+
 } // namespace
 
 int main() {
@@ -687,6 +855,7 @@ int main() {
     test_window_and_verify_section_partitioning();
     test_inprocess_imatrix_collector_roundtrip();
     test_moe_cross_geometry_interpolation();
+    test_mtp_multi_depth_solver();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

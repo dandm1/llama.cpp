@@ -134,6 +134,7 @@ struct quant_advisor_inventory {
     bool   is_moe() const { return n_expert > 0; }
     size_t group_bytes(const quant_advisor_group_desc & g, ggml_type requested) const;
     int64_t total_elements() const;
+    int64_t trunk_elements() const; // excludes NextN/MTP draft layers (t.layer >= n_layer)
 
     // build default coupled functional groups (granularity: 0 = per-layer, >0 = band size in layers)
     void build_default_groups(int layer_band_size = 0);
@@ -184,11 +185,25 @@ struct quant_advisor_kv_entry {
     quant_advisor_metrics delta;
 };
 
+struct quant_advisor_mtp_corpus_stats {
+    std::vector<double> accept_by_depth; // [d] = P(draft token d+1 accepted | previous d accepted)
+    std::vector<double> cum_by_depth;    // [d] = P(first d+1 draft tokens all accepted) = prod_{j<=d} accept_by_depth[j]
+    uint32_t            n_positions = 0;
+
+    // Exact expected tokens generated per verification step at draft length `depth` (1-based)
+    double tokens_per_step(uint32_t depth) const;
+};
+
 struct quant_advisor_mtp_entry {
     std::string anchor_name;
     ggml_type   mtp_type   = GGML_TYPE_Q8_0;
-    double      mtp_accept = 0.75;
-    double      mtp_decay  = 0.85;
+    double      mtp_accept = 0.75; // summary depth-1 acceptance
+    double      mtp_decay  = 0.85; // summary average step decay
+    quant_advisor_mtp_corpus_stats                        overall;
+    std::map<std::string, quant_advisor_mtp_corpus_stats> by_corpus;
+
+    // Domain-weighted acceptance curve (linear in cum_by_depth for exact expected tokens/step)
+    quant_advisor_mtp_corpus_stats weighted(const std::map<std::string, double> & corpus_weights) const;
 };
 
 struct quant_advisor_verified_record {
@@ -273,8 +288,10 @@ struct quant_advisor_recipe {
     int8_t    flash_attn  = 1;
     bool      use_mtp     = false;
     uint32_t  mtp_draft_n = 0;
+    std::string mtp_type; // chosen quant type for MTP layers when use_mtp == true
     double    mtp_accept  = 0.75;
     double    mtp_decay   = 0.85;
+    std::vector<double> mtp_accept_by_depth; // domain-weighted per-depth acceptance curve used by solve
 
     size_t   predicted_bytes      = 0;
     double   predicted_bpw        = 0.0;

@@ -298,6 +298,111 @@ quant_advisor_corpus_metrics quant_advisor_metrics::weighted(const std::map<std:
     return out;
 }
 
+double quant_advisor_mtp_corpus_stats::tokens_per_step(uint32_t depth) const {
+    if (depth == 0) {
+        return 1.0;
+    }
+    std::vector<double> cum = cum_by_depth;
+    if (cum.empty() && !accept_by_depth.empty()) {
+        double prod = 1.0;
+        for (double a : accept_by_depth) {
+            prod *= std::clamp(a, 0.0, 1.0);
+            cum.push_back(prod);
+        }
+    }
+    if (cum.empty()) {
+        return 1.0;
+    }
+    double expected = 1.0;
+    double last_p   = cum.back();
+    double tail_r   = !accept_by_depth.empty()
+        ? std::clamp(accept_by_depth.back(), 0.0, 1.0)
+        : (cum.size() >= 2 && cum[cum.size() - 2] > 1e-9 ? std::clamp(cum.back() / cum[cum.size() - 2], 0.0, 1.0) : last_p);
+    for (uint32_t d = 0; d < depth; ++d) {
+        double pk = 0.0;
+        if (d < cum.size()) {
+            pk = std::clamp(cum[d], 0.0, 1.0);
+        } else {
+            last_p *= tail_r;
+            pk = std::clamp(last_p, 0.0, 1.0);
+        }
+        expected += pk;
+    }
+    return expected;
+}
+
+quant_advisor_mtp_corpus_stats quant_advisor_mtp_entry::weighted(const std::map<std::string, double> & corpus_weights) const {
+    auto synthesize_fallback = [&]() {
+        quant_advisor_mtp_corpus_stats fb;
+        double a = std::clamp(mtp_accept, 0.0, 1.0);
+        const double dec = std::clamp(mtp_decay, 0.0, 1.0);
+        double prod = 1.0;
+        for (int d = 0; d < 5; ++d) {
+            const double ad = (d == 0) ? a : std::clamp(a * std::pow(dec, (double) d), 0.0, 1.0);
+            prod *= ad;
+            fb.accept_by_depth.push_back(ad);
+            fb.cum_by_depth.push_back(prod);
+        }
+        return fb;
+    };
+
+    if (corpus_weights.empty() || by_corpus.empty()) {
+        if (!overall.accept_by_depth.empty() || !overall.cum_by_depth.empty()) {
+            return overall;
+        }
+        return synthesize_fallback();
+    }
+
+    size_t max_d = 0;
+    for (const auto & [name, cs] : by_corpus) {
+        const auto it = corpus_weights.find(name);
+        if (it != corpus_weights.end() && it->second > 0.0) {
+            max_d = std::max(max_d, std::max(cs.cum_by_depth.size(), cs.accept_by_depth.size()));
+        }
+    }
+    if (max_d == 0) {
+        if (!overall.accept_by_depth.empty() || !overall.cum_by_depth.empty()) {
+            return overall;
+        }
+        return synthesize_fallback();
+    }
+
+    quant_advisor_mtp_corpus_stats out;
+    out.cum_by_depth.assign(max_d, 0.0);
+    out.accept_by_depth.assign(max_d, 0.0);
+    std::vector<double> wsum(max_d, 0.0);
+
+    for (const auto & [name, cs] : by_corpus) {
+        const auto it = corpus_weights.find(name);
+        const double w = it != corpus_weights.end() ? it->second : 0.0;
+        if (w <= 0.0) {
+            continue;
+        }
+        std::vector<double> cum = cs.cum_by_depth;
+        if (cum.empty() && !cs.accept_by_depth.empty()) {
+            double prod = 1.0;
+            for (double a : cs.accept_by_depth) {
+                prod *= std::clamp(a, 0.0, 1.0);
+                cum.push_back(prod);
+            }
+        }
+        out.n_positions += cs.n_positions;
+        for (size_t d = 0; d < cum.size() && d < max_d; ++d) {
+            out.cum_by_depth[d] += w * std::clamp(cum[d], 0.0, 1.0);
+            wsum[d]             += w;
+        }
+    }
+
+    double prev_cum = 1.0;
+    for (size_t d = 0; d < max_d; ++d) {
+        const double c = wsum[d] > 0.0 ? std::clamp(out.cum_by_depth[d] / wsum[d], 0.0, 1.0) : 0.0;
+        out.cum_by_depth[d]    = std::min(c, prev_cum);
+        out.accept_by_depth[d] = prev_cum > 1e-9 ? std::clamp(out.cum_by_depth[d] / prev_cum, 0.0, 1.0) : 0.0;
+        prev_cum = out.cum_by_depth[d];
+    }
+    return out;
+}
+
 //
 // quant_advisor_inventory
 //
@@ -319,6 +424,16 @@ int64_t quant_advisor_inventory::total_elements() const {
     int64_t sum = 0;
     for (const auto & t : tensors) {
         sum += t.n_elements();
+    }
+    return sum;
+}
+
+int64_t quant_advisor_inventory::trunk_elements() const {
+    int64_t sum = 0;
+    for (const auto & t : tensors) {
+        if (t.layer < 0 || (uint32_t) t.layer < n_layer) {
+            sum += t.n_elements();
+        }
     }
     return sum;
 }
@@ -686,13 +801,31 @@ bool quant_advisor_sensitivity::save(const std::string & path, std::string & err
     j["kv_entries"] = std::move(jkv);
 
     json jmtp = json::array();
+    auto mtp_stats_to_json = [](const quant_advisor_mtp_corpus_stats & s) {
+        return json{
+            { "accept_by_depth", s.accept_by_depth },
+            { "cum_by_depth",    s.cum_by_depth },
+            { "n_positions",     s.n_positions },
+        };
+    };
     for (const auto & m : mtp_entries) {
-        jmtp.push_back({
+        json jm = {
             { "anchor_name", m.anchor_name },
             { "mtp_type",    ggml_type_name(m.mtp_type) },
             { "mtp_accept",  m.mtp_accept },
             { "mtp_decay",   m.mtp_decay },
-        });
+        };
+        if (!m.overall.accept_by_depth.empty() || !m.overall.cum_by_depth.empty()) {
+            jm["overall"] = mtp_stats_to_json(m.overall);
+        }
+        if (!m.by_corpus.empty()) {
+            json jbc = json::object();
+            for (const auto & [cname, cs] : m.by_corpus) {
+                jbc[cname] = mtp_stats_to_json(cs);
+            }
+            jm["by_corpus"] = std::move(jbc);
+        }
+        jmtp.push_back(std::move(jm));
     }
     j["mtp_entries"] = std::move(jmtp);
 
@@ -791,6 +924,20 @@ bool quant_advisor_sensitivity::load(const std::string & path, std::string & err
         }
 
         mtp_entries.clear();
+        auto mtp_stats_from_json = [](const json & js) {
+            quant_advisor_mtp_corpus_stats s;
+            s.accept_by_depth = js.value("accept_by_depth", std::vector<double>{});
+            s.cum_by_depth    = js.value("cum_by_depth",    std::vector<double>{});
+            s.n_positions     = js.value("n_positions",     (uint32_t) 0);
+            if (s.cum_by_depth.empty() && !s.accept_by_depth.empty()) {
+                double prod = 1.0;
+                for (double a : s.accept_by_depth) {
+                    prod *= std::clamp(a, 0.0, 1.0);
+                    s.cum_by_depth.push_back(prod);
+                }
+            }
+            return s;
+        };
         if (j.contains("mtp_entries")) {
             for (const auto & jm : j.at("mtp_entries")) {
                 quant_advisor_mtp_entry m;
@@ -799,6 +946,14 @@ bool quant_advisor_sensitivity::load(const std::string & path, std::string & err
                 m.mtp_type   = mt != GGML_TYPE_COUNT ? mt : GGML_TYPE_Q8_0;
                 m.mtp_accept = jm.value("mtp_accept", 0.75);
                 m.mtp_decay  = jm.value("mtp_decay", 0.85);
+                if (jm.contains("overall")) {
+                    m.overall = mtp_stats_from_json(jm.at("overall"));
+                }
+                if (jm.contains("by_corpus") && jm.at("by_corpus").is_object()) {
+                    for (const auto & [cname, jcs] : jm.at("by_corpus").items()) {
+                        m.by_corpus[cname] = mtp_stats_from_json(jcs);
+                    }
+                }
                 mtp_entries.push_back(std::move(m));
             }
         }
@@ -951,8 +1106,10 @@ bool quant_advisor_recipe::save(const std::string & path, std::string & err) con
     j["flash_attn"]           = flash_attn;
     j["use_mtp"]              = use_mtp;
     j["mtp_draft_n"]          = mtp_draft_n;
+    j["mtp_type"]             = mtp_type;
     j["mtp_accept"]           = mtp_accept;
     j["mtp_decay"]            = mtp_decay;
+    j["mtp_accept_by_depth"]  = mtp_accept_by_depth;
     j["predicted_bytes"]      = predicted_bytes;
     j["predicted_bpw"]        = predicted_bpw;
     j["predicted_gen_tps"]    = predicted_gen_tps;
@@ -1006,10 +1163,12 @@ bool quant_advisor_recipe::load(const std::string & path, std::string & err) {
         n_slots     = j.value("n_slots", (uint32_t) 1);
         n_ubatch    = j.value("n_ubatch", (uint32_t) 512);
         flash_attn  = (int8_t) j.value("flash_attn", 1);
-        use_mtp     = j.value("use_mtp", false);
-        mtp_draft_n = j.value("mtp_draft_n", (uint32_t) 0);
-        mtp_accept  = j.value("mtp_accept", 0.75);
-        mtp_decay   = j.value("mtp_decay", 0.85);
+        use_mtp             = j.value("use_mtp", false);
+        mtp_draft_n         = j.value("mtp_draft_n", (uint32_t) 0);
+        mtp_type            = j.value("mtp_type", std::string{});
+        mtp_accept          = j.value("mtp_accept", 0.75);
+        mtp_decay           = j.value("mtp_decay", 0.85);
+        mtp_accept_by_depth = j.value("mtp_accept_by_depth", std::vector<double>{});
 
         predicted_bytes      = j.value("predicted_bytes", (size_t) 0);
         predicted_bpw        = j.value("predicted_bpw", 0.0);

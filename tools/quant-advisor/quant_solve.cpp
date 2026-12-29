@@ -312,7 +312,7 @@ std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor
     return ss.str();
 }
 
-// Inner solve for one fixed outer key (kv_type, ubatch, use_mtp)
+// Inner solve for one fixed outer key (kv_type, ubatch, use_mtp, mtp_type, mtp_depth)
 quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                                             const quant_advisor_sensitivity & sens,
                                             const quant_advisor_hardware & hw,
@@ -321,6 +321,11 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                                             ggml_type kv_v,
                                             uint32_t ubatch,
                                             bool use_mtp,
+                                            ggml_type mtp_type_override,
+                                            uint32_t mtp_depth_in,
+                                            const quant_advisor_mtp_corpus_stats * mtp_stats,
+                                            double mtp_accept_fallback,
+                                            double mtp_decay_fallback,
                                             const quant_advisor_anchor * anchor) {
     quant_advisor_solve_result res;
     const size_t n_dev = hw.devices.size();
@@ -333,20 +338,14 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     wl.n_ubatch    = ubatch;
     wl.concurrency = std::max(1u, opts.n_slots);
     wl.use_mtp     = use_mtp;
+    wl.mtp_accept  = mtp_accept_fallback;
+    wl.mtp_decay   = mtp_decay_fallback;
 
-    // Look up measured MTP acceptance from sensitivity.json if present
-    if (use_mtp && anchor) {
-        for (const auto & m : sens.mtp_entries) {
-            if (m.anchor_name == anchor->name || m.anchor_name.empty()) {
-                wl.mtp_accept = m.mtp_accept;
-                wl.mtp_decay  = m.mtp_decay;
-                break;
-            }
-        }
-    }
-    const uint32_t mtp_depth = use_mtp ? 3u : 0u;
-    const double   tok_step  = use_mtp ? wl.tokens_per_step(mtp_depth) : 1.0;
-    const uint32_t gen_batch = wl.concurrency * (1u + mtp_depth);
+    const uint32_t mtp_depth = use_mtp ? std::max(1u, mtp_depth_in) : 0u;
+    const double   tok_step  = use_mtp
+        ? (mtp_stats ? mtp_stats->tokens_per_step(mtp_depth) : wl.tokens_per_step(mtp_depth))
+        : 1.0;
+    const uint32_t gen_batch   = wl.concurrency * (1u + mtp_depth);
     const uint32_t n_gen_steps = std::max(1u, (uint32_t) std::ceil((double) wl.gen_tokens / std::max(1.0, tok_step)));
 
     // KV quality delta from sensitivity.json
@@ -412,18 +411,22 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
 
     for (size_t gi = 0; gi < n_groups; ++gi) {
         const auto & g = inv.groups[gi];
+        const bool is_mtp_group = (g.layer_begin >= (int32_t) inv.n_layer);
         // Skip draft layers if MTP disabled
-        if (!use_mtp && g.layer_begin >= (int32_t) inv.n_layer) {
+        if (!use_mtp && is_mtp_group) {
             continue;
         }
         std::vector<ggml_type> q_choices;
         if (g.pinned) {
             q_choices.push_back(g.pinned_type);
+        } else if (is_mtp_group && mtp_type_override != GGML_TYPE_COUNT) {
+            // Pin MTP draft groups to the exact probed MTP quant type being evaluated in this outer key
+            q_choices.push_back(mtp_type_override);
         } else {
             // If this group has probed KLD measurements in sensitivity.json, restrict to formats
             // actually present so older sensitivity files don't pick unmeasured ladder types via
             // the small heuristic fallback.
-            if (anchor) {
+            if (anchor && !is_mtp_group) {
                 for (const ggml_type q : ladder) {
                     if (const auto * pe = anchor->find(g.id, q); pe && (pe->kld_probed || pe->imatrix_mse > 0.0)) {
                         q_choices.push_back(q);
@@ -437,7 +440,10 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         const auto prev_it = opts.prev_group_types.find(g.id);
         for (const ggml_type q : q_choices) {
             const size_t gb = inv.group_bytes(g, q);
-            const group_quality_cost qc = lookup_group_quality(anchor, g, q, opts.corpus_weights);
+            // MTP draft layer quality is captured via measured acceptance curve (not trunk KLD)
+            const group_quality_cost qc = is_mtp_group
+                ? group_quality_cost{}
+                : lookup_group_quality(anchor, g, q, opts.corpus_weights);
             const bool changed = (prev_it != opts.prev_group_types.end() && prev_it->second != ggml_type_name(q));
 
             for (size_t d = 0; d < n_dev; ++d) {
@@ -447,8 +453,19 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                 co.d_idx             = d;
                 co.q                 = q;
                 co.bytes             = gb;
-                co.req_us            = group_request_us(inv, g, q, gb, dev_meas[d], wl, gen_batch, n_gen_steps);
-                co.gen_step_us       = group_gen_step_us(inv, g, q, gb, dev_meas[d], gen_batch);
+                if (is_mtp_group) {
+                    // Draft layer runs `mtp_depth` sequential single-token steps at batch = concurrency per verify step
+                    const double single_draft_us = group_gen_step_us(inv, g, q, gb, dev_meas[d], wl.concurrency);
+                    const double draft_step_us   = (double) mtp_depth * single_draft_us;
+                    const uint32_t n_pp_ub = std::max(1u, (wl.prompt_tokens + wl.n_ubatch - 1) / std::max(1u, wl.n_ubatch));
+                    const double spb_pp    = rate_s_per_byte(dev_meas[d], inv, g.kind, q, wl.n_ubatch);
+                    const double pp_us     = (double) gb * spb_pp * (double) wl.n_ubatch * 1e6 * (double) n_pp_ub;
+                    co.gen_step_us = draft_step_us;
+                    co.req_us      = pp_us + draft_step_us * (double) n_gen_steps;
+                } else {
+                    co.req_us      = group_request_us(inv, g, q, gb, dev_meas[d], wl, gen_batch, n_gen_steps);
+                    co.gen_step_us = group_gen_step_us(inv, g, q, gb, dev_meas[d], gen_batch);
+                }
                 co.qual              = qc;
                 co.changed_from_prev = changed;
                 vars.push_back(co);
@@ -469,12 +486,13 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     std::vector<double> layer_kv_step_us(n_layers * n_dev, 0.0);
     for (uint32_t il = 0; il < n_layers; ++il) {
         const double exec_mult = (il < inv.layer_exec_count.size()) ? (double) std::max(1u, inv.layer_exec_count[il]) : 1.0;
+        const double mtp_step_mult = (il >= inv.n_layer && mtp_depth > 0) ? (double) mtp_depth : 1.0;
         for (size_t d = 0; d < n_dev; ++d) {
             const double attn_bw = dev_meas[d] ? fit_advisor_device_attn_rate(dev_meas[d], 1) : 0.0;
             const double bw = attn_bw > 0.0 ? attn_bw : (hw.devices[d].is_cpu ? 60e9 : 400e9);
             // Average KV read during generation is ~50% of n_ctx (or prompt + gen/2)
             const double avg_kv_frac = std::min(1.0, (double) (wl.prompt_tokens + wl.gen_tokens / 2) / (double) std::max(1u, opts.n_ctx));
-            const double step_us = ((double) layer_kv_bytes[il] * avg_kv_frac / bw) * 1e6 * exec_mult;
+            const double step_us = ((double) layer_kv_bytes[il] * avg_kv_frac / bw) * 1e6 * exec_mult * mtp_step_mult;
             layer_kv_step_us[il * n_dev + d] = step_us;
             layer_kv_req_us[il * n_dev + d]  = step_us * (double) n_gen_steps;
         }
@@ -717,8 +735,12 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     rec.flash_attn         = 1;
     rec.use_mtp            = use_mtp;
     rec.mtp_draft_n        = mtp_depth;
-    rec.mtp_accept         = wl.mtp_accept;
+    rec.mtp_type           = (use_mtp && mtp_type_override != GGML_TYPE_COUNT) ? ggml_type_name(mtp_type_override) : "";
+    rec.mtp_accept         = (use_mtp && mtp_stats && !mtp_stats->accept_by_depth.empty()) ? mtp_stats->accept_by_depth[0] : wl.mtp_accept;
     rec.mtp_decay          = wl.mtp_decay;
+    if (use_mtp && mtp_stats) {
+        rec.mtp_accept_by_depth = mtp_stats->accept_by_depth;
+    }
 
     size_t total_bytes     = 0;
     double total_req_us    = 0.0;
@@ -734,6 +756,9 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                 const auto & g  = inv.groups[gi];
                 rec.group_types[g.id]   = ggml_type_name(co.q);
                 rec.group_devices[g.id] = hw.devices[co.d_idx].buft;
+                if (g.layer_begin >= (int32_t) inv.n_layer && !g.pinned && rec.mtp_type.empty()) {
+                    rec.mtp_type = ggml_type_name(co.q);
+                }
                 total_bytes   += co.bytes;
                 total_req_us  += co.req_us;
                 total_step_us += co.gen_step_us;
@@ -757,9 +782,9 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         }
     }
 
-    const int64_t total_elems = inv.total_elements();
+    const int64_t active_elems = use_mtp ? inv.total_elements() : inv.trunk_elements();
     rec.predicted_bytes      = total_bytes;
-    rec.predicted_bpw        = total_elems > 0 ? (8.0 * (double) total_bytes / (double) total_elems) : 0.0;
+    rec.predicted_bpw        = active_elems > 0 ? (8.0 * (double) total_bytes / (double) active_elems) : 0.0;
     rec.predicted_request_us = total_req_us;
     rec.predicted_gen_tps    = total_step_us > 0.0 ? (tok_step * (double) wl.concurrency) / (total_step_us * 1e-6) : 0.0;
     const double pp_us       = std::max(1.0, total_req_us - total_step_us * (double) n_gen_steps);
@@ -869,7 +894,7 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
         const int64_t pad = d.is_cpu ? (2048ll * MB) : (512ll * MB);
         total_usable += std::max<int64_t>(0, d.free_memory - d.margin - pad);
     }
-    const int64_t ne = std::max<int64_t>(1, inv.total_elements());
+    const int64_t ne = std::max<int64_t>(1, (opts.allow_mtp && inv.n_layer_nextn > 0) ? inv.total_elements() : inv.trunk_elements());
     const double est_bpw = std::clamp(8.0 * (double) total_usable / (double) ne, 1.5, 8.5);
 
     const quant_advisor_anchor * anchor = nullptr;
@@ -888,14 +913,71 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
     quant_advisor_solve_result best;
     double best_obj = std::numeric_limits<double>::infinity();
 
-    const std::vector<bool> mtp_choices = (opts.allow_mtp && inv.n_layer_nextn > 0)
-        ? std::vector<bool>{ false, true }
-        : std::vector<bool>{ false };
+    struct mtp_plan {
+        bool                             use_mtp    = false;
+        ggml_type                        mtp_type   = GGML_TYPE_COUNT;
+        uint32_t                         mtp_depth  = 0;
+        bool                             has_stats  = false;
+        quant_advisor_mtp_corpus_stats   stats;
+        double                           mtp_accept = 0.75;
+        double                           mtp_decay  = 0.85;
+    };
+
+    std::vector<mtp_plan> mtp_plans;
+    mtp_plans.push_back(mtp_plan{}); // always consider MTP disabled (use_mtp = false)
+
+    if (opts.allow_mtp && inv.n_layer_nextn > 0) {
+        const uint32_t max_d = std::max<uint32_t>(1u, opts.max_mtp_depth);
+        std::vector<const quant_advisor_mtp_entry *> matching_mtp;
+        for (const auto & m : sens.mtp_entries) {
+            if (!anchor || m.anchor_name == anchor->name || m.anchor_name.empty()) {
+                matching_mtp.push_back(&m);
+            }
+        }
+        if (matching_mtp.empty()) {
+            for (const auto & m : sens.mtp_entries) {
+                matching_mtp.push_back(&m);
+            }
+        }
+        if (!matching_mtp.empty()) {
+            for (const auto * m : matching_mtp) {
+                const auto wstats = m->weighted(opts.corpus_weights);
+                const uint32_t d_cap = !wstats.cum_by_depth.empty()
+                    ? std::min<uint32_t>(max_d, (uint32_t) wstats.cum_by_depth.size())
+                    : std::min<uint32_t>(max_d, 4u);
+                for (uint32_t d = 1; d <= d_cap; ++d) {
+                    mtp_plan p;
+                    p.use_mtp    = true;
+                    p.mtp_type   = m->mtp_type;
+                    p.mtp_depth  = d;
+                    p.has_stats  = !wstats.cum_by_depth.empty() || !wstats.accept_by_depth.empty();
+                    p.stats      = wstats;
+                    p.mtp_accept = m->mtp_accept;
+                    p.mtp_decay  = m->mtp_decay;
+                    mtp_plans.push_back(std::move(p));
+                }
+            }
+        } else {
+            // Fallback when sensitivity.json has no probed mtp_entries: sweep depths 1..min(max_d, 4)
+            const uint32_t d_cap = std::min<uint32_t>(max_d, 4u);
+            for (uint32_t d = 1; d <= d_cap; ++d) {
+                mtp_plan p;
+                p.use_mtp   = true;
+                p.mtp_type  = GGML_TYPE_COUNT;
+                p.mtp_depth = d;
+                mtp_plans.push_back(std::move(p));
+            }
+        }
+    }
 
     for (const auto & [tk, tv] : opts.kv_opts) {
         for (const uint32_t ub : opts.ubatch_opts) {
-            for (const bool use_mtp : mtp_choices) {
-                auto r = solve_single_key(inv, sens, hw, opts, tk, tv, ub, use_mtp, anchor);
+            for (const auto & mp : mtp_plans) {
+                auto r = solve_single_key(
+                    inv, sens, hw, opts, tk, tv, ub,
+                    mp.use_mtp, mp.mtp_type, mp.mtp_depth,
+                    mp.has_stats ? &mp.stats : nullptr,
+                    mp.mtp_accept, mp.mtp_decay, anchor);
                 if (!r.ok) {
                     if (best.error.empty()) {
                         best.error = r.error;
@@ -905,7 +987,7 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
                 const double q_score = r.recipe.predicted_metrics.mean_kld
                     + opts.p95_kld_penalty * r.slack_p95
                     + opts.top1_drop_penalty * r.slack_top1;
-                double obj = q_score;
+                double obj = q_score + 1e-9 * (r.recipe.predicted_request_us * 1e-6);
                 if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
                     obj = r.recipe.predicted_request_us * 1e-6 + 1e-3 * q_score;
                 } else if (opts.mode == QUANT_ADVISOR_MODE_WEIGHTED) {

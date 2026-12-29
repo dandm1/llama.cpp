@@ -24,8 +24,9 @@ struct quant_advisor_solve_options {
 
     uint32_t                      n_ctx       = 8192;
     uint32_t                      n_slots     = 1;
-    std::vector<uint32_t>         ubatch_opts = { 512 };
-    bool                          allow_mtp   = true;
+    std::vector<uint32_t>         ubatch_opts   = { 512 };
+    bool                          allow_mtp     = true;
+    uint32_t                      max_mtp_depth = 5;    // max speculative draft depth d=1..max_mtp_depth to evaluate
     std::vector<ggml_type>        ladder;     // empty = v1 default ladder
     std::vector<std::pair<ggml_type, ggml_type>> kv_opts = {
         { GGML_TYPE_F16,  GGML_TYPE_F16  },

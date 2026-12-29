@@ -285,6 +285,9 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--pack-chunks" && i + 1 < argc)   { opts.pack_chunks     = std::stoi(argv[++i]); }
         else if (a == "--no-op-offload")                 { opts.op_offload      = false; }
         else if (a == "--no-kv-probe")                 { opts.probe_kv         = false; }
+        else if (a == "--no-mtp-probe")                { opts.probe_mtp        = false; }
+        else if (a == "--mtp-max-depth" && i + 1 < argc) { opts.mtp_max_depth  = std::stoi(argv[++i]); }
+        else if (a == "--mtp-rollout-toks" && i + 1 < argc) { opts.mtp_rollout_toks = std::stoi(argv[++i]); }
         else if (a == "--mse-only")                    { opts.mse_only         = true; }
         else if (a == "--skip-mse")                    { opts.skip_mse         = true; }
         else if (a == "--parse-special")               { opts.parse_special    = true; }
@@ -315,8 +318,8 @@ int cmd_profile(int argc, char ** argv) {
         std::fprintf(stderr, "profile failed: %s\n", err.c_str());
         return 1;
     }
-    std::printf("Wrote %s (%zu anchors, %zu kv entries)\n",
-        opts.sensitivity_path.c_str(), sens.anchors.size(), sens.kv_entries.size());
+    std::printf("Wrote %s (%zu anchors, %zu kv entries, %zu mtp entries)\n",
+        opts.sensitivity_path.c_str(), sens.anchors.size(), sens.kv_entries.size(), sens.mtp_entries.size());
     return 0;
 }
 
@@ -357,6 +360,7 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--ladder" && i + 1 < argc)          { opts.ladder = quant_advisor_parse_ladder(argv[++i]); }
         else if (a == "--anchor" && i + 1 < argc)          { opts.anchor_name = argv[++i]; }
         else if (a == "--no-mtp")                          { opts.allow_mtp = false; }
+        else if (a == "--mtp-max-depth" && i + 1 < argc)   { opts.max_mtp_depth = (uint32_t) std::stoul(argv[++i]); }
         else if (a == "--gpus" && i + 1 < argc)            { opts.allowed_gpus = parse_csv_list(argv[++i]); }
         else if (a == "--reserve-ram-gib" && i + 1 < argc) { opts.reserve_ram_gib = std::stod(argv[++i]); }
         else if (a == "--reserve-vram-gib" && i + 1 < argc){ opts.reserve_vram_gib = std::stod(argv[++i]); }
@@ -382,6 +386,13 @@ int cmd_solve(int argc, char ** argv) {
         std::printf("-----------------------------------------------------------------------------------------------\n");
         for (size_t i = 0; i < pts.size(); ++i) {
             const auto & r = pts[i].recipe;
+            std::string mtp_str = "off";
+            if (r.use_mtp) {
+                mtp_str = "d" + std::to_string(r.mtp_draft_n);
+                if (!r.mtp_type.empty()) {
+                    mtp_str += "/" + r.mtp_type;
+                }
+            }
             std::printf(" %2zu  %9.2f  %5.2f  %9.2f  %9.1f  %10.5f  %9.5f  %8.2f%%  %-4s/%-4s %s\n",
                 i + 1,
                 (double) r.predicted_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -392,7 +403,7 @@ int cmd_solve(int argc, char ** argv) {
                 r.predicted_metrics.p95_kld,
                 r.predicted_metrics.top1_drop * 100.0,
                 ggml_type_name(r.kv_type_k), ggml_type_name(r.kv_type_v),
-                r.use_mtp ? "on" : "off");
+                mtp_str.c_str());
         }
         // Save midpoint / balanced knee recipe by default
         const auto & chosen = pts[pts.size() / 2].recipe;

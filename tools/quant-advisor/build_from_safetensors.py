@@ -461,6 +461,8 @@ def main() -> int:
     parser.add_argument("--spill-dir", type=Path, default=None, help="optional second directory for shards >= --spill-after (symlinked into out dir)")
     parser.add_argument("--spill-after", type=int, default=0, help="1-based shard index starting at which shards are stored in --spill-dir")
     parser.add_argument("--no-cuda", action="store_true", help="disable CUDA quantization accelerator (force CPU)")
+    parser.add_argument("--no-mtp", action="store_true", help="strip NextN/MTP draft layers from output GGUF")
+    parser.add_argument("--keep-mtp", action="store_true", help="retain NextN/MTP draft layers even if recipe.json has use_mtp=false")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -497,10 +499,13 @@ def main() -> int:
             logging.info("CUDA quantizer unavailable; using multi-threaded CPU ggml_quantize_chunk")
 
     tensor_types: dict[str, str] = {}
+    recipe_use_mtp: bool | None = None
     if args.recipe is not None:
         with open(args.recipe, "r", encoding="utf-8") as f:
             recipe = json.load(f)
         tensor_types = recipe.get("tensor_types", {})
+        if "use_mtp" in recipe:
+            recipe_use_mtp = bool(recipe["use_mtp"])
 
     imatrix_map = load_imatrix_gguf(args.imatrix) if (args.imatrix and not args.skeleton_only) else {}
 
@@ -508,6 +513,14 @@ def main() -> int:
         hparams = ModelBase.load_hparams(args.model_dir, is_mistral_format=False)
         arch = get_model_architecture(hparams, ModelType.TEXT)
         model_class = get_model_class(arch, mmproj=False)
+
+        want_no_mtp = args.no_mtp or (not args.skeleton_only and not args.keep_mtp and recipe_use_mtp is False)
+        if want_no_mtp and getattr(model_class, "supports_mtp_export", False):
+            logging.info(
+                "Stripping NextN/MTP draft layers from output GGUF (%s)",
+                "--no-mtp" if args.no_mtp else "recipe use_mtp=false; pass --keep-mtp to retain",
+            )
+            model_class.no_mtp = True
 
         model = model_class(
             dir_model=args.model_dir,

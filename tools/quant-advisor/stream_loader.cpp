@@ -580,6 +580,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     mparams.n_gpu_layers       = opts.n_gpu_layers;
     mparams.load_mode          = LLAMA_LOAD_MODE_NONE;
     mparams.no_alloc           = true;
+    mparams.load_mtp           = opts.load_mtp;
 
     model = llama_model_load_from_file(skel_path.c_str(), mparams);
     if (!model) {

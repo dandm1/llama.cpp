@@ -534,7 +534,8 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       int  pack_chunks,
                                       bool op_offload,
                                       int  n_quant_threads_in,
-                                      const std::string & work_model_type) {
+                                      const std::string & work_model_type,
+                                      bool load_mtp) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -568,6 +569,7 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers       = n_gpu_layers;
+    mparams.load_mtp           = load_mtp;
     if (!ot_entries.empty()) {
         mparams.tensor_buft_overrides = ot_entries.data();
     }
@@ -620,6 +622,7 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
             sopts.baseline_type         = work_model_type.empty() ? "auto" : work_model_type;
             sopts.n_gpu_layers          = n_gpu_layers;
             sopts.n_quant_threads       = n_quant_threads;
+            sopts.load_mtp              = load_mtp;
             sopts.tensor_buft_overrides = tensor_buft_overrides;
             sopts.source_opts           = source_opts;
             sopts.imatrix               = has_imatrix ? &imatrix : nullptr;
@@ -1137,13 +1140,15 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     }
 
     // Tier-1: Real multi-corpus KLD probing via in-memory hot-swap around the loaded anchor model
+    const bool want_load_mtp = opts.probe_mtp && inv.n_layer_nextn > 0;
     quant_advisor_eval_session sess;
     if (!sess.init(opts.work_model_path, opts.source_gguf_path, opts.ref_model_path,
                    opts.imatrix_sources, opts.corpora, opts.n_ctx, opts.n_batch,
                    opts.n_gpu_layers, opts.n_threads, err, opts.source_opts,
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
                    opts.tensor_buft_overrides, /*skip_determinism_check=*/false,
-                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads, opts.work_model_type)) {
+                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads, opts.work_model_type,
+                   want_load_mtp)) {
         return false;
     }
 
@@ -1243,7 +1248,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
             // Auto-collapse: if every movable group is ALREADY at window_bg_type (e.g. Q8_0/BF16 on 8xH200), skip windowing!
             bool any_below_bg = false;
             for (const auto & g : inv.groups) {
-                if (g.pinned) { continue; }
+                if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) { continue; }
                 const auto it_bt = anchor->base_group_types.find(g.id);
                 const ggml_type cur_t = it_bt != anchor->base_group_types.end() ? quant_advisor_parse_type(it_bt->second) : GGML_TYPE_Q4_K;
                 if (cur_t != window_bg_type) {
@@ -1261,10 +1266,10 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     }
 
     size_t window_budget = 0;
-    // Count total pending probes for live ETA reporting
+    // Count total pending trunk probes for live ETA reporting (MTP layers are probed via acceptance below)
     size_t total_pending_probes = 0;
     for (const auto & g : inv.groups) {
-        if (g.pinned) { continue; }
+        if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) { continue; }
         for (const ggml_type q : ladder) {
             if (const auto * ex = anchor->find(g.id, q); !ex || !ex->kld_probed) {
                 ++total_pending_probes;
@@ -1509,7 +1514,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         sess.reset_incremental_swaps(reset_err);
     } else {
         for (const auto & g : inv.groups) {
-            if (g.pinned) {
+            if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) {
                 continue;
             }
             bool any_pending = false;
@@ -1625,6 +1630,509 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         sess.rebuild_context(GGML_TYPE_F16, GGML_TYPE_F16, err);
     }
 
+    // Optional multi-depth, per-domain, per-quant MTP acceptance sweep (runs only the 1-layer draft head)
+    if (opts.probe_mtp && inv.n_layer_nextn > 0 && llama_model_n_layer_nextn(sess.model) > 0 && !sess.ref_corpora.empty()) {
+        const int32_t n_mtp_layers = llama_model_n_layer_nextn(sess.model);
+        const int32_t n_embd_nextn = llama_model_n_embd_nextn(sess.model);
+        const int32_t n_vocab      = llama_vocab_n_tokens(llama_model_get_vocab(sess.model));
+        const int32_t max_depth    = std::clamp(opts.mtp_max_depth, 1, 8);
+        const int32_t rollout_toks = std::clamp(opts.mtp_rollout_toks, 8, 64);
+
+        // Collect all quantizable MTP tensors and determine MTP quant ladder
+        std::vector<std::string> mtp_tensors;
+        ggml_type native_mtp_type = GGML_TYPE_COUNT;
+        for (const auto & td : inv.tensors) {
+            if (td.layer >= (int32_t) inv.n_layer && td.quantizable) {
+                const auto copies = llama_quant_get_tensors(sess.model, td.name.c_str());
+                if (!copies.empty()) {
+                    mtp_tensors.push_back(td.name);
+                    if (native_mtp_type == GGML_TYPE_COUNT) {
+                        native_mtp_type = copies.front()->type;
+                    }
+                }
+            }
+        }
+
+        if (!mtp_tensors.empty() && n_embd_nextn > 0) {
+            // Select a concise, informative MTP quant ladder (subset of ladder + native type)
+            std::vector<ggml_type> mtp_ladder;
+            auto add_mtp_q = [&](ggml_type qt) {
+                if (qt != GGML_TYPE_COUNT && std::find(mtp_ladder.begin(), mtp_ladder.end(), qt) == mtp_ladder.end()) {
+                    mtp_ladder.push_back(qt);
+                }
+            };
+            const std::vector<ggml_type> preferred_mtp = {
+                GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K,
+                GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K,
+            };
+            for (const ggml_type pq : preferred_mtp) {
+                if (std::find(ladder.begin(), ladder.end(), pq) != ladder.end()) {
+                    add_mtp_q(pq);
+                }
+            }
+            add_mtp_q(native_mtp_type);
+            if (mtp_ladder.empty()) {
+                mtp_ladder = ladder;
+            }
+
+            // Check if any MTP quant is pending (resumable across interrupted runs)
+            bool any_mtp_pending = false;
+            for (const ggml_type mq : mtp_ladder) {
+                bool found = false;
+                for (const auto & ex : out.mtp_entries) {
+                    if (ex.anchor_name == anchor->name && ex.mtp_type == mq && !ex.overall.accept_by_depth.empty()) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    any_mtp_pending = true;
+                    break;
+                }
+            }
+
+            if (any_mtp_pending) {
+                const auto t_mtp0 = std::chrono::steady_clock::now();
+                struct mtp_traj {
+                    std::string              corpus_label;
+                    std::vector<llama_token> prompt_toks;
+                    std::vector<float>       prompt_h;    // [P * n_embd_nextn]
+                    std::vector<llama_token> gen_toks;    // [T + D + 1] target greedy tokens
+                    std::vector<float>       gen_h;       // [(T + D) * n_embd_nextn]
+                };
+
+                auto argmax_tok = [&](const float * logits) -> llama_token {
+                    int32_t best = 0;
+                    float best_v = logits[0];
+                    for (int32_t v = 1; v < n_vocab; ++v) {
+                        if (logits[v] > best_v) {
+                            best_v = logits[v];
+                            best   = v;
+                        }
+                    }
+                    return (llama_token) best;
+                };
+
+                // 1. Capture exact target greedy trajectories + h_nextn once across all domains
+                std::vector<mtp_traj> trajs;
+                const int32_t max_prompts_per_corpus = 2;
+                int32_t prompt_len = 256;
+                for (const auto & rc : sess.ref_corpora) {
+                    prompt_len = std::min(prompt_len, std::max(32, rc.n_ctx / 2));
+                }
+                const int32_t total_steps = rollout_toks + max_depth;
+                const int32_t max_seq_len = prompt_len + total_steps + 2;
+
+                // Ensure target context can hold (prompt_len + total_steps) per sequence
+                for (const auto & rc : sess.ref_corpora) {
+                    const int32_t np = std::min(rc.n_chunks, max_prompts_per_corpus);
+                    for (int32_t c = 0; c < np; ++c) {
+                        mtp_traj tr;
+                        tr.corpus_label = rc.label;
+                        const size_t off = (size_t) c * (size_t) rc.n_ctx;
+                        tr.prompt_toks.assign(rc.tokens.begin() + off, rc.tokens.begin() + off + prompt_len);
+                        tr.prompt_h.resize((size_t) prompt_len * (size_t) n_embd_nextn);
+                        tr.gen_toks.resize((size_t) total_steps + 1);
+                        tr.gen_h.resize((size_t) total_steps * (size_t) n_embd_nextn);
+                        trajs.push_back(std::move(tr));
+                    }
+                }
+
+                // Batch capture up to active_pack trajectories at once
+                const int32_t cap_pack = std::max(1, std::min<int32_t>(sess.active_pack, (int32_t) trajs.size()));
+                const uint32_t need_ctx = (uint32_t) (max_seq_len * cap_pack);
+                if (llama_n_ctx(sess.ctx) < need_ctx) {
+                    sess.cparams.n_ctx     = need_ctx;
+                    sess.cparams.n_batch   = std::max(sess.cparams.n_batch, (uint32_t) (prompt_len * cap_pack));
+                    sess.cparams.n_ubatch  = std::min(sess.cparams.n_batch, 4096u);
+                    sess.cparams.n_seq_max = std::max(sess.cparams.n_seq_max, (uint32_t) cap_pack);
+                    std::string rerr;
+                    sess.rebuild_context(GGML_TYPE_F16, GGML_TYPE_F16, rerr);
+                }
+
+                llama_set_embeddings_nextn(sess.ctx, true, /*masked*/ false);
+                bool traj_ok = true;
+                for (size_t t0 = 0; t0 < trajs.size() && traj_ok; t0 += (size_t) cap_pack) {
+                    const int32_t bs = (int32_t) std::min<size_t>((size_t) cap_pack, trajs.size() - t0);
+                    llama_memory_clear(llama_get_memory(sess.ctx), true);
+
+                    // Prefill all `bs` prompts in one batched decode
+                    llama_batch pbatch = llama_batch_init(bs * prompt_len, 0, 1);
+                    pbatch.n_tokens = 0;
+                    for (int32_t b = 0; b < bs; ++b) {
+                        const auto & tr = trajs[t0 + b];
+                        for (int32_t p = 0; p < prompt_len; ++p) {
+                            const int32_t idx = pbatch.n_tokens++;
+                            pbatch.token[idx]     = tr.prompt_toks[p];
+                            pbatch.pos[idx]       = p;
+                            pbatch.n_seq_id[idx]  = 1;
+                            pbatch.seq_id[idx][0] = b;
+                            pbatch.logits[idx]    = (p == prompt_len - 1) ? 1 : 0;
+                        }
+                    }
+                    if (llama_decode(sess.ctx, pbatch) != 0) {
+                        traj_ok = false;
+                        llama_batch_free(pbatch);
+                        break;
+                    }
+                    for (int32_t b = 0; b < bs; ++b) {
+                        auto & tr = trajs[t0 + b];
+                        const int32_t base_idx = b * prompt_len;
+                        for (int32_t p = 0; p < prompt_len; ++p) {
+                            const float * hr = llama_get_embeddings_nextn_ith(sess.ctx, base_idx + p);
+                            if (!hr) { traj_ok = false; break; }
+                            std::memcpy(tr.prompt_h.data() + (size_t) p * (size_t) n_embd_nextn, hr, (size_t) n_embd_nextn * sizeof(float));
+                        }
+                        const float * lg = llama_get_logits_ith(sess.ctx, base_idx + prompt_len - 1);
+                        if (!lg) { traj_ok = false; break; }
+                        tr.gen_toks[0] = argmax_tok(lg);
+                    }
+                    llama_batch_free(pbatch);
+
+                    // Roll out `total_steps` greedy target tokens batched across `bs` sequences
+                    llama_batch gbatch = llama_batch_init(bs, 0, 1);
+                    for (int32_t s = 0; s < total_steps && traj_ok; ++s) {
+                        gbatch.n_tokens = bs;
+                        for (int32_t b = 0; b < bs; ++b) {
+                            gbatch.token[b]     = trajs[t0 + b].gen_toks[s];
+                            gbatch.pos[b]       = prompt_len + s;
+                            gbatch.n_seq_id[b]  = 1;
+                            gbatch.seq_id[b][0] = b;
+                            gbatch.logits[b]    = 1;
+                        }
+                        if (llama_decode(sess.ctx, gbatch) != 0) {
+                            traj_ok = false;
+                            break;
+                        }
+                        for (int32_t b = 0; b < bs; ++b) {
+                            const float * hr = llama_get_embeddings_nextn_ith(sess.ctx, b);
+                            const float * lg = llama_get_logits_ith(sess.ctx, b);
+                            if (!hr || !lg) { traj_ok = false; break; }
+                            std::memcpy(trajs[t0 + b].gen_h.data() + (size_t) s * (size_t) n_embd_nextn, hr, (size_t) n_embd_nextn * sizeof(float));
+                            trajs[t0 + b].gen_toks[s + 1] = argmax_tok(lg);
+                        }
+                    }
+                    llama_batch_free(gbatch);
+                }
+                llama_set_embeddings_nextn(sess.ctx, false, false);
+
+                if (traj_ok && !trajs.empty()) {
+                    const double t_traj_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mtp0).count();
+                    LOG_INF("%s: captured %zu target MTP trajectories (%d prompts x %d rollout steps, max_depth=%d) in %.1fs\n",
+                        __func__, trajs.size(), (int) trajs.size(), rollout_toks, max_depth, t_traj_s);
+
+                    // Cache raw native source tensors for MTP layers so quant swaps are instant
+                    {
+                        std::string cache_err;
+                        const size_t spare = spare_host_ram_bytes();
+                        if (spare > 8ull * 1024 * 1024 * 1024) {
+                            sess.source.cache_native_tensors(mtp_tensors, spare - 8ull * 1024 * 1024 * 1024, cache_err);
+                        }
+                    }
+
+                    const std::vector<float> zero_h((size_t) n_embd_nextn, 0.0f);
+
+                    for (const ggml_type mq : mtp_ladder) {
+                        bool already_done = false;
+                        for (const auto & ex : out.mtp_entries) {
+                            if (ex.anchor_name == anchor->name && ex.mtp_type == mq && !ex.overall.accept_by_depth.empty()) {
+                                already_done = true;
+                                break;
+                            }
+                        }
+                        if (already_done) {
+                            continue;
+                        }
+
+                        const auto t_mq0 = std::chrono::steady_clock::now();
+                        std::map<std::string, ggml_type> mtp_ov;
+                        if (mq != native_mtp_type || sess.source.has_lora) {
+                            for (const auto & tname : mtp_tensors) {
+                                mtp_ov[tname] = mq;
+                            }
+                        }
+                        size_t n_sw = 0;
+                        bool need_rebuild = false;
+                        std::string sw_err;
+                        if (!mtp_ov.empty()) {
+                            if (!sess.active_guard.apply_delta(
+                                    sess.model, sess.source, sess.has_imatrix ? &sess.imatrix : nullptr,
+                                    mtp_ov, need_rebuild, n_sw, sw_err, sess.n_quant_threads)) {
+                                LOG_WRN("%s: skipping MTP quant %s (swap failed: %s)\n", __func__, ggml_type_name(mq), sw_err.c_str());
+                                continue;
+                            }
+                        } else {
+                            sess.active_guard.restore(sw_err);
+                        }
+
+                        // Create 1-layer LLAMA_CONTEXT_TYPE_MTP draft context
+                        const int32_t d_pack = std::max(1, std::min<int32_t>(cap_pack, (int32_t) trajs.size()));
+                        llama_context_params dparams = llama_context_default_params();
+                        dparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+                        dparams.n_ctx           = (uint32_t) ((max_seq_len + 8) * d_pack);
+                        dparams.n_batch         = (uint32_t) ((max_seq_len + 8) * d_pack);
+                        dparams.n_ubatch        = std::min(dparams.n_batch, 4096u);
+                        dparams.n_seq_max       = (uint32_t) d_pack;
+                        dparams.n_threads       = sess.n_threads;
+                        dparams.n_threads_batch = sess.n_threads;
+                        dparams.op_offload      = sess.cparams.op_offload;
+                        dparams.ctx_other       = sess.ctx;
+
+                        llama_context * ctx_dft = llama_init_from_model(sess.model, dparams);
+                        if (!ctx_dft) {
+                            LOG_WRN("%s: failed to initialize LLAMA_CONTEXT_TYPE_MTP for %s; skipping MTP probe\n",
+                                __func__, ggml_type_name(mq));
+                            break;
+                        }
+                        const bool is_mem_shared = (llama_get_ctx_other(ctx_dft) == sess.ctx);
+                        if (is_mem_shared) {
+                            LOG_WRN("%s: shared-KV MTP architecture detected; skipping standalone cached-trajectory MTP probe\n", __func__);
+                            llama_free(ctx_dft);
+                            break;
+                        }
+                        const bool chain_heads = (n_mtp_layers > 1);
+                        const int32_t eff_depth = chain_heads ? std::min(max_depth, n_mtp_layers) : max_depth;
+                        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+
+                        struct mtp_accum {
+                            std::vector<uint64_t> cum_hits;
+                            uint64_t              n_pos = 0;
+                        };
+                        mtp_accum tot_acc;
+                        tot_acc.cum_hits.assign((size_t) eff_depth, 0);
+                        std::map<std::string, mtp_accum> by_corp_acc;
+
+                        common_batch dbatch(ctx_dft);
+                        bool dft_ok = true;
+
+                        for (size_t t0 = 0; t0 < trajs.size() && dft_ok; t0 += (size_t) d_pack) {
+                            const int32_t bs = (int32_t) std::min<size_t>((size_t) d_pack, trajs.size() - t0);
+                            auto * mem_dft = llama_get_memory(ctx_dft);
+                            llama_memory_clear(mem_dft, true);
+
+                            // Prefill ctx_dft KV with prompt tokens [0..prompt_len-1] paired with shifted h_nextn
+                            dbatch.clear();
+                            for (int32_t b = 0; b < bs; ++b) {
+                                const auto & tr = trajs[t0 + b];
+                                for (int32_t p = 0; p < prompt_len; ++p) {
+                                    const int32_t idx = dbatch.add(tr.prompt_toks[p], p, b, false);
+                                    const float * h_row = (p == 0) ? zero_h.data() : (tr.prompt_h.data() + (size_t) (p - 1) * (size_t) n_embd_nextn);
+                                    dbatch.set_embd_state(idx, { h_row, 1, (size_t) n_embd_nextn });
+                                }
+                            }
+                            for (int32_t head = 0; head < (chain_heads ? n_mtp_layers : 1) && dft_ok; ++head) {
+                                if (chain_heads) {
+                                    llama_memory_clear(mem_dft, true);
+                                    llama_set_nextn_layer_offset(ctx_dft, head);
+                                }
+                                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, dbatch.get()) != 0) {
+                                    dft_ok = false;
+                                }
+                            }
+                            if (chain_heads) {
+                                llama_set_nextn_layer_offset(ctx_dft, 0);
+                            }
+
+                            // Roll out eff_depth speculative steps from every target position s = 0..rollout_toks-1
+                            std::vector<std::vector<float>> chain_h_buf(bs);
+                            std::vector<std::vector<llama_token>> chain_tok_buf(bs);
+                            std::vector<float> cur_h((size_t) bs * (size_t) n_embd_nextn);
+                            std::vector<llama_token> cur_tok(bs);
+                            std::vector<int32_t> out_idx(bs, -1);
+
+                            for (int32_t s = 0; s < rollout_toks && dft_ok; ++s) {
+                                const int32_t pos0 = prompt_len + s;
+                                std::vector<bool> still_match(bs, true);
+
+                                for (int32_t b = 0; b < bs; ++b) {
+                                    const auto & tr = trajs[t0 + b];
+                                    const float * h0 = (s == 0)
+                                        ? (tr.prompt_h.data() + (size_t) (prompt_len - 1) * (size_t) n_embd_nextn)
+                                        : (tr.gen_h.data()    + (size_t) (s - 1) * (size_t) n_embd_nextn);
+                                    std::memcpy(cur_h.data() + (size_t) b * (size_t) n_embd_nextn, h0, (size_t) n_embd_nextn * sizeof(float));
+                                    cur_tok[b] = tr.gen_toks[s];
+                                    if (chain_heads) {
+                                        chain_h_buf[b].assign(h0, h0 + n_embd_nextn);
+                                        chain_tok_buf[b].assign(1, cur_tok[b]);
+                                    }
+                                }
+
+                                for (int32_t d = 0; d < eff_depth && dft_ok; ++d) {
+                                    dbatch.clear();
+                                    if (chain_heads) {
+                                        for (int32_t b = 0; b < bs; ++b) {
+                                            llama_memory_seq_rm(mem_dft, b, pos0, -1);
+                                        }
+                                        llama_set_nextn_layer_offset(ctx_dft, d);
+                                        for (int32_t b = 0; b < bs; ++b) {
+                                            const int32_t n_rows = (int32_t) chain_tok_buf[b].size();
+                                            for (int32_t r = 0; r < n_rows; ++r) {
+                                                const int32_t idx = dbatch.add(chain_tok_buf[b][r], pos0 + r, b, r == n_rows - 1);
+                                                dbatch.set_embd_state(idx, { chain_h_buf[b].data() + (size_t) r * (size_t) n_embd_nextn, 1, (size_t) n_embd_nextn });
+                                                out_idx[b] = idx;
+                                            }
+                                        }
+                                    } else {
+                                        for (int32_t b = 0; b < bs; ++b) {
+                                            const int32_t idx = dbatch.add(cur_tok[b], pos0 + d, b, true);
+                                            dbatch.set_embd_state(idx, { cur_h.data() + (size_t) b * (size_t) n_embd_nextn, 1, (size_t) n_embd_nextn });
+                                            out_idx[b] = idx;
+                                        }
+                                    }
+
+                                    if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, dbatch.get()) != 0) {
+                                        dft_ok = false;
+                                        break;
+                                    }
+
+                                    for (int32_t b = 0; b < bs; ++b) {
+                                        const auto & tr = trajs[t0 + b];
+                                        const float * lg = llama_get_logits_ith(ctx_dft, out_idx[b]);
+                                        const float * hr = llama_get_embeddings_nextn_ith(ctx_dft, out_idx[b]);
+                                        if (!lg || !hr) { dft_ok = false; break; }
+                                        const llama_token pred = argmax_tok(lg);
+                                        if (still_match[b] && pred == tr.gen_toks[s + 1 + d]) {
+                                            tot_acc.cum_hits[d]++;
+                                            auto & ca = by_corp_acc[tr.corpus_label];
+                                            if (ca.cum_hits.empty()) { ca.cum_hits.assign((size_t) eff_depth, 0); }
+                                            ca.cum_hits[d]++;
+                                        } else {
+                                            still_match[b] = false;
+                                        }
+                                        cur_tok[b] = pred;
+                                        std::memcpy(cur_h.data() + (size_t) b * (size_t) n_embd_nextn, hr, (size_t) n_embd_nextn * sizeof(float));
+                                        if (chain_heads) {
+                                            chain_tok_buf[b].push_back(pred);
+                                            chain_h_buf[b].insert(chain_h_buf[b].end(), hr, hr + n_embd_nextn);
+                                        }
+                                    }
+                                }
+
+                                for (int32_t b = 0; b < bs; ++b) {
+                                    tot_acc.n_pos++;
+                                    auto & ca = by_corp_acc[trajs[t0 + b].corpus_label];
+                                    if (ca.cum_hits.empty()) { ca.cum_hits.assign((size_t) eff_depth, 0); }
+                                    ca.n_pos++;
+                                }
+
+                                // Trim speculative draft KV entries [pos0+1, -1) while keeping true pos0 KV intact!
+                                if (chain_heads) {
+                                    llama_set_nextn_layer_offset(ctx_dft, 0);
+                                    for (int32_t b = 0; b < bs; ++b) {
+                                        llama_memory_seq_rm(mem_dft, b, pos0, -1);
+                                    }
+                                    // Re-insert true step s across all heads
+                                    dbatch.clear();
+                                    for (int32_t b = 0; b < bs; ++b) {
+                                        const auto & tr = trajs[t0 + b];
+                                        const float * h0 = (s == 0)
+                                            ? (tr.prompt_h.data() + (size_t) (prompt_len - 1) * (size_t) n_embd_nextn)
+                                            : (tr.gen_h.data()    + (size_t) (s - 1) * (size_t) n_embd_nextn);
+                                        const int32_t idx = dbatch.add(tr.gen_toks[s], pos0, b, false);
+                                        dbatch.set_embd_state(idx, { h0, 1, (size_t) n_embd_nextn });
+                                    }
+                                    for (int32_t head = 0; head < n_mtp_layers && dft_ok; ++head) {
+                                        llama_set_nextn_layer_offset(ctx_dft, head);
+                                        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, dbatch.get()) != 0) {
+                                            dft_ok = false;
+                                        }
+                                    }
+                                    llama_set_nextn_layer_offset(ctx_dft, 0);
+                                } else {
+                                    for (int32_t b = 0; b < bs; ++b) {
+                                        if (!llama_memory_seq_rm(mem_dft, b, pos0 + 1, -1)) {
+                                            dft_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        llama_free(ctx_dft);
+
+                        if (dft_ok && tot_acc.n_pos > 0) {
+                            auto finalize_acc = [&](const mtp_accum & a) {
+                                quant_advisor_mtp_corpus_stats st;
+                                st.n_positions = (uint32_t) a.n_pos;
+                                double prev_c = 1.0;
+                                for (int32_t d = 0; d < eff_depth; ++d) {
+                                    const double c = (double) a.cum_hits[d] / (double) a.n_pos;
+                                    const double cond = prev_c > 1e-9 ? std::clamp(c / prev_c, 0.0, 1.0) : 0.0;
+                                    st.cum_by_depth.push_back(c);
+                                    st.accept_by_depth.push_back(cond);
+                                    prev_c = c;
+                                }
+                                return st;
+                            };
+
+                            quant_advisor_mtp_entry me;
+                            me.anchor_name = anchor->name;
+                            me.mtp_type    = mq;
+                            me.overall     = finalize_acc(tot_acc);
+                            for (const auto & [clab, ca] : by_corp_acc) {
+                                if (ca.n_pos > 0) {
+                                    me.by_corpus[clab] = finalize_acc(ca);
+                                }
+                            }
+                            me.mtp_accept = !me.overall.accept_by_depth.empty() ? me.overall.accept_by_depth[0] : 0.75;
+                            // Fit geometric summary decay from accept_by_depth[1..] relative to depth 1
+                            if (me.overall.accept_by_depth.size() >= 2 && me.mtp_accept > 1e-6) {
+                                double rsum = 0.0;
+                                int rcnt = 0;
+                                for (size_t d = 1; d < me.overall.accept_by_depth.size(); ++d) {
+                                    if (me.overall.accept_by_depth[d - 1] > 1e-6) {
+                                        rsum += std::clamp(me.overall.accept_by_depth[d] / me.overall.accept_by_depth[d - 1], 0.0, 1.0);
+                                        ++rcnt;
+                                    }
+                                }
+                                me.mtp_decay = rcnt > 0 ? (rsum / (double) rcnt) : 0.85;
+                            }
+
+                            // Upsert into out.mtp_entries
+                            bool replaced = false;
+                            for (auto & ex : out.mtp_entries) {
+                                if (ex.anchor_name == me.anchor_name && ex.mtp_type == me.mtp_type) {
+                                    ex = me;
+                                    replaced = true;
+                                    break;
+                                }
+                            }
+                            if (!replaced) {
+                                out.mtp_entries.push_back(me);
+                            }
+
+                            const double mq_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mq0).count();
+                            std::ostringstream ds;
+                            for (size_t d = 0; d < me.overall.cum_by_depth.size(); ++d) {
+                                if (d > 0) { ds << " "; }
+                                char b[48];
+                                std::snprintf(b, sizeof(b), "d%zu=%.0f%%(%.0f%%)",
+                                    d + 1, me.overall.accept_by_depth[d] * 100.0, me.overall.cum_by_depth[d] * 100.0);
+                                ds << b;
+                            }
+                            LOG_INF("%s: [MTP %-6s] %s | E[tok/step]@d3=%.2f @d%d=%.2f (%.1fs)\n",
+                                __func__, ggml_type_name(mq), ds.str().c_str(),
+                                me.overall.tokens_per_step(std::min<uint32_t>(3u, (uint32_t) eff_depth)),
+                                eff_depth, me.overall.tokens_per_step((uint32_t) eff_depth), mq_sec);
+
+                            if (!opts.sensitivity_path.empty()) {
+                                std::string save_err;
+                                out.save(opts.sensitivity_path, save_err);
+                            }
+                        }
+                    }
+
+                    std::string rerr;
+                    sess.reset_incremental_swaps(rerr);
+                    sess.source.clear_native_cache();
+                } else {
+                    LOG_WRN("%s: target trajectory capture for MTP probe failed; skipping MTP sweep\n", __func__);
+                }
+            }
+        }
+    }
+
     if (!opts.sensitivity_path.empty()) {
         if (!out.save(opts.sensitivity_path, err)) {
             return false;
@@ -1699,7 +2207,7 @@ std::vector<std::vector<size_t>> quant_advisor_partition_windows(
     std::map<std::pair<int32_t, int32_t>, atomic_span> by_span;
     for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
         const auto & g = inv.groups[gi];
-        if (g.pinned) {
+        if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) {
             continue;
         }
         auto & sp = by_span[{ g.layer_begin, g.layer_end }];

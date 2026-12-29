@@ -42,6 +42,7 @@ struct quant_advisor_stream_options {
     int                          n_quant_threads = 0;
     double                       ram_reserve_gib = 16.0; // host RAM reserved for OS + buffers
     double                       vram_reserve_gib = 4.0; // per-GPU reserve for compute/KV buffers
+    bool                         load_mtp         = false; // true to load NextN/MTP draft layers into memory
     std::vector<std::string>     tensor_buft_overrides;
     quant_advisor_source_options source_opts;
     const quant_advisor_blended_imatrix * imatrix = nullptr; // optional (used when building quantized working anchor)
