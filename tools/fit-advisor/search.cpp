@@ -166,10 +166,15 @@ struct searcher {
         return inv.tensors[i].nbytes >= (size_t) UNIT;
     }
 
-    // movable groups across all layers: expert stacks of a layer move together, every other large measured tensor is its own group
-    std::vector<group> build_groups(const fit_advisor_workload & wl) const {
+    // movable groups across all layers: expert stacks of a layer move together; by default dense attention
+    // and dense/shared FFN tensors of a layer also group cleanly per functional block (avoiding splintered
+    // intra-block PCIe hops while keeping full per-layer flexibility). fine_tensor_placement splits every >=1 MiB tensor.
+    std::vector<group> build_groups(const fit_advisor_workload & wl, bool include_fine = false) const {
         std::map<uint32_t, group> exps_by_layer;
+        std::map<uint32_t, group> attn_by_layer;
+        std::map<uint32_t, group> ffn_by_layer;
         std::vector<group> ret;
+        const bool split_individual = include_fine || opts.fine_tensor_placement;
         for (size_t i = 0; i < inv.tensors.size(); i++) {
             const auto & t = inv.tensors[i];
             if (!tensor_counts(i, wl) || t.layer < 0 || !tensor_used(i) || !tensor_large(i)) {
@@ -189,9 +194,27 @@ struct searcher {
                 g.bytes += t.nbytes;
                 g.max_tensor_bytes = std::max(g.max_tensor_bytes, t.nbytes);
                 g.layer = il;
+            } else if (!split_individual && t.kind == FIT_ADVISOR_TENSOR_ATTN) {
+                auto & g = attn_by_layer[il];
+                g.idx.push_back(i);
+                g.bytes += t.nbytes;
+                g.max_tensor_bytes = std::max(g.max_tensor_bytes, t.nbytes);
+                g.layer = il;
+            } else if (!split_individual && t.kind == FIT_ADVISOR_TENSOR_FFN) {
+                auto & g = ffn_by_layer[il];
+                g.idx.push_back(i);
+                g.bytes += t.nbytes;
+                g.max_tensor_bytes = std::max(g.max_tensor_bytes, t.nbytes);
+                g.layer = il;
             } else {
                 ret.push_back({ { i }, t.nbytes, t.nbytes, il });
             }
+        }
+        for (auto & [il, g] : attn_by_layer) {
+            ret.push_back(g);
+        }
+        for (auto & [il, g] : ffn_by_layer) {
+            ret.push_back(g);
         }
         for (auto & [il, g] : exps_by_layer) {
             ret.push_back(g);
@@ -299,6 +322,8 @@ static void finish_result(fit_advisor_search_result & best, const fit_advisor_al
     }
     best.name     = alloc_name(best.alloc, n_layer_all);
     best.cand     = best.alloc.to_candidate(inv, device_bufts, best.name);
+    best.cand.host_model_bytes = best.proj.host.model;
+    best.cand.host_ram_bytes   = best.proj.host.total;
     best.n_probes = n_probes;
     best.n_solves = n_solves;
 }
@@ -890,12 +915,15 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         }
     };
 
-    // probe through the real loader; if a card exceeds its margin, lower that card's budget by the shortfall and re-solve
+    // probe through the real loader; if a card exceeds its margin, lower that card's budget by the shortfall and re-solve;
+    // if all cards fit with significant unmodelled surplus (>= 512 MiB), try one upward-tightened solve to pack more onto VRAM
     auto verify = [&](solved_key key) -> solved_key {
         const overhead_model & m = model_for(key.ub, key.draft);
         std::vector<int64_t> budget = budget_of(m);
         polish(key, budget);
-        for (int round = 0; round < 4; round++) {
+        solved_key best_verified;
+        bool surplus_tried = false;
+        for (int round = 0; round < 5; round++) {
             const fit_advisor_projection & pj = S.probe_alloc(key.alloc, alloc_name(key.alloc, n_layer_all));
             if (!pj.ok) {
                 LOG_WRN("%s: the chosen allocation could not be probed\n", __func__);
@@ -919,6 +947,38 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                 key.cost     = fit_advisor_cost_estimate(inv, key.alloc, pj, gp, cost_devs, pairs, key.wl);
                 key.score    = S.ranked(key.alloc, key.cost, key.wl);
                 key.verified = key.cost.ok;
+                if (key.verified && (!best_verified.ok || key.score < best_verified.score)) {
+                    best_verified = key;
+                }
+                if (!surplus_tried) {
+                    bool any_surplus = false;
+                    std::vector<int64_t> expanded = budget;
+                    for (size_t d = 0; d < nd && d < pj.devices.size(); d++) {
+                        const int64_t real_headroom = pj.devices[d].projected_free() - pj.devices[d].margin;
+                        const int64_t mod_headroom  = mod_pj.devices[d].projected_free() - mod_pj.devices[d].margin;
+                        const int64_t unmodelled_surplus = real_headroom - mod_headroom;
+                        if (unmodelled_surplus >= (int64_t) (512 * UNIT) && real_headroom >= (int64_t) (1024 * UNIT)) {
+                            const int64_t max_b = m.free[d] - m.margin[d] - (int64_t) (64 * UNIT);
+                            const int64_t next_b = std::min(max_b, budget[d] + unmodelled_surplus - (int64_t) (64 * UNIT));
+                            if (next_b > budget[d] + (int64_t) (256 * UNIT)) {
+                                expanded[d] = next_b;
+                                any_surplus = true;
+                                LOG_INF("%s: %s has %.0f MiB unmodelled surplus on probe, trying tighter packing\n",
+                                    __func__, pj.devices[d].name.c_str(), unmodelled_surplus / (1024.0 * 1024));
+                            }
+                        }
+                    }
+                    surplus_tried = true;
+                    if (any_surplus) {
+                        budget = expanded;
+                        solved_key r = eval_key(key.ub, key.slots, key.draft, &budget);
+                        if (r.ok) {
+                            polish(r, budget);
+                            key = r;
+                            continue;
+                        }
+                    }
+                }
                 break;
             }
             solved_key r = eval_key(key.ub, key.slots, key.draft, &budget);
@@ -929,7 +989,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             polish(r, budget);
             key = r;
         }
-        return key;
+        return best_verified.ok ? best_verified : key;
     };
 
     std::stable_sort(pool.begin(), pool.end(), [](const solved_key & a, const solved_key & b) { return a.score < b.score; });

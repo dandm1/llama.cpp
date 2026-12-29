@@ -35,6 +35,9 @@ struct fit_advisor_candidate {
     // a separate draft model (-md): its device (-devd, a buffer type name; "CPU" = -ngld 0) and its -otd overrides
     std::string draft_device;
     std::vector<fit_advisor_override> draft_overrides;
+    // optional host memory context so emit can pick --load-mode mmap when CPU weights fill >75% of physical RAM
+    size_t  host_model_bytes = 0;
+    int64_t host_ram_bytes   = 0;
 
     // the value of an equivalent --op-offload-min-batch argument, empty when everything is at the default
     std::string op_offload_str() const;

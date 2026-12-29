@@ -22,6 +22,9 @@ struct fit_advisor_search_options {
     // tie-break towards contiguous, whole-layer layouts: each -old range and away tensor group adds this fraction of request time
     double layout_bias = 5e-4;
     uint32_t n_finalists = 3;    // keys (ubatch, slots, drafting) that go through polish and the real probe
+    // On MoE models, keep small per-layer dense tensors attached to their layer home in the MILP by default
+    // (10x fewer binary vars -> faster optimal HiGHS solves); set true to allow moving every >=1 MiB tensor in MILP.
+    bool fine_tensor_placement = false;
 };
 
 struct fit_advisor_search_result {

@@ -97,7 +97,12 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
             cpu_weights = cpu_weights || o.buft == "CPU";
         }
         if (cpu_weights || cand.n_gpu_layers == 0) {
-            ret.push_back({ "LLAMA_ARG_LOAD_MODE", "none", "--load-mode none" });
+            // When CPU-resident weights consume >75% of physical RAM, --load-mode none double-buffers through
+            // OS page cache and triggers severe swap/reclaim stalls during startup; prefer mmap in that regime.
+            const bool tight_ram = cand.host_model_bytes > 0 && cand.host_ram_bytes > 0 &&
+                (double) cand.host_model_bytes > 0.75 * (double) cand.host_ram_bytes;
+            const char * lm = tight_ram ? "mmap" : "none";
+            ret.push_back({ "LLAMA_ARG_LOAD_MODE", lm, std::string("--load-mode ") + lm });
         }
     }
     if (!params.devices.empty()) {

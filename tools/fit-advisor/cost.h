@@ -42,6 +42,9 @@ struct fit_advisor_workload {
     double   mtp_accept    = 0.8;   // probability that one drafted token is accepted, a heuristic like the token counts
     double   mtp_decay     = 0.85;  // beyond the trained depth a single layer drafts from its own guesses: the acceptance
                                     // of every further position is the base one times this factor (a step, not compounded)
+    // Optional empirically measured conditional acceptance per 1-based depth (from multi-depth MTP probe).
+    // When non-empty, mtp_accept_at(k) returns mtp_accept_by_depth[k-1] for k <= size() and smoothly decays beyond.
+    std::vector<double> mtp_accept_by_depth;
     double   mtp_extra_per_depth_us = 0; // per draft position, what a timed verification row costs beyond the kernels
                                          // the model prices (validation), where no per-depth figure exists
     double   mtp_draft_extra_us = 0;     // a timed draft decode beyond the kernels the model prices for it: the decode's

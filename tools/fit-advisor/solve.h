@@ -39,7 +39,7 @@ struct fit_advisor_solve_input {
     int64_t  ctx_per_draft_layer = 0;
     uint32_t n_ctx_train         = 0;
 
-    double time_limit_s      = 3;
+    double time_limit_s      = 30;
     // tie-break towards contiguous, whole-layer layouts: fraction of reference home request time added per boundary crossing and away group
     double move_penalty_frac = 0;
     const std::vector<int> * seed_block_homes = nullptr;

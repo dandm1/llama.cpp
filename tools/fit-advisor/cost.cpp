@@ -112,6 +112,17 @@ double fit_advisor_s_per_byte(const fit_advisor_matmul_rate & r, uint32_t batch)
 }
 
 double fit_advisor_workload::mtp_accept_at(uint32_t k) const {
+    if (k == 0) {
+        return 1.0;
+    }
+    if (!mtp_accept_by_depth.empty()) {
+        if (k <= mtp_accept_by_depth.size()) {
+            return std::min(1.0, std::max(0.0, mtp_accept_by_depth[k - 1]));
+        }
+        const double tail = std::min(1.0, std::max(0.0, mtp_accept_by_depth.back()));
+        const double d    = std::min(1.0, std::max(0.0, mtp_decay));
+        return tail * std::pow(d, (double) (k - mtp_accept_by_depth.size()));
+    }
     double p = std::min(1.0, std::max(0.0, mtp_accept));
     if (k > mtp_trained_depth) {
         // the layer was trained to predict mtp_trained_depth positions from the trunk's state; beyond that it is fed
@@ -228,10 +239,66 @@ double tensor_us(const fit_advisor_inventory & inv, const fit_advisor_tensor & t
     if (use.is_matmul && t.kind == FIT_ADVISOR_TENSOR_FFN_EXPS) {
         // measured through mul_mat_id with this model's routing: seconds per stack byte for the whole ubatch,
         // interpolated per token in the batch, so the routed fraction and the gather/sort work are inside the number
+        const uint32_t b = std::max<uint32_t>(1, batch);
         const fit_advisor_moe_rate * mr = dev->meas->find_moe(t.type, (int) inv.n_expert, (int) inv.n_expert_used, (int64_t) inv.n_embd, (int64_t) inv.n_ff_exp);
         if (mr && mr->supported && !mr->points.empty()) {
-            const uint32_t b = std::max<uint32_t>(1, batch);
             return copy_us + t.nbytes * interp_per_token(mr->points, b) * b * 1e6;
+        }
+        // Cross-geometry MoE fallback: normalize measured MoE entries for this quant type to seconds-per-active-byte
+        // and log-linearly interpolate on expert matrix size log2(k * m)
+        if (inv.n_expert > 0 && inv.n_expert_used > 0) {
+            auto active_frac = [](int ne, int nu, uint32_t bb) {
+                if (ne <= 0 || nu <= 0) {
+                    return 1.0;
+                }
+                const double p = std::clamp((double) nu / (double) ne, 1e-4, 1.0);
+                if (bb <= 1) {
+                    return p;
+                }
+                return std::max(p, 1.0 - std::pow(1.0 - p, (double) bb));
+            };
+            const std::string texact  = ggml_type_name(t.type);
+            const std::string tprefix = texact + "/";
+            struct moe_sample { double log_elems; double spb_active; };
+            std::vector<moe_sample> samples;
+            for (const auto & [key, val] : dev->meas->moe) {
+                if (!val.supported || val.points.empty() || val.n_expert <= 0 || val.n_expert_used <= 0) {
+                    continue;
+                }
+                if (key != texact && key.rfind(tprefix, 0) != 0) {
+                    continue;
+                }
+                const double elems = (val.k > 0 && val.m > 0) ? (double) val.k * (double) val.m : 4e6;
+                const double af    = active_frac(val.n_expert, val.n_expert_used, b);
+                const double spb_u = interp_per_token(val.points, b) * (double) b;
+                if (af > 0.0 && spb_u > 0.0) {
+                    samples.push_back({ std::log2(std::max(1.0, elems)), spb_u / af });
+                }
+            }
+            if (!samples.empty()) {
+                std::sort(samples.begin(), samples.end(),
+                    [](const moe_sample & a, const moe_sample & b_s) { return a.log_elems < b_s.log_elems; });
+                const double target_elems = (inv.n_embd > 0 && inv.n_ff_exp > 0)
+                    ? (double) inv.n_embd * (double) inv.n_ff_exp : 4e6;
+                const double target_log = std::log2(std::max(1.0, target_elems));
+                double spb_active = samples.front().spb_active;
+                if (target_log <= samples.front().log_elems || samples.size() == 1) {
+                    spb_active = samples.front().spb_active;
+                } else if (target_log >= samples.back().log_elems) {
+                    spb_active = samples.back().spb_active;
+                } else {
+                    for (size_t i = 1; i < samples.size(); ++i) {
+                        if (target_log <= samples[i].log_elems) {
+                            const double denom = samples[i].log_elems - samples[i - 1].log_elems;
+                            const double w = denom > 1e-6 ? (target_log - samples[i - 1].log_elems) / denom : 0.0;
+                            spb_active = samples[i - 1].spb_active + w * (samples[i].spb_active - samples[i - 1].spb_active);
+                            break;
+                        }
+                    }
+                }
+                const double target_af = active_frac((int) inv.n_expert, (int) inv.n_expert_used, b);
+                return copy_us + (double) t.nbytes * (spb_active * target_af) * 1e6;
+            }
         }
     }
     if (use.is_matmul) {
