@@ -169,7 +169,21 @@ double group_request_us(const quant_advisor_inventory & inv,
         }
     }
 
+    // Token / per-layer embedding tables use GET_ROWS (reads ~1 row per token, not a full matmul!)
+    if (g.kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+        const double row_frac = 1.0 / 65536.0;
+        const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, 1);
+        const double tg_step_us = (double) g_bytes * row_frac * spb_tg * (double) gen_batch * 1e6;
+        const double pp_us      = (double) g_bytes * row_frac * spb_tg * (double) wl.prompt_tokens * 1e6;
+        return pp_us + tg_step_us * (double) n_gen_steps;
+    }
+
     const uint32_t n_pp_ubatches = std::max(1u, (wl.prompt_tokens + wl.n_ubatch - 1) / std::max(1u, wl.n_ubatch));
+    if (g.kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+        const double row_frac = 1.0 / 65536.0;
+        const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, 1);
+        return (double) g_bytes * row_frac * spb_tg * (double) gen_batch * 1e6;
+    }
     const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, gen_batch);
     const double spb_pp = rate_s_per_byte(meas, inv, g.kind, q, wl.n_ubatch);
 
@@ -196,6 +210,11 @@ double group_gen_step_us(const quant_advisor_inventory & inv,
         if (cnt > 0) {
             avg_exec = sum_e / (double) cnt;
         }
+    }
+    if (g.kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+        const double row_frac = 1.0 / 65536.0;
+        const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, 1);
+        return (double) g_bytes * row_frac * spb_tg * (double) gen_batch * 1e6;
     }
     const double spb_tg = rate_s_per_byte(meas, inv, g.kind, q, gen_batch);
     return (double) g_bytes * spb_tg * (double) gen_batch * 1e6 * avg_exec;
@@ -406,6 +425,15 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         bool               changed_from_prev = false;
     };
 
+    bool has_gpu = false;
+    for (size_t d = 0; d < n_dev; ++d) {
+        if (!hw.devices[d].is_cpu) {
+            has_gpu = true;
+            break;
+        }
+    }
+    const bool enforce_gpu_only = opts.gpu_only && has_gpu;
+
     std::vector<cand_opt> vars;
     std::vector<std::vector<int>> group_vars(n_groups);
 
@@ -447,6 +475,10 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             const bool changed = (prev_it != opts.prev_group_types.end() && prev_it->second != ggml_type_name(q));
 
             for (size_t d = 0; d < n_dev; ++d) {
+                // In --gpu-only mode, disallow CPU placement for all compute layers (only token_embd/PLE GET_ROWS may stay on CPU)
+                if (enforce_gpu_only && hw.devices[d].is_cpu && g.kind != FIT_ADVISOR_TENSOR_TOKEN_EMBD) {
+                    continue;
+                }
                 const int vid = (int) vars.size();
                 cand_opt co;
                 co.g_idx             = gi;
@@ -572,7 +604,11 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         std::vector<std::pair<int, double>> r;
         r.reserve(n_dev);
         for (size_t d = 0; d < n_dev; ++d) {
-            r.emplace_back(layer_var_base + (int) (il * n_dev + d), 1.0);
+            const int col = layer_var_base + (int) (il * n_dev + d);
+            if (enforce_gpu_only && hw.devices[d].is_cpu) {
+                model.lp_.col_upper_[col] = 0.0;
+            }
+            r.emplace_back(col, 1.0);
         }
         add_row(1.0, 1.0, std::move(r));
     }
@@ -890,7 +926,12 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
     const quant_advisor_hardware hw = apply_coexistence_constraints(hw_in, opts);
     // Estimate target feasible bpw for anchor selection
     int64_t total_usable = 0;
+    bool has_gpu_hw = false;
     for (const auto & d : hw.devices) {
+        if (!d.is_cpu) { has_gpu_hw = true; }
+    }
+    for (const auto & d : hw.devices) {
+        if (opts.gpu_only && has_gpu_hw && d.is_cpu) { continue; }
         const int64_t pad = d.is_cpu ? (2048ll * MB) : (512ll * MB);
         total_usable += std::max<int64_t>(0, d.free_memory - d.margin - pad);
     }

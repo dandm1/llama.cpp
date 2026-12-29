@@ -361,6 +361,7 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--anchor" && i + 1 < argc)          { opts.anchor_name = argv[++i]; }
         else if (a == "--no-mtp")                          { opts.allow_mtp = false; }
         else if (a == "--mtp-max-depth" && i + 1 < argc)   { opts.max_mtp_depth = (uint32_t) std::stoul(argv[++i]); }
+        else if (a == "--gpu-only" || a == "--no-cpu-offload") { opts.gpu_only = true; }
         else if (a == "--gpus" && i + 1 < argc)            { opts.allowed_gpus = parse_csv_list(argv[++i]); }
         else if (a == "--reserve-ram-gib" && i + 1 < argc) { opts.reserve_ram_gib = std::stod(argv[++i]); }
         else if (a == "--reserve-vram-gib" && i + 1 < argc){ opts.reserve_vram_gib = std::stod(argv[++i]); }
@@ -482,6 +483,9 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--work-type" && i + 1 < argc)     { opts.work_model_type = argv[++i]; }
         else if (a == "--verify-mem-gib" && i + 1 < argc){ opts.verify_mem_gib = std::stod(argv[++i]); }
         else if (a == "--gpus" && i + 1 < argc)          { opts.solve_opts.allowed_gpus = parse_csv_list(argv[++i]); }
+        else if (a == "--gpu-only" || a == "--no-cpu-offload") { opts.solve_opts.gpu_only = true; }
+        else if (a == "--no-mtp")                        { opts.solve_opts.allow_mtp = false; }
+        else if (a == "--mtp-max-depth" && i + 1 < argc) { opts.solve_opts.max_mtp_depth = (uint32_t) std::stoul(argv[++i]); }
         else if (a == "--reserve-ram-gib" && i + 1 < argc) { opts.solve_opts.reserve_ram_gib = std::stod(argv[++i]); }
         else if (a == "--reserve-vram-gib" && i + 1 < argc){ opts.solve_opts.reserve_vram_gib = std::stod(argv[++i]); }
     }
