@@ -61,3 +61,120 @@ struct fit_advisor_solve_result {
 };
 
 fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_input & in);
+
+// ---- Unified Joint Placement + Quantization MILP ----
+// Pure fit-advisor is the special case where every quant unit has options.size() == 1.
+// In quant-advisor mode, each layer's sub-units (attn, ffn, ffn_exps_gu, ffn_exps_down, global, mtp)
+// pick (device, quant_type) jointly under the exact same fit-advisor cost model, PCIe pair table,
+// exec_count multiplicity, scratch_layers/scratch_store budgets, and MTP acceptance curves.
+
+struct fit_advisor_quant_option {
+    ggml_type type         = GGML_TYPE_F16;
+    size_t    bytes        = 0;
+    double    mean_kld     = 0.0;
+    double    p95_kld      = 0.0;
+    double    top1_drop    = 0.0;
+    bool      changed_prev = false; // differs from previous recipe (for trust-region step cap)
+};
+
+// A movable placement unit (e.g. one layer's atomic ffn_exps stack, or standalone token_embd)
+struct fit_advisor_placement_unit {
+    uint32_t layer          = 0;
+    int      home_block     = -1;    // >= 0: home block index; < 0: global unit (no layer home excursion)
+    bool     allow_cpu_only = false; // true for token_embd/PLE GET_ROWS allowed on CPU even under gpu_only
+    size_t   max_bytes_ref  = 0;     // reference max tensor bytes for copy_share sizing
+    size_t   act_bytes_ver  = 0;     // activation bytes moved on excursion during verification/gen
+    size_t   act_bytes_pp   = 0;     // activation bytes moved on excursion during prefill
+};
+
+// A quantizable unit coupled to either a placement unit (placement_unit >= 0) or a home block (block_idx >= 0)
+struct fit_advisor_quant_unit {
+    std::string id;                    // e.g. "L26_ffn_exps_gu" or "G_output"
+    std::string parent_group_id;       // band id for backward-compatible reporting
+    std::vector<size_t> tensor_idx;    // indices into inv.tensors
+    int  placement_unit = -1;          // >= 0: shares device x[placement_unit, k]
+    int  block_idx      = -1;          // >= 0 (when placement_unit < 0): follows home block y[block_idx, k]
+    bool allow_cpu_only = false;
+    bool is_mtp         = false;
+    bool is_token_embd  = false;       // row lookup (1/n_vocab per token), not a dense matmul
+    std::vector<fit_advisor_quant_option> options; // size == 1 -> fixed quant (pure fit-advisor)
+};
+
+enum fit_advisor_quant_mode {
+    FIT_ADVISOR_QMODE_MIN_KLD_FOR_SPEED = 0, // minimize KLD + slacks subject to gen_tps >= min_gen_tps / req_s <= max_request_s
+    FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD  = 1, // minimize request time subject to total_kld <= max_kld (pure fit-advisor when |Q|==1)
+    FIT_ADVISOR_QMODE_WEIGHTED          = 2, // minimize KLD + slacks + time_weight * request_s
+};
+
+struct fit_advisor_quant_solve_input {
+    const fit_advisor_inventory                * inv          = nullptr;
+    const fit_advisor_graph_profile            * gp           = nullptr;
+    const std::vector<fit_advisor_cost_device> * devices      = nullptr; // allocation GPUs (0..nd-1), CPU at index nd
+    const fit_advisor_pair_table               * pairs        = nullptr;
+    const fit_advisor_workload                 * wl           = nullptr;
+    const std::vector<std::string>             * device_bufts = nullptr; // GPU bufts only (size == nd)
+
+    fit_advisor_allocation                base;
+    std::vector<fit_advisor_placement_unit> placement_units;
+    std::vector<fit_advisor_quant_unit>     quant_units;
+
+    // Per-GPU memory model (size == nd): budget = free - margin - safety_pad; compute_* already includes scratch_*
+    std::vector<int64_t> budget;
+    std::vector<int64_t> compute_layers;
+    std::vector<int64_t> compute_copies;
+    std::vector<int64_t> compute_store;
+    std::vector<int64_t> copies_ref_bytes;
+    int64_t  host_budget         = -1;    // < 0 = unlimited; >= 0 = max CPU RAM bytes for weights + host KV (0 = zero room)
+    bool     has_cpu             = true;  // false when hardware profile has GPUs only
+    bool     gpu_only            = false; // disallow CPU for compute layers & KV (except allow_cpu_only units)
+    int64_t  ctx_per_layer       = 0;
+    int64_t  ctx_per_draft_layer = 0;
+    int64_t  ctx_fixed_bytes     = 0;     // e.g. SSM/recurrent fixed state shared across layer-holding GPUs
+    uint32_t n_ctx_train         = 0;
+    bool     mem_profile_exact   = false; // true when ctx_per_layer came from no_alloc mem_profile (already includes loop sharing)
+
+    // Objective & constraints
+    fit_advisor_quant_mode mode = FIT_ADVISOR_QMODE_MIN_KLD_FOR_SPEED;
+    double min_gen_tps          = 0.0;
+    double max_request_s        = 0.0;
+    double max_kld              = 0.05;
+    double time_weight          = 0.0;
+    double base_kld             = 0.0;
+    double base_p95             = 0.0;
+    double base_top1            = 0.0;
+    double p95_kld_threshold    = 0.15;
+    double p95_kld_penalty      = 5.0;
+    double top1_drop_threshold  = 0.06;
+    double top1_drop_penalty    = 10.0;
+    int    max_unit_changes     = 0;      // trust-region cap on changed quant units (0 = disabled)
+
+    double time_limit_s         = 30.0;
+    double mip_rel_gap          = 5e-3;
+    double move_penalty_frac    = 5e-4;
+};
+
+struct fit_advisor_quant_solve_result {
+    bool        ok = false;
+    std::string error;
+    fit_advisor_allocation alloc;
+    std::vector<int>       block_homes;
+    std::vector<int>       unit_devices;       // chosen device per quant_unit (0..nd-1 or DEV_CPU)
+    std::vector<int>       unit_option_idx;    // chosen option index per quant_unit
+    std::vector<ggml_type> unit_types;         // chosen ggml_type per quant_unit
+
+    double t_solve_s       = 0.0;
+    bool   optimal         = false;
+    double slack_p95       = 0.0;
+    double slack_top1      = 0.0;
+    size_t total_bytes     = 0;
+    size_t host_bytes      = 0;
+    double pred_kld        = 0.0;
+    double pred_p95        = 0.0;
+    double pred_top1       = 0.0;
+    double pred_req_us     = 0.0;
+    double pred_gen_step_us = 0.0;
+    double pred_gen_tps    = 0.0;
+    double pred_prompt_tps = 0.0;
+};
+
+fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advisor_quant_solve_input & in);

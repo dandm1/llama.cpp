@@ -96,7 +96,7 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
         for (const auto & o : cand.overrides) {
             cpu_weights = cpu_weights || o.buft == "CPU";
         }
-        if (cpu_weights || cand.n_gpu_layers == 0) {
+        if (cpu_weights || cand.n_gpu_layers == 0 || cand.host_model_bytes > 0) {
             // When CPU-resident weights consume >75% of physical RAM, --load-mode none double-buffers through
             // OS page cache and triggers severe swap/reclaim stalls during startup; prefer mmap in that regime.
             const bool tight_ram = cand.host_model_bytes > 0 && cand.host_ram_bytes > 0 &&
@@ -175,54 +175,54 @@ std::string fit_advisor_passthrough_cli(const common_params & params, const fit_
     return ret;
 }
 
-fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const common_params_model & model,
-                                             const fit_advisor_candidate & cand, int32_t n_batch_base,
-                                             const std::vector<fit_advisor_passthrough_option> & passthrough) {
+static fit_advisor_emit_result format_ini_impl(const std::string & section, const common_params_model & model,
+                                               const fit_advisor_candidate & cand, int32_t n_batch_base,
+                                               const std::vector<fit_advisor_passthrough_option> & passthrough,
+                                               std::vector<std::pair<std::string, std::string>> & kv_out) {
     fit_advisor_emit_result r;
-    r.path    = path;
     r.section = section;
 
     common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
     common_preset p;
     p.name = section;
 
-    std::vector<std::pair<std::string, std::string>> kv;
+    kv_out.clear();
     if (!model.hf_repo.empty()) {
-        kv.push_back({ "LLAMA_ARG_HF_REPO", model.hf_repo });
+        kv_out.push_back({ "LLAMA_ARG_HF_REPO", model.hf_repo });
     } else if (!model.url.empty()) {
-        kv.push_back({ "LLAMA_ARG_MODEL_URL", model.url });
+        kv_out.push_back({ "LLAMA_ARG_MODEL_URL", model.url });
     } else {
-        kv.push_back({ "LLAMA_ARG_MODEL", model.path });
+        kv_out.push_back({ "LLAMA_ARG_MODEL", model.path });
     }
-    kv.push_back({ "LLAMA_ARG_FIT", "off" }); // the placement is explicit, the built-in fitter must not second-guess it
+    kv_out.push_back({ "LLAMA_ARG_FIT", "off" }); // the placement is explicit, the built-in fitter must not second-guess it
     if (cand.n_ctx > 0) {
-        kv.push_back({ "LLAMA_ARG_CTX_SIZE", std::to_string(cand.n_ctx) });
+        kv_out.push_back({ "LLAMA_ARG_CTX_SIZE", std::to_string(cand.n_ctx) });
     }
-    kv.push_back({ "LLAMA_ARG_N_PARALLEL", std::to_string(cand.n_slots) });
-    kv.push_back({ "LLAMA_ARG_N_GPU_LAYERS", std::to_string(cand.n_gpu_layers) });
+    kv_out.push_back({ "LLAMA_ARG_N_PARALLEL", std::to_string(cand.n_slots) });
+    kv_out.push_back({ "LLAMA_ARG_N_GPU_LAYERS", std::to_string(cand.n_gpu_layers) });
     if (!cand.tensor_split.empty()) {
         std::string ts;
         for (size_t i = 0; i < cand.tensor_split.size(); i++) {
             ts += (i ? "/" : "") + std::to_string((long long) (cand.tensor_split[i] + 0.5f));
         }
-        kv.push_back({ "LLAMA_ARG_TENSOR_SPLIT", ts });
+        kv_out.push_back({ "LLAMA_ARG_TENSOR_SPLIT", ts });
     }
     if (!cand.overrides.empty()) {
-        kv.push_back({ "LLAMA_ARG_OVERRIDE_TENSOR", cand.overrides_str() });
+        kv_out.push_back({ "LLAMA_ARG_OVERRIDE_TENSOR", cand.overrides_str() });
     }
     if (!cand.layer_devices.empty()) {
-        kv.push_back({ "LLAMA_ARG_OVERRIDE_LAYER_DEVICE", cand.layer_devices_cli() });
+        kv_out.push_back({ "LLAMA_ARG_OVERRIDE_LAYER_DEVICE", cand.layer_devices_cli() });
     }
     if (cand.n_ubatch > 0) {
-        kv.push_back({ "LLAMA_ARG_UBATCH", std::to_string(cand.n_ubatch) });
-        kv.push_back({ "LLAMA_ARG_BATCH", std::to_string(std::max<int32_t>((int32_t) cand.n_ubatch, n_batch_base)) });
+        kv_out.push_back({ "LLAMA_ARG_UBATCH", std::to_string(cand.n_ubatch) });
+        kv_out.push_back({ "LLAMA_ARG_BATCH", std::to_string(std::max<int32_t>((int32_t) cand.n_ubatch, n_batch_base)) });
     }
     for (const auto & o : passthrough) {
-        kv.push_back({ o.env, o.value });
+        kv_out.push_back({ o.env, o.value });
     }
 
     try {
-        for (const auto & [env, value] : kv) {
+        for (const auto & [env, value] : kv_out) {
             if (!ini_safe(value)) {
                 r.error = "value for " + env + " contains '#' or ';', which the INI reader treats as a comment";
                 return r;
@@ -234,6 +234,29 @@ fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std
         return r;
     }
     r.ini = p.to_ini();
+    r.ok  = true;
+    return r;
+}
+
+fit_advisor_emit_result fit_advisor_format_ini(const std::string & section, const common_params_model & model,
+                                               const fit_advisor_candidate & cand, int32_t n_batch_base,
+                                               const std::vector<fit_advisor_passthrough_option> & passthrough) {
+    std::vector<std::pair<std::string, std::string>> kv;
+    return format_ini_impl(section, model, cand, n_batch_base, passthrough, kv);
+}
+
+fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const common_params_model & model,
+                                             const fit_advisor_candidate & cand, int32_t n_batch_base,
+                                             const std::vector<fit_advisor_passthrough_option> & passthrough) {
+    std::vector<std::pair<std::string, std::string>> kv;
+    fit_advisor_emit_result r = format_ini_impl(section, model, cand, n_batch_base, passthrough, kv);
+    r.path = path;
+    if (!r.ok) {
+        return r;
+    }
+    r.ok = false;
+
+    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
 
     // merge into the file
     std::string existing;

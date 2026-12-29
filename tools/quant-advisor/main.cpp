@@ -340,7 +340,7 @@ int cmd_solve(int argc, char ** argv) {
                 "         [--corpus-weight poetry=2,literature=2,code=0.5]\n"
                 "         [--p95-thresh 0.15] [--top1-thresh 0.06]\n"
                 "         [--gpus 0,1,2 | CUDA0,CUDA1] [--reserve-ram-gib N] [--reserve-vram-gib N]\n"
-                "         [-o recipe.json] [--emit-ini preset.ini]\n");
+                "         [--time-limit S] [-o recipe.json] [--emit-ini preset.ini]\n");
             return 0;
         } else if (a == "--inventory" && i + 1 < argc)     { inv_path  = argv[++i]; }
         else if (a == "--sensitivity" && i + 1 < argc)     { sens_path = argv[++i]; }
@@ -365,6 +365,7 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--gpus" && i + 1 < argc)            { opts.allowed_gpus = parse_csv_list(argv[++i]); }
         else if (a == "--reserve-ram-gib" && i + 1 < argc) { opts.reserve_ram_gib = std::stod(argv[++i]); }
         else if (a == "--reserve-vram-gib" && i + 1 < argc){ opts.reserve_vram_gib = std::stod(argv[++i]); }
+        else if (a == "--time-limit" && i + 1 < argc)      { opts.time_limit_s = std::stod(argv[++i]); }
     }
 
     quant_advisor_inventory inv;

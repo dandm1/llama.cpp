@@ -89,9 +89,10 @@ double fit_advisor_s_per_byte(const fit_advisor_matmul_rate & r, uint32_t batch)
     if (r.points.size() >= 2) {
         return interp_per_token(r.points, std::max<uint32_t>(1, batch));
     }
-    // per-token cost at each point
+    // per-token cost at each point: when b4 was not measured, small-batch matmuls are memory-bandwidth-bound
+    // (weights read once across the batch), so per-token cost scales as c1 / 4
     const double c1 = r.s_per_byte_b1;
-    const double c4 = r.s_per_byte_b4 > 0 ? r.s_per_byte_b4 / 4 : c1;
+    const double c4 = r.s_per_byte_b4 > 0 ? r.s_per_byte_b4 / 4 : c1 / 4.0;
     const double np = r.n_batch_pp > 0 ? r.n_batch_pp : 512;
     const double cp = r.s_per_byte_bpp > 0 ? r.s_per_byte_bpp / np : c4;
 
@@ -162,9 +163,11 @@ expert_view expert_batch(const fit_advisor_inventory & inv, const fit_advisor_te
     if (t.kind != FIT_ADVISOR_TENSOR_FFN_EXPS || inv.n_expert == 0 || inv.n_expert_used == 0) {
         return v;
     }
-    const double per_expert = (double) batch * inv.n_expert_used / inv.n_expert;
-    v.frac_touched = std::min(1.0, per_expert);
-    v.batch        = std::max(1.0, per_expert);
+    const double p          = std::clamp((double) inv.n_expert_used / (double) inv.n_expert, 1e-4, 1.0);
+    const double per_expert = (double) batch * p;
+    // Expected fraction of distinct experts touched across `batch` tokens (accounts for expert overlap in verification batches)
+    v.frac_touched = batch <= 1 ? p : (1.0 - std::pow(1.0 - p, (double) batch));
+    v.batch        = std::max(1.0, per_expert / std::max(1e-6, v.frac_touched));
     return v;
 }
 
@@ -311,8 +314,8 @@ double tensor_us(const fit_advisor_inventory & inv, const fit_advisor_tensor & t
             return copy_us + (bw > 0 ? t.nbytes * ev.frac_touched / bw * 1e6 : 0) + dev->meas->op_overhead_us;
         }
         const expert_view ev = expert_batch(inv, t, batch);
-        const uint32_t b_eff = (uint32_t) std::lround(ev.batch);
-        return copy_us + t.nbytes * ev.frac_touched * fit_advisor_s_per_byte(it->second, b_eff) * 1e6 * ev.batch;
+        const uint32_t b_eff = std::max<uint32_t>(1u, (uint32_t) std::lround(ev.batch));
+        return copy_us + t.nbytes * ev.frac_touched * fit_advisor_s_per_byte(it->second, b_eff) * 1e6 * (double) b_eff;
     }
 
     // a norm, scale, conv or recurrent-state op: streams its activations once per ubatch, plus the per-op cost

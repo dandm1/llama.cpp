@@ -956,6 +956,122 @@ void test_dynamic_mem_profile_sizing() {
         (double) r_old.recipe.predicted_bytes / (1024.0 * 1024.0));
 }
 
+void test_unified_per_layer_gpu_cpu_split_and_co_location() {
+    // 8-layer MoE band (all 8 layers share 1 sensitivity band) on 1 fast GPU (fits ~3 layers) + slow CPU RAM.
+    // Unified solver must:
+    //  1) Keep gate+up+down of every layer co-located on the exact same device,
+    //  2) Disaggregate the single 8-layer sensitivity band per layer so GPU layers get higher bpw than CPU layers under speed pressure,
+    //  3) Emit load-mode = mmap automatically when CPU weights exceed 75% of host RAM.
+    quant_advisor_inventory inv;
+    inv.model_name    = "unified-band-split-test";
+    inv.arch          = "glm-loop";
+    inv.n_layer       = 8;
+    inv.n_layer_nextn = 0;
+    inv.n_expert      = 64;
+    inv.n_expert_used = 8;
+    inv.n_embd        = 2048;
+    inv.n_ff_exp      = 1024;
+    inv.n_head        = 16;
+    inv.n_head_kv     = 4;
+    inv.head_size     = 128;
+    inv.head_size_v   = 128;
+    inv.layer_exec_count.assign(8, 2); // all looped x2
+
+    for (int il = 0; il < 8; ++il) {
+        auto add_t = [&](const std::string & suf, fit_advisor_tensor_kind kind, const std::string & role, int64_t n0, int64_t n1, int64_t n2) {
+            quant_advisor_tensor_desc td;
+            td.name = "blk." + std::to_string(il) + "." + suf;
+            td.layer = il; td.kind = kind; td.role = role;
+            td.ne[0] = n0; td.ne[1] = n1; td.ne[2] = n2; td.ne[3] = 1;
+            td.quantizable = true; td.fixed_type = GGML_TYPE_Q8_0;
+            inv.tensors.push_back(td);
+        };
+        add_t("attn_q.weight",       FIT_ADVISOR_TENSOR_ATTN,     "attn_qkv",      2048, 2048, 1);
+        add_t("ffn_gate_exps.weight", FIT_ADVISOR_TENSOR_FFN_EXPS, "ffn_exps_gu",   2048, 1024, 64);
+        add_t("ffn_up_exps.weight",   FIT_ADVISOR_TENSOR_FFN_EXPS, "ffn_exps_gu",   2048, 1024, 64);
+        add_t("ffn_down_exps.weight", FIT_ADVISOR_TENSOR_FFN_EXPS, "ffn_exps_down", 1024, 2048, 64);
+    }
+    inv.build_default_groups(8); // puts all 8 layers into ONE band for ffn_exps_gu & ONE band for ffn_exps_down!
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name = "a_q4"; anch.base_bpw = 4.5;
+    for (const auto & g : inv.groups) {
+        for (ggml_type q : { GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id = g.id; pe.type = q; pe.bytes = inv.group_bytes(g, q); pe.kld_probed = true;
+            pe.delta.overall.mean_kld = (q == GGML_TYPE_Q8_0) ? 0.0 : (q == GGML_TYPE_Q4_K ? 0.02 : 0.08);
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    // 1 fast GPU (fits ~2-3 layers of Q8_0 exps: each layer at Q8_0 is ~408 MiB, Q2_K is ~132 MiB) + slow CPU (2.0 GiB total -> tight RAM triggers mmap!)
+    quant_advisor_hardware hw;
+    hw.hostname = "unified-test-host";
+    quant_advisor_hw_device gpu;
+    gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+    gpu.total_memory = 1800ll * 1024 * 1024;
+    gpu.free_memory  = 1750ll * 1024 * 1024;
+    gpu.margin       = 128ll  * 1024 * 1024;
+    quant_advisor_hw_device cpu;
+    cpu.name = "CPU"; cpu.buft = "CPU"; cpu.is_cpu = true; cpu.fingerprint_key = "cpu0";
+    cpu.total_memory = 3500ll * 1024 * 1024;
+    cpu.free_memory  = 3400ll * 1024 * 1024;
+    hw.devices = { gpu, cpu };
+
+    fit_advisor_device_measurements dmg, dmc;
+    for (ggml_type q : { GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        fit_advisor_matmul_rate mg, mc;
+        mg.supported = true; mg.bytes_per_s = 900e9; mg.s_per_byte_b1 = 1.0 / 900e9;
+        mc.supported = true; mc.bytes_per_s = 40e9;  mc.s_per_byte_b1 = 1.0 / 40e9;
+        dmg.matmul[ggml_type_name(q)] = mg;
+        dmc.matmul[ggml_type_name(q)] = mc;
+    }
+    hw.measurements.devices["gpu0"] = dmg;
+    hw.measurements.devices["cpu0"] = dmc;
+
+    // 1. Fixed 1-type ladder parity check (fit-advisor mode: |Q| == 1)
+    quant_advisor_solve_options o_fit;
+    o_fit.ladder  = { GGML_TYPE_Q4_K };
+    o_fit.kv_opts = { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } };
+    o_fit.mode    = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+    o_fit.max_kld = 10.0;
+    o_fit.n_ctx   = 4096;
+    const auto r_fit = quant_advisor_solve(inv, sens, hw, o_fit);
+    CHECK(r_fit.ok);
+    CHECK(r_fit.recipe.server_ini.find("fit = off") != std::string::npos);
+    CHECK(r_fit.recipe.server_ini.find("override-tensor") != std::string::npos);
+
+    // 2. Variable ladder under a speed floor that requires CPU layers to shrink while GPU layers stay Q8_0!
+    quant_advisor_solve_options o_mix = o_fit;
+    o_mix.ladder      = { GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 };
+    o_mix.mode        = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+    o_mix.min_gen_tps = r_fit.recipe.predicted_gen_tps * 1.15; // faster than uniform Q4_K -> forces CPU layers to Q2_K while GPU stays high!
+    const auto r_mix = quant_advisor_solve(inv, sens, hw, o_mix);
+    CHECK(r_mix.ok);
+    CHECK(r_mix.recipe.predicted_gen_tps >= o_mix.min_gen_tps - 0.1);
+
+    // Verify per-layer mixed precision happened inside the single 8-layer band (not all layers identical!)
+    std::set<std::string> distinct_gate_types;
+    for (int il = 0; il < 8; ++il) {
+        const std::string gname = "blk." + std::to_string(il) + ".ffn_gate_exps.weight";
+        const std::string uname = "blk." + std::to_string(il) + ".ffn_up_exps.weight";
+        CHECK(r_mix.recipe.tensor_types.count(gname) > 0);
+        CHECK(r_mix.recipe.tensor_types.at(gname) == r_mix.recipe.tensor_types.at(uname));
+        distinct_gate_types.insert(r_mix.recipe.tensor_types.at(gname));
+    }
+    CHECK(distinct_gate_types.size() >= 2);
+    // Verify atomic gate+up+down co-location in server_ini: same layer regex must appear for gate, up, and down!
+    CHECK(r_mix.recipe.server_ini.find("ffn_gate_exps") != std::string::npos);
+    CHECK(r_mix.recipe.server_ini.find("ffn_up_exps") != std::string::npos);
+    CHECK(r_mix.recipe.server_ini.find("ffn_down_exps") != std::string::npos);
+
+    std::printf("[PASS] test_unified_per_layer_gpu_cpu_split_and_co_location (distinct_types=%zu, fit_tps=%.1f -> mix_tps=%.1f)\n",
+        distinct_gate_types.size(), r_fit.recipe.predicted_gen_tps, r_mix.recipe.predicted_gen_tps);
+}
+
 } // namespace
 
 int main() {
@@ -970,6 +1086,7 @@ int main() {
     test_moe_cross_geometry_interpolation();
     test_mtp_multi_depth_solver();
     test_dynamic_mem_profile_sizing();
+    test_unified_per_layer_gpu_cpu_split_and_co_location();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

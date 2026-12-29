@@ -14,8 +14,26 @@
 namespace {
 
 std::map<std::string, ggml_type> recipe_to_tensor_overrides(const quant_advisor_inventory & inv,
-                                                            const std::map<std::string, std::string> & group_types) {
+                                                            const std::map<std::string, std::string> & group_types,
+                                                            const std::map<std::string, std::string> * tensor_types = nullptr) {
     std::map<std::string, ggml_type> ov;
+    if (tensor_types && !tensor_types->empty()) {
+        for (const auto & td : inv.tensors) {
+            if (!td.quantizable) {
+                continue;
+            }
+            const auto it = tensor_types->find(td.name);
+            if (it != tensor_types->end()) {
+                const ggml_type req = quant_advisor_parse_type(it->second);
+                if (req != GGML_TYPE_COUNT) {
+                    ov[td.name] = quant_advisor_effective_type(td.ne, td.quantizable, td.fixed_type, req);
+                }
+            }
+        }
+        if (!ov.empty()) {
+            return ov;
+        }
+    }
     for (const auto & g : inv.groups) {
         const auto it = group_types.find(g.id);
         if (it == group_types.end()) {

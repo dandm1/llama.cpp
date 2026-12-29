@@ -52,7 +52,7 @@ struct quant_advisor_solve_options {
 
     // Optional explicit anchor override (empty = auto-pick closest to feasible bpw)
     std::string                   anchor_name;
-    double                        time_limit_s = 5.0;
+    double                        time_limit_s = 30.0;
 
     // Hosting coexistence constraints (play nicely with other processes / shared workstations)
     std::vector<std::string>      allowed_gpus;          // empty = all GPUs; e.g. {"0","1"} or {"CUDA0","CUDA2"} or {"none"}
