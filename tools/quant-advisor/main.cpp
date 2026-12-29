@@ -107,7 +107,8 @@ int cmd_baseline(int argc, char ** argv) {
         else if (a == "--val-long-corpora" && i + 1 < argc)   { val_long_spec = argv[++i]; }
         else if (a == "--val-long-ctx" && i + 1 < argc)       { opts.val_long_ctx = std::stoi(argv[++i]); }
         else if (a == "--val-long-chunks" && i + 1 < argc)    { val_long_chunks = std::stoi(argv[++i]); }
-        else if (a == "--pack-chunks" && i + 1 < argc)        { opts.pack_chunks = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)        { const std::string v = argv[++i]; opts.pack_chunks = (v == "auto" || v == "AUTO") ? 0 : std::stoi(v); }
+        else if (a == "--split-mode" && i + 1 < argc)         { const std::string v = argv[++i]; opts.split_mode = (v == "row") ? LLAMA_SPLIT_MODE_ROW : LLAMA_SPLIT_MODE_LAYER; }
         else if (a == "--ngl" && i + 1 < argc)                { opts.n_gpu_layers = std::stoi(argv[++i]); }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
         else if (a == "--quant-threads" && i + 1 < argc)      { opts.n_quant_threads = std::stoi(argv[++i]); }
@@ -282,7 +283,8 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--ngl" && i + 1 < argc)         { opts.n_gpu_layers     = std::stoi(argv[++i]); }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
         else if (a == "--quant-threads" && i + 1 < argc) { opts.n_quant_threads = std::stoi(argv[++i]); }
-        else if (a == "--pack-chunks" && i + 1 < argc)   { opts.pack_chunks     = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)   { const std::string v = argv[++i]; opts.pack_chunks = (v == "auto" || v == "AUTO") ? 0 : std::stoi(v); }
+        else if (a == "--split-mode" && i + 1 < argc)    { const std::string v = argv[++i]; opts.split_mode = (v == "row") ? LLAMA_SPLIT_MODE_ROW : LLAMA_SPLIT_MODE_LAYER; }
         else if (a == "--no-op-offload")                 { opts.op_offload      = false; }
         else if (a == "--no-kv-probe")                 { opts.probe_kv         = false; }
         else if (a == "--no-mtp-probe")                { opts.probe_mtp        = false; }
@@ -466,7 +468,8 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--ngl" && i + 1 < argc)           { opts.n_gpu_layers        = std::stoi(argv[++i]); }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads  = std::stoi(argv[++i]); }
         else if (a == "--quant-threads" && i + 1 < argc) { opts.n_quant_threads     = std::stoi(argv[++i]); }
-        else if (a == "--pack-chunks" && i + 1 < argc)   { opts.pack_chunks         = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)   { const std::string v = argv[++i]; opts.pack_chunks = (v == "auto" || v == "AUTO") ? 0 : std::stoi(v); }
+        else if (a == "--split-mode" && i + 1 < argc)    { const std::string v = argv[++i]; opts.split_mode = (v == "row") ? LLAMA_SPLIT_MODE_ROW : LLAMA_SPLIT_MODE_LAYER; }
         else if (a == "--no-op-offload")                 { opts.op_offload          = false; }
         else if (a == "--trust-iters" && i + 1 < argc)   { opts.max_trust_iters     = std::stoi(argv[++i]); }
         else if (a == "--trust-radius" && i + 1 < argc)  { opts.initial_trust_radius = std::stoi(argv[++i]); }
@@ -532,7 +535,8 @@ int cmd_eval_gguf(int argc, char ** argv) {
         else if (a == "--batch" && i + 1 < argc)                  { opts.n_batch = std::stoi(argv[++i]); }
         else if (a == "--ngl" && i + 1 < argc)                    { opts.n_gpu_layers = std::stoi(argv[++i]); }
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) { opts.n_threads = std::stoi(argv[++i]); }
-        else if (a == "--pack-chunks" && i + 1 < argc)            { opts.pack_chunks = std::stoi(argv[++i]); }
+        else if (a == "--pack-chunks" && i + 1 < argc)            { const std::string v = argv[++i]; opts.pack_chunks = (v == "auto" || v == "AUTO") ? 0 : std::stoi(v); }
+        else if (a == "--split-mode" && i + 1 < argc)             { const std::string v = argv[++i]; opts.split_mode = (v == "row") ? LLAMA_SPLIT_MODE_ROW : LLAMA_SPLIT_MODE_LAYER; }
         else if (a == "--no-op-offload")                          { opts.op_offload  = false; }
         else if (a == "--kv-k" && i + 1 < argc)                   { opts.type_k = quant_advisor_parse_type(argv[++i]); }
         else if (a == "--kv-v" && i + 1 < argc)                   { opts.type_v = quant_advisor_parse_type(argv[++i]); }

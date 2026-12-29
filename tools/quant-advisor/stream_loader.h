@@ -39,6 +39,7 @@ struct quant_advisor_stream_options {
     std::string                  skeleton_gguf_path; // ~5 MB skeleton GGUF (auto-generated if empty & source is dir)
     std::string                  baseline_type = "auto"; // "auto" | "bf16" | "f16" | "f32" | "q8_0" | "q4_K" | "q2_K" ...
     int32_t                      n_gpu_layers  = 999;
+    llama_split_mode             split_mode    = LLAMA_SPLIT_MODE_LAYER;
     int                          n_quant_threads = 0;
     double                       ram_reserve_gib = 16.0; // host RAM reserved for OS + buffers
     double                       vram_reserve_gib = 4.0; // per-GPU reserve for compute/KV buffers

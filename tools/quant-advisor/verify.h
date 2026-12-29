@@ -30,6 +30,7 @@ struct quant_advisor_verify_options {
     int32_t n_ctx                = 512;
     int32_t n_batch              = 512;
     int32_t n_gpu_layers         = -1;
+    llama_split_mode split_mode  = LLAMA_SPLIT_MODE_LAYER;
     int     n_threads            = 0;
     int     n_quant_threads      = 0;
     int     pack_chunks          = 1;

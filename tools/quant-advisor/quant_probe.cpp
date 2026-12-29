@@ -22,6 +22,73 @@
 
 namespace {
 
+// Detect container-aware effective vCPU count (respects Docker/RunPod cgroup v1 & v2 CPU quotas)
+// so ggml-cpu never spawns 192 threads inside a 61-vCPU container (which causes severe CFS barrier convoying).
+int detect_effective_cpus() {
+    int hw = std::max(1, (int) std::thread::hardware_concurrency());
+#ifdef __linux__
+    // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+    {
+        std::ifstream f("/sys/fs/cgroup/cpu.max");
+        std::string q_str;
+        long long period = 0;
+        if (f >> q_str >> period && q_str != "max" && period > 0) {
+            try {
+                const long long quota = std::stoll(q_str);
+                if (quota > 0) {
+                    const int cg = std::max(1, (int) (quota / period));
+                    hw = std::min(hw, cg);
+                }
+            } catch (...) {}
+        }
+    }
+    // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+    {
+        std::ifstream fq("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+        std::ifstream fp("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+        long long quota = -1, period = 0;
+        if ((fq >> quota) && (fp >> period) && quota > 0 && period > 0) {
+            const int cg = std::max(1, (int) (quota / period));
+            hw = std::min(hw, cg);
+        }
+    }
+#endif
+    return std::max(1, hw);
+}
+
+// Compute maximum safe pack_chunks up to min(total_chunks, 24) based on actual post-load free GPU VRAM.
+// Never packs >=4096-token sequences (prevents quadratic kq_mask OOM); reserves >=8 GiB on tightest GPU.
+int compute_auto_pack_chunks(int32_t seq_ctx, int32_t n_vocab, int total_chunks, bool need_all_logits) {
+    if (total_chunks <= 1 || seq_ctx >= 4096) {
+        return 1;
+    }
+    size_t min_free_gpu = SIZE_MAX;
+    int n_gpu = 0;
+    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t fb = 0, tb = 0;
+        ggml_backend_dev_memory(dev, &fb, &tb);
+        min_free_gpu = std::min(min_free_gpu, fb);
+        ++n_gpu;
+    }
+    if (n_gpu == 0 || min_free_gpu == SIZE_MAX) {
+        return std::min(total_chunks, 4);
+    }
+    const size_t reserve = 8ull * 1024 * 1024 * 1024;
+    if (min_free_gpu <= reserve) {
+        return 1;
+    }
+    const size_t usable = min_free_gpu - reserve;
+    const size_t logits_b = need_all_logits ? ((size_t) std::max(1, seq_ctx) * (size_t) std::max(1, n_vocab) * sizeof(float)) : 0u;
+    const size_t act_kv_b = (need_all_logits ? 256ull : 192ull) * 1024 * 1024;
+    const size_t per_chunk = std::max<size_t>(64ull * 1024 * 1024, logits_b + act_kv_b);
+    const int max_safe = std::max(1, (int) (usable / per_chunk));
+    return std::clamp(max_safe, 1, std::min(total_chunks, 24));
+}
+
 template <typename Fn>
 void parallel_for_n(int n, int n_threads, Fn && fn) {
     if (n <= 1 || n_threads <= 1) {
@@ -535,16 +602,21 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                                       bool op_offload,
                                       int  n_quant_threads_in,
                                       const std::string & work_model_type,
-                                      bool load_mtp) {
+                                      bool load_mtp,
+                                      llama_split_mode split_mode) {
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 #endif
     ggml_backend_load_all();
 
-    const int hw_conc = std::max(1, (int) std::thread::hardware_concurrency());
-    n_threads         = n_threads_in > 0 ? n_threads_in : std::max(1, hw_conc - 1);
-    n_quant_threads   = n_quant_threads_in > 0 ? n_quant_threads_in : hw_conc;
+    const int eff_cpus = detect_effective_cpus();
+    // On GPU-offloaded runs, cap default eval CPU threads to <=8 to prevent massive OpenMP/ggml-cpu
+    // barrier convoying across tiny fallback ops inside CFS-throttled containers (e.g. 192 host cores -> 61 quota).
+    const int default_eval_t  = (n_gpu_layers != 0) ? std::min(eff_cpus, 8) : std::max(1, eff_cpus - 1);
+    const int default_quant_t = std::min(eff_cpus, 32);
+    n_threads         = n_threads_in > 0 ? n_threads_in : default_eval_t;
+    n_quant_threads   = n_quant_threads_in > 0 ? n_quant_threads_in : default_quant_t;
     active_pack       = 1;
     seq_batch         = std::max(n_batch, 64);
 
@@ -569,6 +641,7 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers       = n_gpu_layers;
+    mparams.split_mode         = split_mode;
     mparams.load_mtp           = load_mtp;
     if (!ot_entries.empty()) {
         mparams.tensor_buft_overrides = ot_entries.data();
@@ -591,25 +664,6 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
             }
         }
         seq_batch = std::min(n_batch, eff_ctx);
-        if (pack_chunks > 1 && uniform_ctx && total_chunks > 1) {
-            active_pack = std::min(pack_chunks, total_chunks);
-        }
-        cparams                       = llama_context_default_params();
-        cparams.n_ctx                 = (uint32_t) (eff_ctx * active_pack);
-        cparams.n_batch               = (uint32_t) (seq_batch * active_pack);
-        cparams.n_ubatch              = cparams.n_batch;
-        cparams.n_seq_max             = (uint32_t) active_pack;
-        cparams.n_outputs_max         = 0;
-        cparams.n_outputs_max_per_seq = 0;
-        cparams.n_threads             = n_threads;
-        cparams.n_threads_batch       = n_threads;
-        cparams.op_offload            = op_offload;
-        cparams.type_k                = GGML_TYPE_F16;
-        cparams.type_v                = GGML_TYPE_F16;
-
-        LOG_INF("%s: eval session configured (pack_chunks=%d, n_ctx=%u, n_batch=%u, op_offload=%d, t_eval=%d, t_quant=%d)\n",
-            __func__, active_pack, cparams.n_ctx, cparams.n_batch, op_offload ? 1 : 0, n_threads, n_quant_threads);
-
         if (std::filesystem::is_directory(work_model_path)) {
             if (!source.is_safetensors && source.tensors.empty()) {
                 if (!source.open(work_model_path, err, source_opts)) {
@@ -621,6 +675,7 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
             sopts.source_path           = work_model_path;
             sopts.baseline_type         = work_model_type.empty() ? "auto" : work_model_type;
             sopts.n_gpu_layers          = n_gpu_layers;
+            sopts.split_mode            = split_mode;
             sopts.n_quant_threads       = n_quant_threads;
             sopts.load_mtp              = load_mtp;
             sopts.tensor_buft_overrides = tensor_buft_overrides;
@@ -649,9 +704,49 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
                 return false;
             }
         }
-        if (!rebuild_context(GGML_TYPE_F16, GGML_TYPE_F16, err)) {
+
+        // Size pack_chunks AFTER model load so auto mode uses true post-load free VRAM across GPUs
+        if (uniform_ctx && total_chunks > 1) {
+            if (pack_chunks <= 0) {
+                active_pack = compute_auto_pack_chunks(eff_ctx, model_vocab, total_chunks, /*need_all_logits=*/true);
+            } else if (pack_chunks > 1) {
+                active_pack = std::min(pack_chunks, total_chunks);
+            }
+        }
+
+        // Build context with automatic pack halving on OOM so aggressive/auto pack_chunks never crashes
+        bool ctx_ok = false;
+        while (active_pack >= 1) {
+            cparams                       = llama_context_default_params();
+            cparams.n_ctx                 = (uint32_t) (eff_ctx * active_pack);
+            cparams.n_batch               = (uint32_t) (seq_batch * active_pack);
+            cparams.n_ubatch              = cparams.n_batch;
+            cparams.n_seq_max             = (uint32_t) active_pack;
+            cparams.n_outputs_max         = 0;
+            cparams.n_outputs_max_per_seq = 0;
+            cparams.n_threads             = n_threads;
+            cparams.n_threads_batch       = n_threads;
+            cparams.op_offload            = op_offload;
+            cparams.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cparams.type_k                = GGML_TYPE_F16;
+            cparams.type_v                = GGML_TYPE_F16;
+            if (rebuild_context(GGML_TYPE_F16, GGML_TYPE_F16, err)) {
+                ctx_ok = true;
+                break;
+            }
+            if (active_pack == 1) {
+                break;
+            }
+            LOG_WRN("%s: eval context init failed at pack_chunks=%d (n_batch=%u); retrying with pack_chunks=%d\n",
+                __func__, active_pack, cparams.n_batch, active_pack / 2);
+            active_pack /= 2;
+        }
+        if (!ctx_ok) {
             return false;
         }
+        LOG_INF("%s: eval session configured (pack_chunks=%d/%d, n_ctx=%u, n_batch=%u, op_offload=%d, split=%s, t_eval=%d, t_quant=%d, eff_cpus=%d)\n",
+            __func__, active_pack, total_chunks, cparams.n_ctx, cparams.n_batch, op_offload ? 1 : 0,
+            split_mode == LLAMA_SPLIT_MODE_ROW ? "row" : "layer", n_threads, n_quant_threads, eff_cpus);
     } else {
         const std::string actual_ref = ref_model_path.empty() ? work_model_path : ref_model_path;
         const bool same_model = (actual_ref == work_model_path);
@@ -1148,7 +1243,7 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
                    opts.tensor_buft_overrides, /*skip_determinism_check=*/false,
                    opts.pack_chunks, opts.op_offload, opts.n_quant_threads, opts.work_model_type,
-                   want_load_mtp)) {
+                   want_load_mtp, opts.split_mode)) {
         return false;
     }
 
@@ -2159,7 +2254,8 @@ bool quant_advisor_eval_gguf(const quant_advisor_eval_gguf_options & opts,
                    opts.n_gpu_layers, opts.n_threads, err, {},
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
                    opts.tensor_buft_overrides, /*skip_determinism_check=*/true,
-                   opts.pack_chunks, opts.op_offload)) {
+                   opts.pack_chunks, opts.op_offload, /*n_quant_threads_in=*/0, /*work_model_type=*/"",
+                   /*load_mtp=*/false, opts.split_mode)) {
         return false;
     }
     if (capture_only) {
@@ -2344,6 +2440,7 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
         sopts.skeleton_gguf_path = skel_path;
         sopts.baseline_type      = type_name;
         sopts.n_gpu_layers       = opts.n_gpu_layers;
+        sopts.split_mode         = opts.split_mode;
         sopts.n_quant_threads    = opts.n_quant_threads;
         sopts.ram_reserve_gib    = opts.ram_reserve_gib;
         sopts.vram_reserve_gib   = opts.vram_reserve_gib;
@@ -2354,17 +2451,19 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
         }
     }
 
-    const int hw_conc = std::max(1, (int) std::thread::hardware_concurrency());
-    const int nt      = opts.n_threads > 0 ? opts.n_threads : std::max(1, hw_conc - 1);
+    const int eff_cpus = detect_effective_cpus();
+    const int nt       = opts.n_threads > 0 ? opts.n_threads : ((opts.n_gpu_layers != 0) ? std::min(eff_cpus, 8) : std::max(1, eff_cpus - 1));
     const llama_vocab * vocab = llama_model_get_vocab(stream.model);
     const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
 
     // Helper: create context with packed chunks + flash attention + stream/imatrix callback.
     // Keeps n_batch == seq_ctx * p (so llama_decode accepts packed batches), caps n_ubatch <= 4096
     // for long-context imatrix to bound compute buffer VRAM, and auto-halves pack down to 1 on OOM.
-    auto make_ctx = [&](int32_t seq_ctx, int requested_pack, quant_advisor_imatrix_collector * col, int & actual_pack_out) -> llama_context * {
+    auto make_ctx = [&](int32_t seq_ctx, int requested_pack, quant_advisor_imatrix_collector * col, int & actual_pack_out, int max_chunks_hint = 24) -> llama_context * {
         stream.imatrix_collector = col;
-        int p = std::max(1, requested_pack);
+        int p = (requested_pack <= 0)
+            ? compute_auto_pack_chunks(seq_ctx, n_vocab, std::max(1, max_chunks_hint), /*need_all_logits=*/(col == nullptr))
+            : std::max(1, requested_pack);
         while (p >= 1) {
             llama_context_params cp  = llama_context_default_params();
             cp.n_ctx                 = (uint32_t) (seq_ctx * p);
@@ -2418,7 +2517,7 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
         collector.n_layer_nextn = (int32_t) inv.n_layer_nextn;
 
         int eff_pack = 1;
-        llama_context * lctx = make_ctx(seq_ctx, pack, &collector, eff_pack);
+        llama_context * lctx = make_ctx(seq_ctx, pack, &collector, eff_pack, max_chunks);
         if (!lctx) {
             err = "baseline: failed creating context for imatrix '" + label + "'";
             return false;
@@ -2495,7 +2594,7 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
         if (!opts.long_imatrix_path.empty()) {
             // At 4096+ tokens/chunk, pack=1 already saturates GPU Tensor Cores while keeping
             // KV cache and compute buffer VRAM 4x smaller than pack=4.
-            const int long_pack = (opts.long_ctx >= 4096) ? 1 : std::max(1, std::min(opts.pack_chunks, 2));
+            const int long_pack = (opts.long_ctx >= 4096) ? 1 : (opts.pack_chunks <= 0 ? 0 : std::max(1, std::min(opts.pack_chunks, 2)));
             const std::string dst = (im_dir / "long_ctx.imatrix").string();
             if (!collect_one_imatrix("long_ctx", opts.long_imatrix_path, dst, opts.long_ctx, opts.long_imatrix_chunks, long_pack)) {
                 return false;
@@ -2626,7 +2725,7 @@ bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std
     if (!capture_ref_set(opts.val_corpora, opts.val_ctx, opts.pack_chunks, (out_dir / "ref_val.bin").string())) {
         return false;
     }
-    const int val_long_pack = (opts.val_long_ctx >= 4096) ? 1 : std::max(1, std::min(opts.pack_chunks, 2));
+    const int val_long_pack = (opts.val_long_ctx >= 4096) ? 1 : (opts.pack_chunks <= 0 ? 0 : std::max(1, std::min(opts.pack_chunks, 2)));
     if (!capture_ref_set(opts.val_long_corpora, opts.val_long_ctx, val_long_pack, (out_dir / "ref_val_long.bin").string())) {
         return false;
     }

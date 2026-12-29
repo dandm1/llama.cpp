@@ -201,7 +201,8 @@ quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_opti
                    opts.n_gpu_layers, opts.n_threads, res.error, opts.source_opts,
                    opts.parse_special, opts.save_ref_logits_path, opts.load_ref_logits_path,
                    opts.tensor_buft_overrides, /*skip_determinism_check=*/false,
-                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads, opts.work_model_type)) {
+                   opts.pack_chunks, opts.op_offload, opts.n_quant_threads, opts.work_model_type,
+                   /*load_mtp=*/false, opts.split_mode)) {
         return res;
     }
 

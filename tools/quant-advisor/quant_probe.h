@@ -86,7 +86,8 @@ struct quant_advisor_eval_session {
               bool op_offload = true,
               int  n_quant_threads_in = 0,
               const std::string & work_model_type = "",
-              bool load_mtp = false);
+              bool load_mtp = false,
+              llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER);
 
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
@@ -122,9 +123,10 @@ struct quant_advisor_profile_options {
     int32_t n_ctx           = 512;
     int32_t n_batch         = 512;
     int32_t n_gpu_layers    = -1;
+    llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER;
     int     n_threads       = 0;
-    int     n_quant_threads = 0;     // 0 = hardware_concurrency() for CPU quantization
-    int     pack_chunks     = 1;     // >1 packs independent chunks as parallel seq_ids in one llama_decode
+    int     n_quant_threads = 0;     // 0 = auto (cgroup-aware, capped at 32)
+    int     pack_chunks     = 1;     // 0 = auto-size to fit free VRAM; >1 packs independent chunks in one llama_decode
     bool    op_offload      = true;  // false = run CPU-resident layers directly on CPU threads
     bool    probe_kv        = true;
     int32_t kv_eval_ctx     = 4096;
@@ -181,9 +183,10 @@ struct quant_advisor_baseline_options {
     int32_t                                val_long_ctx = 4096;
 
     int32_t n_gpu_layers    = 999;
+    llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER;
     int     n_threads       = 0;
     int     n_quant_threads = 0;
-    int     pack_chunks     = 6;
+    int     pack_chunks     = 0;     // 0 = auto-size to fit free VRAM; >1 explicit pack count
     bool    op_offload      = true;
     bool    parse_special   = false;
     bool    force_rerun     = false;
@@ -204,6 +207,7 @@ struct quant_advisor_eval_gguf_options {
     int32_t   n_ctx         = 512;
     int32_t   n_batch       = 512;
     int32_t   n_gpu_layers  = -1;
+    llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER;
     int       n_threads     = 0;
     int       pack_chunks   = 1;
     bool      op_offload    = true;

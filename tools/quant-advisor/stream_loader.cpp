@@ -536,7 +536,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     close();
     src_ref   = &src;
     imat_ref  = opts.imatrix;
-    n_threads = opts.n_quant_threads > 0 ? opts.n_quant_threads : std::max(1, (int) std::thread::hardware_concurrency());
+    n_threads = opts.n_quant_threads > 0 ? opts.n_quant_threads : std::min(32, std::max(1, (int) std::thread::hardware_concurrency()));
 
     resolved_type = quant_advisor_resolve_baseline_type(opts.baseline_type, src);
     const std::string resolved_name = ggml_type_name(resolved_type);
@@ -578,6 +578,7 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
     // 2. Load model header & tensor descriptors with no_alloc=true (0 weight bytes allocated!)
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers       = opts.n_gpu_layers;
+    mparams.split_mode         = opts.split_mode;
     mparams.load_mode          = LLAMA_LOAD_MODE_NONE;
     mparams.no_alloc           = true;
     mparams.load_mtp           = opts.load_mtp;
