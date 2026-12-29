@@ -1234,23 +1234,29 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
     bool use_window_bg = false;
     ggml_type window_bg_type = GGML_TYPE_COUNT;
     if (!opts.window_bg.empty() && opts.window_bg != "none" && opts.window_bg != "off") {
-        window_bg_type = quant_advisor_resolve_baseline_type(opts.window_bg, sess.source);
-        // Auto-collapse: if every movable group is ALREADY at window_bg_type (e.g. Q8_0/BF16 on 8xH200), skip windowing!
-        bool any_below_bg = false;
-        for (const auto & g : inv.groups) {
-            if (g.pinned) { continue; }
-            const auto it_bt = anchor->base_group_types.find(g.id);
-            const ggml_type cur_t = it_bt != anchor->base_group_types.end() ? quant_advisor_parse_type(it_bt->second) : GGML_TYPE_Q4_K;
-            if (cur_t != window_bg_type) {
-                any_below_bg = true;
-                break;
-            }
-        }
-        if (any_below_bg) {
-            use_window_bg = true;
+        const bool is_auto_bg = (opts.window_bg == "auto" || opts.window_bg == "AUTO");
+        if (is_auto_bg && anchor->base_metrics.overall.mean_kld < 1e-3) {
+            LOG_INF("%s: --window-bg=%s auto-collapsed to no-op (working anchor already matches reference logits, mean_kld=%.6e)\n",
+                __func__, opts.window_bg.c_str(), anchor->base_metrics.overall.mean_kld);
         } else {
-            LOG_INF("%s: --window-bg=%s auto-collapsed to no-op (working anchor is already at %s)\n",
-                __func__, opts.window_bg.c_str(), ggml_type_name(window_bg_type));
+            window_bg_type = quant_advisor_resolve_baseline_type(opts.window_bg, sess.source);
+            // Auto-collapse: if every movable group is ALREADY at window_bg_type (e.g. Q8_0/BF16 on 8xH200), skip windowing!
+            bool any_below_bg = false;
+            for (const auto & g : inv.groups) {
+                if (g.pinned) { continue; }
+                const auto it_bt = anchor->base_group_types.find(g.id);
+                const ggml_type cur_t = it_bt != anchor->base_group_types.end() ? quant_advisor_parse_type(it_bt->second) : GGML_TYPE_Q4_K;
+                if (cur_t != window_bg_type) {
+                    any_below_bg = true;
+                    break;
+                }
+            }
+            if (any_below_bg) {
+                use_window_bg = true;
+            } else {
+                LOG_INF("%s: --window-bg=%s auto-collapsed to no-op (working anchor is already at %s)\n",
+                    __func__, opts.window_bg.c_str(), ggml_type_name(window_bg_type));
+            }
         }
     }
 
