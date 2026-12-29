@@ -378,11 +378,11 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
     };
     std::map<bool, seed_state> last_seed;
 
-    // three probes per (ubatch, drafting) measure context per layer, layer/store/copy compute buffers, and scratch
+    // three probes per (ubatch, drafting) measure context per layer, layer/store/copy compute buffers, and layer/store scratch
     struct overhead_model {
         bool ok = false;
         std::vector<std::string> names;
-        std::vector<int64_t> free, margin, scratch, compute_layers, compute_copies, compute_store;
+        std::vector<int64_t> free, margin, scratch_layers, scratch_store, compute_layers, compute_copies, compute_store;
         std::vector<int64_t> copies_ref_bytes;
         int64_t ctx_per_layer            = 0;
         int64_t ctx_per_draft_layer      = 0;
@@ -447,7 +447,8 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         m.names.resize(nd);
         m.free.assign(nd, 0);
         m.margin.assign(nd, 0);
-        m.scratch.assign(nd, 0);
+        m.scratch_layers.assign(nd, 0);
+        m.scratch_store.assign(nd, -1);
         m.compute_layers.assign(nd, 0);
         m.compute_copies.assign(nd, 0);
         m.compute_store.assign(nd, -1);
@@ -459,7 +460,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             m.names[d]          = p1.devices[d].name;
             m.free[d]           = p1.devices[d].free;
             m.margin[d]         = p1.devices[d].margin;
-            m.scratch[d]        = (int64_t) p1.devices[d].scratch;
+            m.scratch_layers[d] = (int64_t) p1.devices[d].scratch;
             m.compute_layers[d] = (int64_t) p1.devices[d].compute;
             ctx_sum            += (int64_t) p1.devices[d].context;
         }
@@ -494,7 +495,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             int64_t max_copies = 0;
             for (size_t d = 0; d < nd && d < pb.devices.size(); d++) {
                 m.compute_copies[d] = std::max<int64_t>(0, (int64_t) pb.devices[d].compute - m.compute_layers[d]);
-                m.scratch[d]        = std::max<int64_t>(m.scratch[d], (int64_t) pb.devices[d].scratch);
+                m.scratch_layers[d] = std::max<int64_t>(m.scratch_layers[d], (int64_t) pb.devices[d].scratch);
                 max_copies          = std::max(max_copies, m.compute_copies[d]);
             }
             for (size_t d = 0; d < nd; d++) {
@@ -535,17 +536,23 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
             }
             const fit_advisor_projection & ps = S.probe_alloc(a2, cell_name(part_store, ub, slots) + (draft ? "-mtp" : "") + "-store");
             if (ps.ok) {
-                int64_t measured_store = -1;
+                int64_t measured_store_cmp = -1;
+                int64_t measured_store_scr = -1;
                 for (size_t d = 0; d < nd && d < ps.devices.size(); d++) {
                     if (pt2[d] + pd2[d] == 0 && ps.devices[d].model > 0) {
-                        m.compute_store[d] = std::max<int64_t>(0, (int64_t) ps.devices[d].compute + (int64_t) ps.devices[d].scratch - m.scratch[d]);
-                        measured_store = std::max(measured_store, m.compute_store[d]);
+                        m.compute_store[d] = (int64_t) ps.devices[d].compute;
+                        m.scratch_store[d] = (int64_t) ps.devices[d].scratch;
+                        measured_store_cmp = std::max(measured_store_cmp, m.compute_store[d]);
+                        measured_store_scr = std::max(measured_store_scr, m.scratch_store[d]);
                     }
                 }
-                if (measured_store >= 0) {
+                if (measured_store_cmp >= 0) {
                     for (size_t d = 0; d < nd; d++) {
                         if (m.compute_store[d] < 0) {
-                            m.compute_store[d] = measured_store;
+                            m.compute_store[d] = measured_store_cmp;
+                        }
+                        if (m.scratch_store[d] < 0) {
+                            m.scratch_store[d] = measured_store_scr;
                         }
                     }
                 }
@@ -554,6 +561,9 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         for (size_t d = 0; d < nd; d++) {
             if (m.compute_store[d] < 0) {
                 m.compute_store[d] = *std::max_element(m.compute_layers.begin(), m.compute_layers.end());
+            }
+            if (m.scratch_store[d] < 0) {
+                m.scratch_store[d] = m.scratch_layers[d];
             }
         }
         m.ok = true;
@@ -614,7 +624,8 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                 ? std::min(1.0, (double) copied[d] / (double) m.copies_ref_bytes[d]) : 0.0;
             pd.compute = n_layers_d > 0 ? (size_t) (m.compute_layers[d] + copy_share * m.compute_copies[d])
                                         : (weights[d] > 0 ? (size_t) m.compute_store[d] : 0);
-            pd.scratch = (size_t) m.scratch[d];
+            pd.scratch = n_layers_d > 0 ? (size_t) m.scratch_layers[d]
+                                        : (weights[d] > 0 ? (size_t) m.scratch_store[d] : 0);
         }
         if (a.no_kv_offload) {
             uint32_t tot_t = ct, tot_d = cd_dft;
@@ -632,7 +643,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
     auto budget_of = [&](const overhead_model & m) {
         std::vector<int64_t> b(nd, 0);
         for (size_t d = 0; d < nd; d++) {
-            b[d] = m.free[d] - m.scratch[d] - m.margin[d] - (int64_t) (64 * UNIT);
+            b[d] = m.free[d] - m.margin[d] - (int64_t) (64 * UNIT);
         }
         return b;
     };
@@ -657,10 +668,16 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         in.wl   = &wl;
         in.base = base;
         in.groups               = S.build_groups(wl);
+        std::vector<int64_t> total_layers(nd, 0);
+        std::vector<int64_t> total_store(nd, 0);
+        for (size_t d = 0; d < nd; d++) {
+            total_layers[d] = m.compute_layers[d] + m.scratch_layers[d];
+            total_store[d]  = m.compute_store[d]  + m.scratch_store[d];
+        }
         in.budget               = budget_override ? *budget_override : budget_of(m);
-        in.compute_layers       = m.compute_layers;
+        in.compute_layers       = std::move(total_layers);
         in.compute_copies       = m.compute_copies;
-        in.compute_store        = m.compute_store;
+        in.compute_store        = std::move(total_store);
         in.copies_ref_bytes     = m.copies_ref_bytes;
         in.ctx_per_layer        = m.ctx_per_layer;
         in.ctx_per_draft_layer  = m.ctx_per_draft_layer;
@@ -741,7 +758,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
         auto fits = [&](const fit_advisor_projection & pj) {
             for (size_t d = 0; d < nd && d < pj.devices.size(); d++) {
                 const auto & pd = pj.devices[d];
-                if ((int64_t) (pd.model + pd.context + pd.compute) > budget[d]) {
+                if ((int64_t) (pd.model + pd.context + pd.compute + pd.scratch) > budget[d]) {
                     return false;
                 }
             }
@@ -890,7 +907,7 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                 const int64_t deficit = pj.devices[d].margin - pj.devices[d].projected_free();
                 if (deficit > 0) {
                     const auto & md = mod_pj.devices[d];
-                    const int64_t placed = (int64_t) (md.model + md.context + md.compute);
+                    const int64_t placed = (int64_t) (md.model + md.context + md.compute + md.scratch);
                     budget[d] = std::min(budget[d], placed) - deficit - (int64_t) (32 * UNIT);
                     over = true;
                     LOG_INF("%s: %s is %.0f MiB over on probe, re-solving with less room there\n",
