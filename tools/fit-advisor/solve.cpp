@@ -2250,6 +2250,285 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 u_qi[u]      = best_qi;
             }
 
+            // Step 4b: Fast local 1-for-1 GPU<->CPU placement-unit swap polish (~2 ms):
+            // Swaps a less KLD-sensitive GPU placement unit with a more sensitive CPU placement unit
+            // (re-optimizing both units' quant tiers for their new device) whenever strictly feasible & better.
+            if (in.max_unit_changes == 0 && cpu_allowed_global && !enforce_gpu_only && nd > 0 && np > 1) {
+                auto pu_excursion_us = [&](size_t p, size_t dev, bool gen_only) -> double {
+                    double t = gen_only ? pu_fixed_gen_us[p * nk + dev] : pu_fixed_req_us[p * nk + dev];
+                    const int hb = in.placement_units[p].home_block;
+                    if (hb >= 0 && (size_t) hb < nb) {
+                        const size_t h = b_home[(size_t) hb];
+                        if (dev == nd) {
+                            t += gen_only ? zcpu_gen_us[p * nk + h] : zcpu_req_us[p * nk + h];
+                        } else if (dev != h) {
+                            t += gen_only ? away_gen_us[p * nd + dev] : away_req_us[p * nd + dev];
+                        }
+                    }
+                    return t;
+                };
+
+                for (int sw = 0; sw < 16; sw++) {
+                    const double base_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us);
+                    double best_dobj = 1e-7;
+                    int best_pg = -1, best_pc = -1;
+                    std::vector<size_t> best_pg_qis, best_pc_qis;
+
+                    for (size_t pg = 0; pg < np; pg++) {
+                        const size_t d = p_dev[pg];
+                        if (d >= nd || pu_units[pg].empty()) { continue; }
+                        // Current contribution of pg on GPU d
+                        int64_t pg_old_b = 0;
+                        double pg_old_gen = pu_excursion_us(pg, d, true);
+                        double pg_old_req = pu_excursion_us(pg, d, false);
+                        double pg_old_kld = 0.0, pg_old_p95 = 0.0, pg_old_t1 = 0.0;
+                        for (const size_t u : pu_units[pg]) {
+                            const int wid = unit_folded[u] ? -1 : find_wid(u, d, u_qi[u]);
+                            if (wid >= 0) {
+                                const auto & wv = w_vars[(size_t) wid];
+                                pg_old_b   += (int64_t) wv.bytes;
+                                pg_old_gen += wv.gen_us;
+                                pg_old_req += wv.req_us;
+                                pg_old_kld += wv.kld;
+                                pg_old_p95 += wv.p95;
+                                pg_old_t1  += wv.top1;
+                            } else {
+                                pg_old_b += (int64_t) in.quant_units[u].options[u_qi[u]].bytes;
+                            }
+                        }
+
+                        // Target quant for pg on CPU: match ~same tier or step down to keep speed/RAM feasible
+                        std::vector<size_t> pg_cpu_qis(pu_units[pg].size());
+                        int64_t pg_new_b = 0;
+                        double pg_new_gen = pu_excursion_us(pg, nd, true);
+                        double pg_new_req = pu_excursion_us(pg, nd, false);
+                        double pg_new_kld = 0.0, pg_new_p95 = 0.0, pg_new_t1 = 0.0;
+                        bool pg_cpu_ok = true;
+                        for (size_t i = 0; i < pu_units[pg].size(); i++) {
+                            const size_t u = pu_units[pg][i];
+                            const size_t qi = unit_folded[u] ? 0 : min_bytes_qi[u];
+                            pg_cpu_qis[i] = qi;
+                            const int wid = unit_folded[u] ? -1 : find_wid(u, nd, qi);
+                            if (!unit_folded[u] && wid < 0) { pg_cpu_ok = false; break; }
+                            if (wid >= 0) {
+                                const auto & wv = w_vars[(size_t) wid];
+                                pg_new_b   += (int64_t) wv.bytes;
+                                pg_new_gen += wv.gen_us;
+                                pg_new_req += wv.req_us;
+                                pg_new_kld += wv.kld;
+                                pg_new_p95 += wv.p95;
+                                pg_new_t1  += wv.top1;
+                            } else {
+                                pg_new_b += (int64_t) in.quant_units[u].options[qi].bytes;
+                            }
+                        }
+                        if (!pg_cpu_ok) { continue; }
+
+                        const int64_t d_avail = in.budget[d] - (used_b[d] - pg_old_b) - gpu_overhead(d, has_l[d], has_a[d], c_share[d]);
+
+                        for (size_t pc = 0; pc < np; pc++) {
+                            if (p_dev[pc] != nd || in.placement_units[pc].allow_cpu_only || pu_units[pc].empty()) { continue; }
+                            // Only swap same or higher exec_count onto GPU to avoid hurting speed
+                            const uint32_t eg = in.placement_units[pg].layer < inv.layers.size() ? inv.layers[in.placement_units[pg].layer].exec_count : 1u;
+                            const uint32_t ec = in.placement_units[pc].layer < inv.layers.size() ? inv.layers[in.placement_units[pc].layer].exec_count : 1u;
+                            if (ec < eg) { continue; }
+
+                            int64_t pc_old_b = 0;
+                            double pc_old_gen = pu_excursion_us(pc, nd, true);
+                            double pc_old_req = pu_excursion_us(pc, nd, false);
+                            double pc_old_kld = 0.0, pc_old_p95 = 0.0, pc_old_t1 = 0.0;
+                            for (const size_t u : pu_units[pc]) {
+                                const int wid = unit_folded[u] ? -1 : find_wid(u, nd, u_qi[u]);
+                                if (wid >= 0) {
+                                    const auto & wv = w_vars[(size_t) wid];
+                                    pc_old_b   += (int64_t) wv.bytes;
+                                    pc_old_gen += wv.gen_us;
+                                    pc_old_req += wv.req_us;
+                                    pc_old_kld += wv.kld;
+                                    pc_old_p95 += wv.p95;
+                                    pc_old_t1  += wv.top1;
+                                } else {
+                                    pc_old_b += (int64_t) in.quant_units[u].options[u_qi[u]].bytes;
+                                }
+                            }
+
+                            // Pack pc on GPU d at highest quality that fits in d_avail
+                            std::vector<size_t> pc_gpu_qis(pu_units[pc].size());
+                            int64_t pc_new_b = 0;
+                            bool pc_fit = true;
+                            for (size_t i = 0; i < pu_units[pc].size(); i++) {
+                                const size_t u = pu_units[pc][i];
+                                const size_t qi = unit_folded[u] ? 0 : min_bytes_qi[u];
+                                pc_gpu_qis[i] = qi;
+                                pc_new_b += (int64_t) in.quant_units[u].options[qi].bytes;
+                            }
+                            if (pc_new_b > d_avail) { continue; }
+                            // Greedily upgrade pc's units inside d_avail
+                            for (size_t i = 0; i < pu_units[pc].size(); i++) {
+                                const size_t u = pu_units[pc][i];
+                                if (unit_folded[u]) { continue; }
+                                const int64_t rem = d_avail - pc_new_b;
+                                const int64_t cur_ub = (int64_t) in.quant_units[u].options[pc_gpu_qis[i]].bytes;
+                                size_t best_q = pc_gpu_qis[i];
+                                double best_k = in.quant_units[u].options[best_q].mean_kld;
+                                for (size_t qi = 0; qi < in.quant_units[u].options.size(); qi++) {
+                                    if (find_wid(u, d, qi) < 0) { continue; }
+                                    const int64_t nb_u = (int64_t) in.quant_units[u].options[qi].bytes;
+                                    if (nb_u - cur_ub <= rem && in.quant_units[u].options[qi].mean_kld < best_k - 1e-12) {
+                                        best_k = in.quant_units[u].options[qi].mean_kld;
+                                        best_q = qi;
+                                    }
+                                }
+                                pc_new_b += (int64_t) in.quant_units[u].options[best_q].bytes - cur_ub;
+                                pc_gpu_qis[i] = best_q;
+                            }
+
+                            double pc_new_gen = pu_excursion_us(pc, d, true);
+                            double pc_new_req = pu_excursion_us(pc, d, false);
+                            double pc_new_kld = 0.0, pc_new_p95 = 0.0, pc_new_t1 = 0.0;
+                            for (size_t i = 0; i < pu_units[pc].size(); i++) {
+                                const size_t u = pu_units[pc][i];
+                                const int wid = unit_folded[u] ? -1 : find_wid(u, d, pc_gpu_qis[i]);
+                                if (!unit_folded[u] && wid < 0) { pc_fit = false; break; }
+                                if (wid >= 0) {
+                                    const auto & wv = w_vars[(size_t) wid];
+                                    pc_new_gen += wv.gen_us;
+                                    pc_new_req += wv.req_us;
+                                    pc_new_kld += wv.kld;
+                                    pc_new_p95 += wv.p95;
+                                    pc_new_t1  += wv.top1;
+                                }
+                            }
+                            if (!pc_fit) { continue; }
+
+                            // Also check if pg on CPU can upgrade slightly within CPU RAM & speed slack!
+                            const int64_t new_cpu_b = used_b[nd] - pc_old_b + pg_new_b;
+                            if (in.host_budget >= 0 && new_cpu_b > in.host_budget) { continue; }
+                            double new_gen = cur_gen_us - pg_old_gen - pc_old_gen + pg_new_gen + pc_new_gen;
+                            double new_req = cur_req_us - pg_old_req - pc_old_req + pg_new_req + pc_new_req;
+                            if (new_gen > max_step_us_lim || new_req > max_req_us_lim) { continue; }
+
+                            // Try upgrading pg_cpu_qis with leftover speed & RAM slack
+                            int64_t cpu_rem = (in.host_budget >= 0) ? (in.host_budget - new_cpu_b) : (int64_t) 1e18;
+                            std::vector<size_t> try_pg_qis = pg_cpu_qis;
+                            double try_pg_kld = pg_new_kld, try_pg_p95 = pg_new_p95, try_pg_t1 = pg_new_t1;
+                            for (size_t i = 0; i < pu_units[pg].size(); i++) {
+                                const size_t u = pu_units[pg][i];
+                                if (unit_folded[u]) { continue; }
+                                const auto & wc = w_vars[(size_t) find_wid(u, nd, try_pg_qis[i])];
+                                size_t best_q = try_pg_qis[i];
+                                double best_k = wc.kld;
+                                for (size_t qi = 0; qi < in.quant_units[u].options.size(); qi++) {
+                                    const int wid = find_wid(u, nd, qi);
+                                    if (wid < 0) { continue; }
+                                    const auto & wn = w_vars[(size_t) wid];
+                                    const int64_t db = (int64_t) wn.bytes - (int64_t) wc.bytes;
+                                    if (db <= cpu_rem &&
+                                        new_gen + (wn.gen_us - wc.gen_us) <= max_step_us_lim &&
+                                        new_req + (wn.req_us - wc.req_us) <= max_req_us_lim &&
+                                        wn.kld < best_k - 1e-12) {
+                                        best_k = wn.kld;
+                                        best_q = qi;
+                                    }
+                                }
+                                if (best_q != try_pg_qis[i]) {
+                                    const auto & wn = w_vars[(size_t) find_wid(u, nd, best_q)];
+                                    cpu_rem    -= (int64_t) wn.bytes - (int64_t) wc.bytes;
+                                    new_gen    += wn.gen_us - wc.gen_us;
+                                    new_req    += wn.req_us - wc.req_us;
+                                    try_pg_kld += wn.kld  - wc.kld;
+                                    try_pg_p95 += wn.p95  - wc.p95;
+                                    try_pg_t1  += wn.top1 - wc.top1;
+                                    try_pg_qis[i] = best_q;
+                                }
+                            }
+
+                            // Check copy_share impact if pg moves to CPU
+                            const int hb_g = in.placement_units[pg].home_block;
+                            if (hb_g >= 0 && (size_t) hb_g < nb) {
+                                const size_t hg = b_home[(size_t) hb_g];
+                                if (hg < nd && in.copies_ref_bytes[hg] > 0) {
+                                    const double cs_need = std::max(c_share[hg], std::min(1.0, (double) in.placement_units[pg].max_bytes_ref / (double) in.copies_ref_bytes[hg]));
+                                    const int64_t hg_used = (hg == d) ? (used_b[d] - pg_old_b + pc_new_b) : used_b[hg];
+                                    if (hg_used + gpu_overhead(hg, has_l[hg], has_a[hg], cs_need) > in.budget[hg]) { continue; }
+                                }
+                            }
+
+                            const double cand_obj = eval_obj(
+                                cur_kld  - pg_old_kld - pc_old_kld + try_pg_kld + pc_new_kld,
+                                cur_p95  - pg_old_p95 - pc_old_p95 + try_pg_p95 + pc_new_p95,
+                                cur_top1 - pg_old_t1  - pc_old_t1  + try_pg_t1  + pc_new_t1,
+                                new_req);
+                            const double dobj = base_obj - cand_obj;
+                            if (dobj > best_dobj) {
+                                best_dobj   = dobj;
+                                best_pg     = (int) pg;
+                                best_pc     = (int) pc;
+                                best_pg_qis = std::move(try_pg_qis);
+                                best_pc_qis = std::move(pc_gpu_qis);
+                            }
+                        }
+                    }
+
+                    if (best_pg < 0 || best_pc < 0) { break; }
+                    // Apply winning swap and recompute exact state
+                    const size_t pg = (size_t) best_pg;
+                    const size_t pc = (size_t) best_pc;
+                    const size_t d  = p_dev[pg];
+                    // Subtract old
+                    cur_gen_us -= pu_excursion_us(pg, d, true)  + pu_excursion_us(pc, nd, true);
+                    cur_req_us -= pu_excursion_us(pg, d, false) + pu_excursion_us(pc, nd, false);
+                    for (const size_t u : pu_units[pg]) {
+                        const int wid = unit_folded[u] ? -1 : find_wid(u, d, u_qi[u]);
+                        if (wid >= 0) {
+                            const auto & wv = w_vars[(size_t) wid];
+                            used_b[d] -= (int64_t) wv.bytes; cur_gen_us -= wv.gen_us; cur_req_us -= wv.req_us;
+                            cur_kld -= wv.kld; cur_p95 -= wv.p95; cur_top1 -= wv.top1;
+                        } else { used_b[d] -= (int64_t) in.quant_units[u].options[u_qi[u]].bytes; }
+                    }
+                    for (const size_t u : pu_units[pc]) {
+                        const int wid = unit_folded[u] ? -1 : find_wid(u, nd, u_qi[u]);
+                        if (wid >= 0) {
+                            const auto & wv = w_vars[(size_t) wid];
+                            used_b[nd] -= (int64_t) wv.bytes; cur_gen_us -= wv.gen_us; cur_req_us -= wv.req_us;
+                            cur_kld -= wv.kld; cur_p95 -= wv.p95; cur_top1 -= wv.top1;
+                        } else { used_b[nd] -= (int64_t) in.quant_units[u].options[u_qi[u]].bytes; }
+                    }
+                    // Commit new devices & quants
+                    p_dev[pg] = nd;
+                    p_dev[pc] = d;
+                    cur_gen_us += pu_excursion_us(pg, nd, true)  + pu_excursion_us(pc, d, true);
+                    cur_req_us += pu_excursion_us(pg, nd, false) + pu_excursion_us(pc, d, false);
+                    for (size_t i = 0; i < pu_units[pg].size(); i++) {
+                        const size_t u = pu_units[pg][i];
+                        u_qi[u] = best_pg_qis[i];
+                        const int wid = unit_folded[u] ? -1 : find_wid(u, nd, u_qi[u]);
+                        if (wid >= 0) {
+                            const auto & wv = w_vars[(size_t) wid];
+                            used_b[nd] += (int64_t) wv.bytes; cur_gen_us += wv.gen_us; cur_req_us += wv.req_us;
+                            cur_kld += wv.kld; cur_p95 += wv.p95; cur_top1 += wv.top1;
+                        } else { used_b[nd] += (int64_t) in.quant_units[u].options[u_qi[u]].bytes; }
+                    }
+                    for (size_t i = 0; i < pu_units[pc].size(); i++) {
+                        const size_t u = pu_units[pc][i];
+                        u_qi[u] = best_pc_qis[i];
+                        const int wid = unit_folded[u] ? -1 : find_wid(u, d, u_qi[u]);
+                        if (wid >= 0) {
+                            const auto & wv = w_vars[(size_t) wid];
+                            used_b[d] += (int64_t) wv.bytes; cur_gen_us += wv.gen_us; cur_req_us += wv.req_us;
+                            cur_kld += wv.kld; cur_p95 += wv.p95; cur_top1 += wv.top1;
+                        } else { used_b[d] += (int64_t) in.quant_units[u].options[u_qi[u]].bytes; }
+                    }
+                    const int hb_g = in.placement_units[pg].home_block;
+                    if (hb_g >= 0 && (size_t) hb_g < nb) {
+                        const size_t hg = b_home[(size_t) hb_g];
+                        if (hg < nd && in.copies_ref_bytes[hg] > 0) {
+                            c_share[hg] = std::max(c_share[hg], std::min(1.0, (double) in.placement_units[pg].max_bytes_ref / (double) in.copies_ref_bytes[hg]));
+                        }
+                    }
+                }
+            }
+
             // Step 5: Verify full primal feasibility and track the best-objective seed
             bool seed_ok = true;
             for (size_t d = 0; d < nd; d++) {

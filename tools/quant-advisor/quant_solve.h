@@ -41,10 +41,11 @@ struct quant_advisor_solve_options {
     std::map<std::string, double> corpus_weights;        // e.g. {"poetry": 2.0, "literature": 2.0, "code": 0.5}
 
     // Soft-gate hinge penalties (slack variables s_m >= 0 added linearly to HiGHS objective)
-    double                        p95_kld_threshold   = 0.15;
-    double                        p95_kld_penalty     = 5.0;
-    double                        top1_drop_threshold = 0.06;
-    double                        top1_drop_penalty   = 10.0;
+    // Calibrated as collapse guardrails so mean_kld drives quant allocation rather than noisy additive top1_drop.
+    double                        p95_kld_threshold   = 0.30;
+    double                        p95_kld_penalty     = 1.0;
+    double                        top1_drop_threshold = 0.18;
+    double                        top1_drop_penalty   = 1.0;
 
     // Optional Trust-Region constraint: limit how many groups may change from prev_group_types
     std::map<std::string, std::string> prev_group_types;

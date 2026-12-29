@@ -356,7 +356,9 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--pareto" && i + 1 < argc)          { pareto_n  = std::stoi(argv[++i]); }
         else if (a == "--corpus-weight" && i + 1 < argc)   { opts.corpus_weights = parse_weights(argv[++i]); }
         else if (a == "--p95-thresh" && i + 1 < argc)      { opts.p95_kld_threshold   = std::stod(argv[++i]); }
+        else if (a == "--p95-penalty" && i + 1 < argc)     { opts.p95_kld_penalty     = std::stod(argv[++i]); }
         else if (a == "--top1-thresh" && i + 1 < argc)     { opts.top1_drop_threshold = std::stod(argv[++i]); }
+        else if (a == "--top1-penalty" && i + 1 < argc)    { opts.top1_drop_penalty   = std::stod(argv[++i]); }
         else if (a == "--ladder" && i + 1 < argc)          { opts.ladder = quant_advisor_parse_ladder(argv[++i]); }
         else if (a == "--anchor" && i + 1 < argc)          { opts.anchor_name = argv[++i]; }
         else if (a == "--no-mtp")                          { opts.allow_mtp = false; }
