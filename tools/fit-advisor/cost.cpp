@@ -327,17 +327,24 @@ static fit_advisor_tensor_use use_at(const fit_advisor_graph_profile & gp, size_
     return u;
 }
 
+static double layer_exec_mul(const fit_advisor_inventory & inv, int32_t layer) {
+    return (layer >= 0 && (size_t) layer < inv.layers.size())
+        ? (double) std::max<uint32_t>(1u, inv.layers[(size_t) layer].exec_count)
+        : 1.0;
+}
+
 double fit_advisor_tensor_request_us(const fit_advisor_inventory & inv, const fit_advisor_graph_profile & gp, size_t tensor_idx, int dev_idx,
                                      const std::vector<fit_advisor_cost_device> & devices, const fit_advisor_workload & wl, uint32_t n_slots, int home_idx) {
     const uint32_t batch_gen = std::max<uint32_t>(1, std::min(wl.concurrency, n_slots));
     const uint32_t n_ub      = std::max<uint32_t>(1, wl.n_ubatch);
     const double n_pp_steps  = std::ceil((double) wl.prompt_tokens / n_ub);
     const fit_advisor_tensor & t = inv.tensors[tensor_idx];
+    const double exec_mul    = layer_exec_mul(inv, t.layer);
     const fit_advisor_tensor_use & u_pp = tensor_idx < gp.use_pp.size() ? gp.use_pp[tensor_idx] : fit_advisor_tensor_use{};
     const bool is_mtp = inv.is_draft(tensor_idx);
     // a draft that attends over the target's KV cache does not decode the prompt
     const double pp_us = is_mtp && inv.draft_shares_kv() ? 0.0
-        : n_pp_steps * fit_advisor_tensor_cost_us(inv, t, u_pp, dev_idx, devices, n_ub, home_idx, &wl);
+        : exec_mul * n_pp_steps * fit_advisor_tensor_cost_us(inv, t, u_pp, dev_idx, devices, n_ub, home_idx, &wl);
 
     if (is_mtp && !wl.use_mtp) {
         return pp_us;
@@ -352,7 +359,7 @@ double fit_advisor_tensor_request_us(const fit_advisor_inventory & inv, const fi
     const double n_steps = wl.gen_tokens / wl.tokens_per_step(depth);
     const uint32_t batch_rows = batch_gen * (1 + depth);
     auto run_us = [&](uint32_t batch) {
-        return fit_advisor_tensor_cost_us(inv, t, use_at(gp, tensor_idx, batch), dev_idx, devices, batch, home_idx, &wl);
+        return exec_mul * fit_advisor_tensor_cost_us(inv, t, use_at(gp, tensor_idx, batch), dev_idx, devices, batch, home_idx, &wl);
     };
     if (!is_mtp) {
         return n_steps * run_us(batch_rows) + pp_us;
@@ -423,7 +430,7 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             }
             const fit_advisor_tensor_use & use = uses[i];
             const int home = alloc.layer_device(inv.home_layer(i), n_layer_all);
-            weights += tensor_us(inv, t, use, alloc.tensor_device[i], devices, batch, c.error, home, &wl);
+            weights += layer_exec_mul(inv, t.layer) * tensor_us(inv, t, use, alloc.tensor_device[i], devices, batch, c.error, home, &wl);
         }
 
         // attention: the KV bytes each device holds for this candidate, scaled by fill and active slots; the MTP layers
@@ -502,7 +509,7 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
         // excursions: tensors away from their layer's device, in graph order; consecutive away ops on the same device
         // share one excursion, anything else in between starts a new one. each excursion moves its first op's inputs
         // out and its last op's output back
-        struct away_op { int node_idx; int dev; int home; size_t act_bytes; };
+        struct away_op { int node_idx; int dev; int home; size_t act_bytes; double exec_mul; };
         std::vector<away_op> aways;
         for (size_t i = 0; i < inv.tensors.size() && i < uses.size(); i++) {
             const auto & t = inv.tensors[i];
@@ -514,17 +521,18 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             if (dev == home) {
                 continue;
             }
+            const double emul = layer_exec_mul(inv, t.layer);
             if (dev == fit_advisor_allocation::DEV_CPU) {
                 const int taker = fit_advisor_offload_taker(devices, batch, home, &wl);
                 if (taker == home) {
                     continue; // offloaded to the layer's own device, no split
                 }
                 if (taker >= 0) {
-                    aways.push_back({ uses[i].node_idx, taker, home, uses[i].act_bytes }); // a trip to the taking device
+                    aways.push_back({ uses[i].node_idx, taker, home, uses[i].act_bytes, emul }); // a trip to the taking device
                     continue;
                 }
             }
-            aways.push_back({ uses[i].node_idx, dev, home, uses[i].act_bytes });
+            aways.push_back({ uses[i].node_idx, dev, home, uses[i].act_bytes, emul });
         }
         std::sort(aways.begin(), aways.end(), [](const away_op & a, const away_op & b) { return a.node_idx < b.node_idx; });
         for (size_t k = 0; k < aways.size();) {
@@ -532,14 +540,16 @@ fit_advisor_cost fit_advisor_cost_estimate(const fit_advisor_inventory & inv, co
             while (j + 1 < aways.size() && aways[j + 1].dev == aways[k].dev && aways[j + 1].node_idx <= aways[j].node_idx + 2) {
                 j++;
             }
+            const double emul = aways[k].exec_mul;
             // the excursion as measured for the pair (or two hops), plus the per-split extra and the op's own bytes
-            boundary += fit_advisor_excursion_us(inv, devices, pairs, aways[k].home, aways[k].dev, batch) + wl.split_extra_us;
-            n_splits_last++;
+            double exc_us = fit_advisor_excursion_us(inv, devices, pairs, aways[k].home, aways[k].dev, batch) + wl.split_extra_us;
+            n_splits_last += (uint32_t) std::max(1.0, emul);
             const size_t a = aways[k].home < 0 ? devices.size() - 1 : (size_t) aways[k].home;
             const size_t b = aways[k].dev  < 0 ? devices.size() - 1 : (size_t) aways[k].dev;
             if (a < pairs.size() && b < pairs[a].size() && pairs[a][b].gb_s > 0) {
-                boundary += (double) (aways[k].act_bytes + aways[j].act_bytes) / (pairs[a][b].gb_s * 1e9) * 1e6;
+                exc_us += (double) (aways[k].act_bytes + aways[j].act_bytes) / (pairs[a][b].gb_s * 1e9) * 1e6;
             }
+            boundary += emul * exc_us;
             k = j + 1;
         }
     };

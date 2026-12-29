@@ -280,6 +280,8 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
 
     std::vector<double> group_cost(ng * nk * nk, 0.0);
     for (size_t g = 0; g < ng; g++) {
+        const double exec_mul = groups[g].layer < inv.layers.size()
+            ? (double) std::max<uint32_t>(1u, inv.layers[groups[g].layer].exec_count) : 1.0;
         for (size_t h = 0; h < nk; h++) {
             const int home_dev = dev_of(h);
             for (size_t k = 0; k < nk; k++) {
@@ -288,8 +290,8 @@ fit_advisor_solve_result fit_advisor_solve_placement(const fit_advisor_solve_inp
                 for (const size_t i : groups[g].idx) {
                     c += fit_advisor_tensor_request_us(inv, gp, i, dev, devices, wl, n_slots, home_dev);
                 }
-                c += n_gen * excursion_at(home_dev, dev, batch_ver, act_ver[g])
-                   + n_pp  * excursion_at(home_dev, dev, n_ub,      act_pp[g]);
+                c += exec_mul * (n_gen * excursion_at(home_dev, dev, batch_ver, act_ver[g])
+                               + n_pp  * excursion_at(home_dev, dev, n_ub,      act_pp[g]));
                 group_cost[(g * nk + h) * nk + k] = c;
             }
         }
