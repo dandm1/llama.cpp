@@ -556,7 +556,33 @@ def main() -> int:
             for name, ti in shard.items():
                 req = tensor_types.get(name)
                 if req is None and len(ti.shape) >= 2 and name.endswith(".weight"):
-                    if not any(k in name for k in ("_norm", "ssm_conv1d", "ssm_alpha", "ssm_beta", "loop_gate_", "ffn_gate_inp", "exp_probs_b", "enorm", "hnorm", "indexer.")):
+                    if not any(
+                        k in name
+                        for k in (
+                            "_norm",
+                            "ssm_conv1d",
+                            "ssm_alpha",
+                            "ssm_beta",
+                            "ssm_f_a",
+                            "ssm_f_b",
+                            "ssm_g_a",
+                            "ssm_g_b",
+                            "loop_gate_",
+                            "ffn_gate_inp",
+                            "exp_probs_b",
+                            "enorm",
+                            "hnorm",
+                            "indexer.",
+                            "indexer_compressor",
+                            "hc_",
+                            "engram_gate",
+                            "engram_kv_b",
+                            "engram_hc_scale",
+                            "altup",
+                            "laurel",
+                            "per_layer_model_proj",
+                        )
+                    ):
                         is_routed_exp = "_exps." in name
                         if not is_routed_exp and eff_backbone_type:
                             req = eff_backbone_type
