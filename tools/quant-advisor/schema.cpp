@@ -438,6 +438,15 @@ int64_t quant_advisor_inventory::trunk_elements() const {
     return sum;
 }
 
+const quant_advisor_mem_profile_entry * quant_advisor_inventory::find_mem_profile(ggml_type tk, ggml_type tv) const {
+    for (const auto & mp : mem_profiles) {
+        if (mp.type_k == tk && mp.type_v == tv) {
+            return &mp;
+        }
+    }
+    return nullptr;
+}
+
 void quant_advisor_inventory::build_default_groups(int layer_band_size) {
     groups.clear();
 
@@ -592,6 +601,25 @@ bool quant_advisor_inventory::save(const std::string & path, std::string & err) 
     }
     j["groups"] = std::move(jg);
 
+    if (!mem_profiles.empty()) {
+        json jmp = json::array();
+        for (const auto & mp : mem_profiles) {
+            jmp.push_back({
+                { "type_k",                  ggml_type_name(mp.type_k) },
+                { "type_v",                  ggml_type_name(mp.type_v) },
+                { "ubatch_ref",              mp.ubatch_ref },
+                { "ctx_fixed_bytes",         mp.ctx_fixed_bytes },
+                { "ctx_bytes_per_tok",       mp.ctx_bytes_per_tok },
+                { "compute_fixed_bytes",     mp.compute_fixed_bytes },
+                { "compute_bytes_per_tok",   mp.compute_bytes_per_tok },
+                { "mtp_ctx_fixed_bytes",     mp.mtp_ctx_fixed_bytes },
+                { "mtp_ctx_bytes_per_tok",   mp.mtp_ctx_bytes_per_tok },
+                { "mtp_compute_extra_bytes", mp.mtp_compute_extra_bytes },
+            });
+        }
+        j["mem_profiles"] = std::move(jmp);
+    }
+
     std::ofstream f(path);
     if (!f.good()) {
         err = "cannot write " + path;
@@ -676,6 +704,26 @@ bool quant_advisor_inventory::load(const std::string & path, std::string & err) 
                 g.pinned_type    = pt != GGML_TYPE_COUNT ? pt : GGML_TYPE_Q8_0;
                 g.tensor_indices = jg.value("tensor_indices", std::vector<size_t>{});
                 groups.push_back(std::move(g));
+            }
+        }
+
+        mem_profiles.clear();
+        if (j.contains("mem_profiles") && j.at("mem_profiles").is_array()) {
+            for (const auto & jm : j.at("mem_profiles")) {
+                quant_advisor_mem_profile_entry mp;
+                const ggml_type tk = quant_advisor_parse_type(jm.value("type_k", "f16"));
+                const ggml_type tv = quant_advisor_parse_type(jm.value("type_v", "f16"));
+                mp.type_k                  = tk != GGML_TYPE_COUNT ? tk : GGML_TYPE_F16;
+                mp.type_v                  = tv != GGML_TYPE_COUNT ? tv : GGML_TYPE_F16;
+                mp.ubatch_ref              = jm.value("ubatch_ref", (uint32_t) 512);
+                mp.ctx_fixed_bytes         = jm.value("ctx_fixed_bytes", 0.0);
+                mp.ctx_bytes_per_tok       = jm.value("ctx_bytes_per_tok", 0.0);
+                mp.compute_fixed_bytes     = jm.value("compute_fixed_bytes", 0.0);
+                mp.compute_bytes_per_tok   = jm.value("compute_bytes_per_tok", 0.0);
+                mp.mtp_ctx_fixed_bytes     = jm.value("mtp_ctx_fixed_bytes", 0.0);
+                mp.mtp_ctx_bytes_per_tok   = jm.value("mtp_ctx_bytes_per_tok", 0.0);
+                mp.mtp_compute_extra_bytes = jm.value("mtp_compute_extra_bytes", 0.0);
+                mem_profiles.push_back(mp);
             }
         }
         return true;

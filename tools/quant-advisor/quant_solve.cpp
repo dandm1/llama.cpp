@@ -307,7 +307,7 @@ std::string build_server_ini(const quant_advisor_recipe & r, const quant_advisor
     }
     if (r.use_mtp && r.mtp_draft_n > 0) {
         ss << "spec-type = draft-mtp\n";
-        ss << "draft-max = " << r.mtp_draft_n << "\n";
+        ss << "spec-draft-n-max = " << r.mtp_draft_n << "\n";
     }
     // Emit layer-device overrides (-old)
     if (!r.layer_homes.empty()) {
@@ -390,8 +390,11 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     const uint32_t n_layers = inv.n_layer + (use_mtp ? inv.n_layer_nextn : 0u);
     const int64_t kv_per_full_layer = kv_bytes_per_layer(inv, opts.n_ctx, kv_k, kv_v);
 
-    // Detect hybrid recurrent/linear-attention layers (e.g. Qwen3.5/3.8 DeltaNet, Jamba):
-    // layers with ssm_* tensors and no attn_k/attn_qkv use fixed recurrent state (~16 MiB/slot) instead of O(n_ctx) KV.
+    // Detect hybrid recurrent/linear-attention layers (e.g. Qwen3.5/3.8/4 DeltaNet, Jamba):
+    // When `inv.mem_profiles` has a dynamically measured no_alloc llama.cpp breakdown for (kv_k, kv_v),
+    // use the EXACT measured context cache (which automatically includes KV + DSA indexer + SSM + SWA + future caches)
+    // and exact measured compute buffer size! Otherwise fall back to the analytical formula.
+    const quant_advisor_mem_profile_entry * mem_prof = inv.find_mem_profile(kv_k, kv_v);
     std::vector<int64_t> layer_kv_bytes(n_layers, kv_per_full_layer);
     {
         std::vector<bool> has_ssm(n_layers, false);
@@ -406,9 +409,42 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                 }
             }
         }
-        for (uint32_t il = 0; il < n_layers; ++il) {
-            if (has_ssm[il] && !has_full_kv[il]) {
-                layer_kv_bytes[il] = 16ll * MB * (int64_t) std::max(1u, opts.n_slots);
+        if (mem_prof != nullptr) {
+            uint32_t n_ssm_trunk  = 0;
+            uint32_t n_full_trunk = 0;
+            for (uint32_t il = 0; il < inv.n_layer; ++il) {
+                if (has_ssm[il] && !has_full_kv[il]) {
+                    ++n_ssm_trunk;
+                } else {
+                    ++n_full_trunk;
+                }
+            }
+            const double trunk_fixed  = mem_prof->ctx_fixed_bytes * (double) std::max(1u, opts.n_slots);
+            const double trunk_linear = mem_prof->ctx_bytes_per_tok * (double) opts.n_ctx;
+            for (uint32_t il = 0; il < inv.n_layer; ++il) {
+                if (n_ssm_trunk > 0 && n_full_trunk > 0) {
+                    if (has_ssm[il] && !has_full_kv[il]) {
+                        layer_kv_bytes[il] = (int64_t) std::llround(trunk_fixed / (double) n_ssm_trunk);
+                    } else {
+                        layer_kv_bytes[il] = (int64_t) std::llround(trunk_linear / (double) n_full_trunk);
+                    }
+                } else {
+                    layer_kv_bytes[il] = (int64_t) std::llround((trunk_fixed + trunk_linear) / (double) std::max(1u, inv.n_layer));
+                }
+            }
+            if (use_mtp && inv.n_layer_nextn > 0) {
+                const double mtp_total = mem_prof->mtp_ctx_fixed_bytes * (double) std::max(1u, opts.n_slots)
+                                       + mem_prof->mtp_ctx_bytes_per_tok * (double) opts.n_ctx;
+                const int64_t per_mtp = (int64_t) std::llround(mtp_total / (double) inv.n_layer_nextn);
+                for (uint32_t il = inv.n_layer; il < n_layers; ++il) {
+                    layer_kv_bytes[il] = per_mtp;
+                }
+            }
+        } else {
+            for (uint32_t il = 0; il < n_layers; ++il) {
+                if (has_ssm[il] && !has_full_kv[il]) {
+                    layer_kv_bytes[il] = 16ll * MB * (int64_t) std::max(1u, opts.n_slots);
+                }
             }
         }
     }
@@ -613,10 +649,32 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         add_row(1.0, 1.0, std::move(r));
     }
 
-    // Constraint 3: Per-device memory budgets (weights + KV cache + compute headroom <= free - margin)
+    // Constraint 3: Per-device memory budgets (weights + KV cache + dynamic compute headroom <= free - margin)
+    size_t n_gpus_avail = 0;
     for (size_t d = 0; d < n_dev; ++d) {
-        // Reserve ~512 MiB compute buffer on GPUs, ~2 GiB on CPU
-        const int64_t compute_pad = hw.devices[d].is_cpu ? (2048ll * MB) : (512ll * MB);
+        if (!hw.devices[d].is_cpu) {
+            ++n_gpus_avail;
+        }
+    }
+    int64_t dyn_compute_total = 0;
+    if (mem_prof != nullptr) {
+        const double ub_scale = (double) ubatch / (double) std::max(1u, mem_prof->ubatch_ref);
+        const double comp_b   = mem_prof->compute_fixed_bytes * ub_scale
+                              + mem_prof->compute_bytes_per_tok * (double) opts.n_ctx
+                              + (use_mtp ? mem_prof->mtp_compute_extra_bytes : 0.0);
+        dyn_compute_total = std::max<int64_t>(256ll * MB, (int64_t) std::llround(comp_b));
+    }
+    size_t gpu_ordinal = 0;
+    for (size_t d = 0; d < n_dev; ++d) {
+        int64_t compute_pad = hw.devices[d].is_cpu ? (2048ll * MB) : (512ll * MB);
+        if (!hw.devices[d].is_cpu && dyn_compute_total > 0) {
+            // Add 256 MiB CUDA driver/context overhead on top of llama.cpp's measured compute graph buffer
+            const double share = (n_gpus_avail <= 1) ? 1.0 : (gpu_ordinal == 0 ? 0.75 : 0.45);
+            compute_pad = std::max<int64_t>(512ll * MB, (int64_t) std::llround((double) dyn_compute_total * share)) + 256ll * MB;
+            ++gpu_ordinal;
+        } else if (!hw.devices[d].is_cpu) {
+            ++gpu_ordinal;
+        }
         const int64_t avail_bytes = std::max<int64_t>(0, hw.devices[d].free_memory - hw.devices[d].margin - compute_pad);
         std::vector<std::pair<int, double>> r;
         for (int v = 0; v < (int) vars.size(); ++v) {
@@ -625,7 +683,10 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             }
         }
         for (uint32_t il = 0; il < n_layers; ++il) {
-            const double exec_mult = (il < inv.layer_exec_count.size()) ? (double) std::max(1u, inv.layer_exec_count[il]) : 1.0;
+            // Dynamically measured mem_prof already accounts for Loop Transformer memory sharing
+            const double exec_mult = (mem_prof != nullptr)
+                ? 1.0
+                : ((il < inv.layer_exec_count.size()) ? (double) std::max(1u, inv.layer_exec_count[il]) : 1.0);
             r.emplace_back(layer_var_base + (int) (il * n_dev + d), (double) layer_kv_bytes[il] * exec_mult / (double) MB);
         }
         add_row(-kHighsInf, (double) avail_bytes / (double) MB, std::move(r));

@@ -5,9 +5,11 @@
 #include "inventory.h"
 #include "llama-ext.h"
 #include "llama.h"
+#include "log.h"
 #include "probe.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <map>
 
@@ -206,5 +208,127 @@ bool quant_advisor_inspect(const quant_advisor_inspect_options & opts,
     }
 
     out.build_default_groups(opts.layer_band_size);
+
+    // Dynamic no_alloc memory breakdown probe (0 bytes allocated; works on CPU-only hosts too!).
+    // Measures exact llama.cpp context cache (KV + DSA indexer + SSM/DeltaNet + SWA + future caches)
+    // and compute buffer scaling across two context lengths so `solve` needs zero architecture hardcoding.
+    {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.no_alloc     = true;
+        mparams.load_mode    = LLAMA_LOAD_MODE_NONE;
+        mparams.n_gpu_layers = 0;
+        mparams.load_mtp     = (out.n_layer_nextn > 0);
+
+        llama_model * model_na = llama_model_load_from_file(opts.model_path.c_str(), mparams);
+        if (model_na) {
+            struct na_mem {
+                bool   ok          = false;
+                double context_b   = 0.0;
+                double compute_b   = 0.0;
+                double mtp_ctx_b   = 0.0;
+                double mtp_comp_b  = 0.0;
+            };
+
+            auto measure_one = [&](uint32_t n_ctx_test, uint32_t ub_test, ggml_type tk, ggml_type tv) -> na_mem {
+                na_mem r;
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = n_ctx_test;
+                cp.n_batch         = std::min(n_ctx_test, ub_test);
+                cp.n_ubatch        = cp.n_batch;
+                cp.n_seq_max       = 1;
+                cp.type_k          = tk;
+                cp.type_v          = tv;
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+                llama_context * ctx = llama_init_from_model(model_na, cp);
+                if (!ctx) {
+                    return r;
+                }
+                for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+                    (void) buft;
+                    r.context_b += (double) mb.context;
+                    r.compute_b += (double) mb.compute;
+                }
+                r.ok = true;
+
+                if (out.n_layer_nextn > 0 && llama_model_n_layer_nextn(model_na) > 0) {
+                    // Measure target compute growth from enabling h_nextn extraction (e.g. wide mHC residual streams)
+                    const double comp_before = r.compute_b;
+                    llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
+                    llama_sched_reserve(ctx);
+                    double comp_after = 0.0;
+                    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+                        (void) buft;
+                        comp_after += (double) mb.compute;
+                    }
+                    double tgt_growth = std::max(0.0, comp_after - comp_before);
+
+                    // Measure MTP draft context cache + any non-shared draft compute buffer
+                    llama_context_params dp = cp;
+                    dp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+                    dp.n_rs_seq  = 0;
+                    dp.ctx_other = ctx;
+                    llama_context * ctx_dft = llama_init_from_model(model_na, dp);
+                    if (ctx_dft) {
+                        double dft_comp = 0.0;
+                        for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_dft)) {
+                            (void) buft;
+                            r.mtp_ctx_b += (double) mb.context;
+                            dft_comp    += (double) mb.compute;
+                        }
+                        const bool shareable = llama_get_compute_shareable(ctx) && llama_get_compute_shareable(ctx_dft);
+                        r.mtp_comp_b = tgt_growth + (shareable ? std::max(0.0, dft_comp - comp_after) : dft_comp);
+                        llama_free(ctx_dft);
+                    } else {
+                        r.mtp_comp_b = tgt_growth;
+                    }
+                }
+
+                llama_free(ctx);
+                return r;
+            };
+
+            const uint32_t ub_ref = 512;
+            const uint32_t ctx1   = 16384;
+            const uint32_t ctx2   = 65536;
+            const double   d_ctx  = (double) (ctx2 - ctx1);
+            const std::vector<std::pair<ggml_type, ggml_type>> kv_pairs = {
+                { GGML_TYPE_F16,  GGML_TYPE_F16  },
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+                { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 },
+            };
+
+            out.mem_profiles.clear();
+            for (const auto & [tk, tv] : kv_pairs) {
+                const na_mem m1 = measure_one(ctx1, ub_ref, tk, tv);
+                const na_mem m2 = measure_one(ctx2, ub_ref, tk, tv);
+                if (!m1.ok || !m2.ok) {
+                    continue;
+                }
+                quant_advisor_mem_profile_entry mp;
+                mp.type_k                  = tk;
+                mp.type_v                  = tv;
+                mp.ubatch_ref              = ub_ref;
+                mp.ctx_bytes_per_tok       = std::max(0.0, (m2.context_b - m1.context_b) / d_ctx);
+                mp.ctx_fixed_bytes         = std::max(0.0, m1.context_b - mp.ctx_bytes_per_tok * (double) ctx1);
+                mp.compute_bytes_per_tok   = std::max(0.0, (m2.compute_b - m1.compute_b) / d_ctx);
+                mp.compute_fixed_bytes     = std::max(0.0, m1.compute_b - mp.compute_bytes_per_tok * (double) ctx1);
+                mp.mtp_ctx_bytes_per_tok   = std::max(0.0, (m2.mtp_ctx_b - m1.mtp_ctx_b) / d_ctx);
+                mp.mtp_ctx_fixed_bytes     = std::max(0.0, m1.mtp_ctx_b - mp.mtp_ctx_bytes_per_tok * (double) ctx1);
+                mp.mtp_compute_extra_bytes = std::max(m1.mtp_comp_b, m2.mtp_comp_b);
+                out.mem_profiles.push_back(mp);
+
+                const double ctx_256k_gib  = (mp.ctx_fixed_bytes + mp.ctx_bytes_per_tok * 262144.0) / (1024.0 * 1024.0 * 1024.0);
+                const double comp_256k_gib = (mp.compute_fixed_bytes + mp.compute_bytes_per_tok * 262144.0) / (1024.0 * 1024.0 * 1024.0);
+                LOG_INF("%s: mem_profile %s/%s -> trunk_ctx=%.1f MiB + %.2f KiB/tok (256K: %.2f GiB), compute=%.1f MiB + %.2f KiB/tok (256K: %.2f GiB), mtp_ctx=%.2f KiB/tok, mtp_comp=+%.1f MiB\n",
+                    __func__, ggml_type_name(tk), ggml_type_name(tv),
+                    mp.ctx_fixed_bytes / (1024.0 * 1024.0), mp.ctx_bytes_per_tok / 1024.0, ctx_256k_gib,
+                    mp.compute_fixed_bytes / (1024.0 * 1024.0), mp.compute_bytes_per_tok / 1024.0, comp_256k_gib,
+                    mp.mtp_ctx_bytes_per_tok / 1024.0, mp.mtp_compute_extra_bytes / (1024.0 * 1024.0));
+            }
+            llama_model_free(model_na);
+        }
+    }
+
     return true;
 }

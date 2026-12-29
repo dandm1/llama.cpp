@@ -97,6 +97,19 @@ struct quant_advisor_group_desc {
     std::vector<size_t>     tensor_indices;
 };
 
+struct quant_advisor_mem_profile_entry {
+    ggml_type type_k                  = GGML_TYPE_F16;
+    ggml_type type_v                  = GGML_TYPE_F16;
+    uint32_t  ubatch_ref              = 512;
+    double    ctx_fixed_bytes         = 0.0; // fixed per-slot context state (SSM/DeltaNet, SWA-capped layers)
+    double    ctx_bytes_per_tok       = 0.0; // linear context bytes/token across trunk (KV + DSA indexer + any arch cache)
+    double    compute_fixed_bytes     = 0.0; // base compute buffer at ubatch_ref (vocab logits, MoE/attn scratch)
+    double    compute_bytes_per_tok   = 0.0; // compute buffer growth per n_ctx token
+    double    mtp_ctx_fixed_bytes     = 0.0; // MTP fixed per-slot context state
+    double    mtp_ctx_bytes_per_tok   = 0.0; // MTP linear context bytes/token
+    double    mtp_compute_extra_bytes = 0.0; // extra target/draft compute buffer when draft-mtp is active
+};
+
 struct quant_advisor_inventory {
     int         version = 1;
     std::string model_name;
@@ -128,13 +141,15 @@ struct quant_advisor_inventory {
     uint32_t              ops_global_tg = 0;
     uint32_t              ops_global_pp = 0;
 
-    std::vector<quant_advisor_tensor_desc> tensors;
-    std::vector<quant_advisor_group_desc>  groups;
+    std::vector<quant_advisor_tensor_desc>      tensors;
+    std::vector<quant_advisor_group_desc>       groups;
+    std::vector<quant_advisor_mem_profile_entry> mem_profiles;
 
     bool   is_moe() const { return n_expert > 0; }
     size_t group_bytes(const quant_advisor_group_desc & g, ggml_type requested) const;
     int64_t total_elements() const;
     int64_t trunk_elements() const; // excludes NextN/MTP draft layers (t.layer >= n_layer)
+    const quant_advisor_mem_profile_entry * find_mem_profile(ggml_type tk, ggml_type tv) const;
 
     // build default coupled functional groups (granularity: 0 = per-layer, >0 = band size in layers)
     void build_default_groups(int layer_band_size = 0);

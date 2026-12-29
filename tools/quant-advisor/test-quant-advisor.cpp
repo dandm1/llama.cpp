@@ -843,6 +843,117 @@ void test_mtp_multi_depth_solver() {
         r_nomtp.recipe.predicted_bpw);
 }
 
+void test_dynamic_mem_profile_sizing() {
+    quant_advisor_inventory inv;
+    inv.model_name    = "dyn-mem-test";
+    inv.arch          = "qwen4exp";
+    inv.n_layer       = 4;
+    inv.n_layer_nextn = 1;
+    inv.n_embd        = 4096;
+    inv.n_head        = 32;
+    inv.n_head_kv     = 2;
+    inv.head_size     = 256;
+    inv.head_size_v   = 256;
+    inv.layer_exec_count.assign(5, 1);
+
+    for (int il = 0; il < 5; ++il) {
+        quant_advisor_tensor_desc td;
+        td.name        = "blk." + std::to_string(il) + ".ffn_gate.weight";
+        td.layer       = il;
+        td.kind        = FIT_ADVISOR_TENSOR_FFN;
+        td.role        = "ffn_gu";
+        td.ne[0]       = 4096;
+        td.ne[1]       = 16384;
+        td.ne[2]       = 1;
+        td.ne[3]       = 1;
+        td.quantizable = true;
+        td.fixed_type  = GGML_TYPE_Q8_0;
+        inv.tensors.push_back(td);
+    }
+    inv.build_default_groups(0);
+
+    // Add dynamically measured mem_profile with extra architectural DSA indexer + 256K compute buffer
+    quant_advisor_mem_profile_entry mp;
+    mp.type_k                  = GGML_TYPE_Q8_0;
+    mp.type_v                  = GGML_TYPE_Q8_0;
+    mp.ubatch_ref              = 512;
+    mp.ctx_fixed_bytes         = 512.0 * 1024 * 1024;    // 512 MiB SSM state
+    mp.ctx_bytes_per_tok       = 16.0 * 1024;            // 16 KiB/tok -> 4.0 GiB at 256K
+    mp.compute_fixed_bytes     = 1024.0 * 1024 * 1024;   // 1.0 GiB base compute
+    mp.compute_bytes_per_tok   = 4.0 * 1024;             // +1.0 GiB compute growth at 256K -> 2.0 GiB compute!
+    mp.mtp_ctx_fixed_bytes     = 0.0;
+    mp.mtp_ctx_bytes_per_tok   = 2.0 * 1024;             // +0.5 GiB MTP KV at 256K
+    mp.mtp_compute_extra_bytes = 512.0 * 1024 * 1024;    // +0.5 GiB h_nextn compute growth
+    inv.mem_profiles.push_back(mp);
+
+    // Verify JSON round-trip of mem_profiles
+    const std::string ipath = "/tmp/test_qa_dyn_inv.json";
+    std::string err;
+    CHECK(inv.save(ipath, err));
+    quant_advisor_inventory inv2;
+    CHECK(inv2.load(ipath, err));
+    const auto * mp2 = inv2.find_mem_profile(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    CHECK(mp2 != nullptr);
+    CHECK(std::abs(mp2->ctx_bytes_per_tok - 16.0 * 1024) < 1e-3);
+    CHECK(std::abs(mp2->mtp_compute_extra_bytes - 512.0 * 1024 * 1024) < 1.0);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name     = "a_q8";
+    anch.base_bpw = 8.5;
+    for (const auto & g : inv2.groups) {
+        if (g.layer_begin >= (int32_t) inv2.n_layer) { continue; }
+        for (ggml_type q : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id   = g.id;
+            pe.type       = q;
+            pe.bytes      = inv2.group_bytes(g, q);
+            pe.kld_probed = true;
+            pe.delta.overall.mean_kld = (q == GGML_TYPE_Q8_0) ? 0.0 : 0.02;
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    // Tight single GPU (7.0 GiB free):
+    // Trunk at Q8_0 is ~0.27 GiB; let's verify dynamic profile budgets ~4.5 GiB ctx + 2.25 GiB compute = ~6.75 GiB -> leaves ~0.25 GiB,
+    // forcing Q4_K (~0.14 GiB) whereas without mem_profiles Q8_0 (~0.27 GiB) would wrongly think it fits!
+    quant_advisor_hardware hw;
+    hw.hostname = "tight-gpu";
+    quant_advisor_hw_device gpu;
+    gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+    gpu.total_memory = (int64_t) (7.1 * 1024 * 1024 * 1024);
+    gpu.free_memory  = (int64_t) (7.0 * 1024 * 1024 * 1024);
+    gpu.margin       = 0;
+    hw.devices.push_back(gpu);
+    fit_advisor_device_measurements dm;
+    for (ggml_type q : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        fit_advisor_matmul_rate mm;
+        mm.supported = true; mm.bytes_per_s = 900e9; mm.s_per_byte_b1 = 1.0 / 900e9;
+        dm.matmul[ggml_type_name(q)] = mm;
+    }
+    hw.measurements.devices["gpu0"] = dm;
+
+    quant_advisor_solve_options opts;
+    opts.ladder    = { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 };
+    opts.kv_opts   = { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } };
+    opts.n_ctx     = 262144;
+    opts.allow_mtp = false;
+    opts.gpu_only  = true;
+
+    const auto r_dyn = quant_advisor_solve(inv2, sens, hw, opts);
+    CHECK(r_dyn.ok);
+    // Without dynamic mem_profiles, all 4 layers fit in Q8_0 (~0.27 GiB); with mem_profiles, extra 256K ctx+compute forces lower precision
+    inv2.mem_profiles.clear();
+    const auto r_old = quant_advisor_solve(inv2, sens, hw, opts);
+    CHECK(r_old.ok);
+    CHECK(r_dyn.recipe.predicted_bytes < r_old.recipe.predicted_bytes);
+    std::printf("[PASS] test_dynamic_mem_profile_sizing (dyn=%.1f MiB < old_analytical=%.1f MiB @ 256K)\n",
+        (double) r_dyn.recipe.predicted_bytes / (1024.0 * 1024.0),
+        (double) r_old.recipe.predicted_bytes / (1024.0 * 1024.0));
+}
+
 } // namespace
 
 int main() {
@@ -856,6 +967,7 @@ int main() {
     test_inprocess_imatrix_collector_roundtrip();
     test_moe_cross_geometry_interpolation();
     test_mtp_multi_depth_solver();
+    test_dynamic_mem_profile_sizing();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
