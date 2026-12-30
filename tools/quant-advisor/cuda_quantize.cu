@@ -3375,8 +3375,8 @@ int qa_cuda_quantize_rows(
         return -1;
     }
 
-    const int cap_mb = max_vram_mb > 0 ? max_vram_mb : qa_parse_env_int("QA_CUDA_QUANT_MEM_MB", 256);
-    const size_t cap_bytes      = (size_t) std::max(64, cap_mb) * 1024ull * 1024ull;
+    const int env_cap_mb        = qa_parse_env_int("QA_CUDA_QUANT_MEM_MB", 0);
+    const int explicit_cap_mb   = max_vram_mb > 0 ? max_vram_mb : env_cap_mb;
     const size_t reserve_bytes  = (size_t) qa_parse_env_int("QA_CUDA_QUANT_RESERVE_MB", 384) * 1024ull * 1024ull;
     const size_t min_work_bytes = 64ull * 1024ull * 1024ull;
 
@@ -3394,6 +3394,19 @@ int qa_cuda_quantize_rows(
         if (free_b < reserve_bytes + min_work_bytes) continue;
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
+        // Auto-scale CUDA quant scratch cap with available VRAM (1024 MiB on spacious datacenter GPUs,
+        // 512 MiB mid-range, 256 MiB tight cards) unless explicitly overridden by caller or QA_CUDA_QUANT_MEM_MB.
+        int cap_mb = explicit_cap_mb;
+        if (cap_mb <= 0) {
+            if (free_b >= 16ull * 1024 * 1024 * 1024) {
+                cap_mb = 1024;
+            } else if (free_b >= 8ull * 1024 * 1024 * 1024) {
+                cap_mb = 512;
+            } else {
+                cap_mb = 256;
+            }
+        }
+        const size_t cap_bytes = (size_t) std::max(64, cap_mb) * 1024ull * 1024ull;
         qa_gpu_worker_info w;
         w.dev_id       = d;
         w.sm_count     = std::max(1, prop.multiProcessorCount);

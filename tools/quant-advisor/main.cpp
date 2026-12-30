@@ -443,21 +443,23 @@ int cmd_solve(int argc, char ** argv) {
 int cmd_verify(int argc, char ** argv) {
     quant_advisor_verify_options opts;
     int default_chunks = 4;
-    std::string corpora_spec, imat_spec;
+    std::string corpora_spec, imat_spec, batch_spec_path;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") {
             std::printf(
                 "usage: llama-quant-advisor verify --inventory inv.json --sensitivity sens.json --hardware hw.json\n"
                 "         --recipe recipe.json --work-model base.gguf --source q8_0.gguf\n"
-                "         [--ref-model q8_0.gguf] [--imatrix ...] --corpora ... [-o recipe-verified.json]\n"
-                "         [--trust-iters 3] [--trust-radius 8] [--swap-polish 8]\n");
+                "         [--ref-model q8_0.gguf] [--imatrix ...] --corpora ... [-o recipe-verified.json] [--emit-ini preset.ini]\n"
+                "         [--batch-spec verify_batch.json] [--trust-iters 3] [--trust-radius 8] [--swap-polish 8] [--time-limit 60]\n");
             return 0;
         } else if (a == "--inventory" && i + 1 < argc)   { opts.inventory_path      = argv[++i]; }
         else if (a == "--sensitivity" && i + 1 < argc)   { opts.sensitivity_path    = argv[++i]; }
         else if (a == "--hardware" && i + 1 < argc)      { opts.hardware_path       = argv[++i]; }
         else if (a == "--recipe" && i + 1 < argc)        { opts.recipe_in_path      = argv[++i]; }
         else if ((a == "-o" || a == "--out") && i + 1 < argc) { opts.recipe_out_path = argv[++i]; }
+        else if (a == "--emit-ini" && i + 1 < argc)      { opts.ini_out_path        = argv[++i]; }
+        else if (a == "--batch-spec" && i + 1 < argc)    { batch_spec_path          = argv[++i]; }
         else if (a == "--work-model" && i + 1 < argc)    { opts.work_model_path     = argv[++i]; }
         else if (a == "--source" && i + 1 < argc)        { opts.source_gguf_path    = argv[++i]; }
         else if (a == "--ref-model" && i + 1 < argc)     { opts.ref_model_path      = argv[++i]; }
@@ -474,6 +476,7 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--trust-iters" && i + 1 < argc)   { opts.max_trust_iters     = std::stoi(argv[++i]); }
         else if (a == "--trust-radius" && i + 1 < argc)  { opts.initial_trust_radius = std::stoi(argv[++i]); }
         else if (a == "--swap-polish" && i + 1 < argc)   { opts.max_swap_polish     = std::stoi(argv[++i]); }
+        else if (a == "--time-limit" && i + 1 < argc)    { opts.solve_opts.time_limit_s = std::stod(argv[++i]); }
         else if (a == "--corpus-weight" && i + 1 < argc) { opts.solve_opts.corpus_weights = parse_weights(argv[++i]); }
         else if (a == "--ladder" && i + 1 < argc)        { opts.solve_opts.ladder = quant_advisor_parse_ladder(argv[++i]); }
         else if (a == "--min-gen-tps" && i + 1 < argc)   { opts.solve_opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.solve_opts.min_gen_tps = std::stod(argv[++i]); }
@@ -500,6 +503,32 @@ int cmd_verify(int argc, char ** argv) {
     }
     if (!corpora_spec.empty()) {
         opts.corpora = quant_advisor_parse_corpora(corpora_spec, default_chunks);
+    }
+    if (!batch_spec_path.empty()) {
+        std::vector<quant_advisor_verify_batch_job> jobs;
+        std::string err;
+        if (!quant_advisor_load_verify_batch_spec(batch_spec_path, opts, jobs, err)) {
+            std::fprintf(stderr, "verify batch failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<quant_advisor_verify_result> results;
+        const bool all_ok = quant_advisor_verify_batch(opts, jobs, results, err);
+        for (size_t i = 0; i < results.size() && i < jobs.size(); ++i) {
+            const auto & r = results[i];
+            if (r.ok) {
+                std::printf("[%s] Verified recipe: real KLD %.6e -> %.6e (initial interaction=%.2fx, TR_steps=%d, swaps=%d%s)\n",
+                    jobs[i].label.c_str(), r.initial_real_kld, r.final_real_kld, r.interaction_ratio,
+                    r.trust_iters_accepted, r.swaps_accepted,
+                    r.used_section_fallback ? (", section-fallback=" + std::to_string(r.sections_verified)).c_str() : "");
+            } else {
+                std::fprintf(stderr, "[%s] verify failed: %s\n", jobs[i].label.c_str(), r.error.c_str());
+            }
+        }
+        if (!all_ok) {
+            std::fprintf(stderr, "verify batch failed: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
     }
     auto res = quant_advisor_verify(opts);
     if (!res.ok) {

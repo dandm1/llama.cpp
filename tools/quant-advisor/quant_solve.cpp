@@ -10,14 +10,38 @@
 #include "solve.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace {
+
+int detect_solver_cpus() {
+    int hw = std::max(1, (int) std::thread::hardware_concurrency());
+#ifdef __linux__
+    {
+        std::ifstream f("/sys/fs/cgroup/cpu.max");
+        std::string q_str;
+        long long period = 0;
+        if (f >> q_str >> period && q_str != "max" && period > 0) {
+            try {
+                const long long quota = std::stoll(q_str);
+                if (quota > 0) {
+                    hw = std::min(hw, std::max(1, (int) (quota / period)));
+                }
+            } catch (...) {}
+        }
+    }
+#endif
+    return std::max(1, hw);
+}
 
 constexpr int64_t MB = 1024ll * 1024ll;
 
@@ -252,7 +276,8 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                                             const quant_advisor_mtp_corpus_stats * mtp_stats,
                                             double mtp_accept_fallback,
                                             double mtp_decay_fallback,
-                                            const quant_advisor_anchor * anchor) {
+                                            const quant_advisor_anchor * anchor,
+                                            int highs_threads = 0) {
     quant_advisor_solve_result res;
     if (hw.devices.empty()) {
         res.error = "hardware profile has no devices";
@@ -647,6 +672,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     qin.top1_drop_penalty   = opts.top1_drop_penalty;
     qin.max_unit_changes    = opts.max_group_changes;
     qin.time_limit_s        = opts.time_limit_s;
+    qin.threads             = highs_threads;
 
     const fit_advisor_quant_solve_result sol = fit_advisor_solve_quant_placement(qin);
     res.solve_time_s = sol.t_solve_s;
@@ -1015,35 +1041,92 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
         }
     }
 
+    struct solve_job {
+        ggml_type tk = GGML_TYPE_F16;
+        ggml_type tv = GGML_TYPE_F16;
+        uint32_t  ub = 512;
+        size_t    mp_idx = 0;
+    };
+    std::vector<solve_job> jobs;
+    jobs.reserve(active_kv_opts.size() * opts.ubatch_opts.size() * mtp_plans.size());
     for (const auto & [tk, tv] : active_kv_opts) {
         for (const uint32_t ub : opts.ubatch_opts) {
-            for (const auto & mp : mtp_plans) {
-                auto r = solve_single_key(
-                    inv, sens, hw, opts, tk, tv, ub,
-                    mp.use_mtp, mp.mtp_type, mp.mtp_depth,
-                    mp.has_stats ? &mp.stats : nullptr,
-                    mp.mtp_accept, mp.mtp_decay, anchor);
-                if (!r.ok) {
-                    if (best.error.empty()) {
-                        best.error = r.error;
-                    }
-                    continue;
-                }
-                const double q_score = r.recipe.predicted_metrics.mean_kld
-                    + opts.p95_kld_penalty * r.slack_p95
-                    + opts.top1_drop_penalty * r.slack_top1;
-                double obj = q_score + 1e-9 * (r.recipe.predicted_request_us * 1e-6);
-                if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
-                    obj = r.recipe.predicted_request_us * 1e-6 + 1e-3 * q_score;
-                } else if (opts.mode == QUANT_ADVISOR_MODE_WEIGHTED) {
-                    obj = q_score + opts.time_weight * (r.recipe.predicted_request_us * 1e-6);
-                }
-                if (obj < best_obj) {
-                    best_obj = obj;
-                    best     = std::move(r);
-                }
+            for (size_t mi = 0; mi < mtp_plans.size(); ++mi) {
+                jobs.push_back({ tk, tv, ub, mi });
             }
         }
+    }
+
+    const auto t_wall0 = std::chrono::steady_clock::now();
+    std::vector<quant_advisor_solve_result> results(jobs.size());
+    const size_t n_workers = (jobs.size() > 1)
+        ? std::min<size_t>(jobs.size(), std::min<size_t>(8, (size_t) detect_solver_cpus()))
+        : 1;
+
+    if (n_workers <= 1) {
+        for (size_t ji = 0; ji < jobs.size(); ++ji) {
+            const auto & j  = jobs[ji];
+            const auto & mp = mtp_plans[j.mp_idx];
+            results[ji] = solve_single_key(
+                inv, sens, hw, opts, j.tk, j.tv, j.ub,
+                mp.use_mtp, mp.mtp_type, mp.mtp_depth,
+                mp.has_stats ? &mp.stats : nullptr,
+                mp.mtp_accept, mp.mtp_decay, anchor, /*highs_threads=*/0);
+        }
+    } else {
+        // Run independent (kv, ubatch, mtp_plan) MILP candidates in parallel across dedicated workers.
+        // Each fresh worker thread owns an isolated thread-local HiGHS executor pinned to threads=1
+        // so there is zero thread oversubscription or scheduler contention, and reduction stays 100% deterministic.
+        std::atomic<size_t> next_idx{ 0 };
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+        for (size_t w = 0; w < n_workers; ++w) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    const size_t ji = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (ji >= jobs.size()) {
+                        break;
+                    }
+                    const auto & j  = jobs[ji];
+                    const auto & mp = mtp_plans[j.mp_idx];
+                    results[ji] = solve_single_key(
+                        inv, sens, hw, opts, j.tk, j.tv, j.ub,
+                        mp.use_mtp, mp.mtp_type, mp.mtp_depth,
+                        mp.has_stats ? &mp.stats : nullptr,
+                        mp.mtp_accept, mp.mtp_decay, anchor, /*highs_threads=*/1);
+                }
+            });
+        }
+        for (auto & th : workers) {
+            th.join();
+        }
+    }
+
+    // Deterministic reduction in canonical job order
+    for (size_t ji = 0; ji < results.size(); ++ji) {
+        auto & r = results[ji];
+        if (!r.ok) {
+            if (best.error.empty()) {
+                best.error = r.error;
+            }
+            continue;
+        }
+        const double q_score = r.recipe.predicted_metrics.mean_kld
+            + opts.p95_kld_penalty * r.slack_p95
+            + opts.top1_drop_penalty * r.slack_top1;
+        double obj = q_score + 1e-9 * (r.recipe.predicted_request_us * 1e-6);
+        if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
+            obj = r.recipe.predicted_request_us * 1e-6 + 1e-3 * q_score;
+        } else if (opts.mode == QUANT_ADVISOR_MODE_WEIGHTED) {
+            obj = q_score + opts.time_weight * (r.recipe.predicted_request_us * 1e-6);
+        }
+        if (obj < best_obj) {
+            best_obj = obj;
+            best     = std::move(r);
+        }
+    }
+    if (best.ok && jobs.size() > 1) {
+        best.solve_time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
     }
     return best;
 }

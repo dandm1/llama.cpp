@@ -943,9 +943,51 @@ bool quant_advisor_source_index::compute_imatrix_mse_multi(const std::string & n
     return true;
 }
 
+quant_advisor_raw_scratch::~quant_advisor_raw_scratch() {
+    release();
+}
+
+uint8_t * quant_advisor_raw_scratch::ensure(size_t need_bytes) {
+    if (need_bytes == 0) {
+        return data;
+    }
+    if (need_bytes <= cap && data != nullptr) {
+        return data;
+    }
+    if (data) {
+        std::free(data);
+        data = nullptr;
+        cap  = 0;
+    }
+    data = static_cast<uint8_t *>(std::malloc(need_bytes));
+    if (data) {
+        cap = need_bytes;
+    }
+    return data;
+}
+
+void quant_advisor_raw_scratch::release() {
+    if (data) {
+        std::free(data);
+        data = nullptr;
+        cap  = 0;
+    }
+}
+
+void quant_advisor_swap_scratch::release() {
+    quantized.release();
+    f32_buf.clear();
+    f32_buf.shrink_to_fit();
+    nat_data.clear();
+    nat_data.shrink_to_fit();
+    nat_scales.clear();
+    nat_scales.shrink_to_fit();
+}
+
 quant_advisor_swap_guard::~quant_advisor_swap_guard() {
     std::string ignore_err;
     restore(ignore_err);
+    scratch.release();
 }
 
 namespace {
@@ -1029,7 +1071,9 @@ bool swap_single_tensor(const llama_model * model,
                         bool & types_changed,
                         std::string & err,
                         const std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> & replace_owned_buffer,
-                        const std::string & prefetch_next = "") {
+                        quant_advisor_swap_scratch & scratch,
+                        const std::string & prefetch_next = "",
+                        std::map<ggml_tensor *, quant_advisor_saved_tensor> * carried_evictions = nullptr) {
     const auto * st = src.find(name);
     if (!st) {
         err = "swapper: source tensor missing in index: " + name;
@@ -1050,19 +1094,23 @@ bool swap_single_tensor(const llama_model * model,
     const int64_t n_experts = std::max<int64_t>(1, st->ne[2] * st->ne[3]);
     const float * imat_ptr = (!imp.empty() && imp.size() == (size_t) (st->ne[0] * st->ne[2] * st->ne[3])) ? imp.data() : nullptr;
 
-    std::vector<uint8_t> quantized_all(q_total_bytes);
+    uint8_t * quantized_all = scratch.quantized.ensure(q_total_bytes);
+    if (q_total_bytes > 0 && !quantized_all) {
+        err = "swapper: failed to allocate host scratch (" + std::to_string(q_total_bytes) + " bytes) for " + name;
+        return false;
+    }
     constexpr size_t slice_bytes   = 256ull * 1024 * 1024;
     constexpr int64_t rows_per_job = 64;
     const int64_t rows_per_slice   = std::max<int64_t>(1, (int64_t) (slice_bytes / (sizeof(float) * (size_t) n_per_row)) / rows_per_job) * rows_per_job;
 
-    std::vector<float> f32_buf;
+    std::vector<float> & f32_buf = scratch.f32_buf;
 
     // Unquantized float fast path (F32 / BF16 / F16 — supports native float windows & baselines without forcing Q8_0!)
     bool used_cuda = false;
     if (eff_type == GGML_TYPE_F32 || eff_type == GGML_TYPE_BF16 || eff_type == GGML_TYPE_F16) {
         int src_fmt = QA_CUDA_SRC_F32;
-        std::vector<uint8_t> nat_data;
-        std::vector<uint8_t> nat_scales;
+        std::vector<uint8_t> & nat_data   = scratch.nat_data;
+        std::vector<uint8_t> & nat_scales = scratch.nat_scales;
         std::string nat_err;
         const bool got_nat = src.read_rows_native(name, 0, n_rows, src_fmt, nat_data, nat_scales, nat_err);
         const bool exact_match = got_nat && (
@@ -1070,7 +1118,7 @@ bool swap_single_tensor(const llama_model * model,
             (eff_type == GGML_TYPE_BF16 && src_fmt == QA_CUDA_SRC_BF16) ||
             (eff_type == GGML_TYPE_F16  && src_fmt == QA_CUDA_SRC_F16));
         if (exact_match && nat_data.size() >= q_total_bytes) {
-            std::memcpy(quantized_all.data(), nat_data.data(), q_total_bytes);
+            std::memcpy(quantized_all, nat_data.data(), q_total_bytes);
             if (!prefetch_next.empty()) {
                 src.prefetch(prefetch_next);
             }
@@ -1084,7 +1132,7 @@ bool swap_single_tensor(const llama_model * model,
                 if (row0 == 0 && !prefetch_next.empty()) {
                     src.prefetch(prefetch_next);
                 }
-                uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
+                uint8_t * dst_slice = quantized_all + (size_t) row0 * q_row_bytes;
                 convert_from_f32(eff_type, f32_buf.data(), dst_slice, nr * n_per_row);
             }
             used_cuda = true;
@@ -1101,13 +1149,13 @@ bool swap_single_tensor(const llama_model * model,
                 cached_nat->fmt,
                 cached_nat->data.data(),
                 cached_nat->scales.empty() ? nullptr : cached_nat->scales.data(),
-                quantized_all.data(),
+                quantized_all,
                 n_rows,
                 n_per_row,
                 rows_per_expert,
                 imat_ptr,
                 imat_ptr ? n_experts : 0,
-                256);
+                0);
             if (rc == 0) {
                 used_cuda = true;
             }
@@ -1122,8 +1170,8 @@ bool swap_single_tensor(const llama_model * model,
             cuda_rows_per_slice = exp_per_slice * rows_per_expert;
         }
 
-        std::vector<uint8_t> nat_data;
-        std::vector<uint8_t> nat_scales;
+        std::vector<uint8_t> & nat_data   = scratch.nat_data;
+        std::vector<uint8_t> & nat_scales = scratch.nat_scales;
         used_cuda = true;
         for (int64_t row0 = 0; row0 < n_rows; row0 += cuda_rows_per_slice) {
             const int64_t nr = std::min(cuda_rows_per_slice, n_rows - row0);
@@ -1137,7 +1185,7 @@ bool swap_single_tensor(const llama_model * model,
             const int64_t exp0   = (n_experts > 1) ? (row0 / rows_per_expert) : 0;
             const float * im_sub = imat_ptr ? (imat_ptr + exp0 * n_per_row) : nullptr;
             const int64_t im_exp = imat_ptr ? std::max<int64_t>(1, n_experts - exp0) : 0;
-            uint8_t * dst_slice  = quantized_all.data() + (size_t) row0 * q_row_bytes;
+            uint8_t * dst_slice  = quantized_all + (size_t) row0 * q_row_bytes;
 
             const int rc = qa_cuda_quantize_rows(
                 (int) eff_type,
@@ -1150,7 +1198,7 @@ bool swap_single_tensor(const llama_model * model,
                 rows_per_expert,
                 im_sub,
                 im_exp,
-                256);
+                0);
             if (rc != 0) {
                 // GPU headroom unavailable or runtime error -> cleanly fall back to CPU path for full tensor
                 used_cuda = false;
@@ -1177,7 +1225,7 @@ bool swap_single_tensor(const llama_model * model,
                 jobs.emplace_back(r, std::min({ row0 + nr, r + rows_per_job, (r / rows_per_expert + 1) * rows_per_expert }));
             }
 
-            uint8_t * dst_slice = quantized_all.data() + (size_t) row0 * q_row_bytes;
+            uint8_t * dst_slice = quantized_all + (size_t) row0 * q_row_bytes;
             parallel_for_range((int) jobs.size(), nt, [&](int j) {
                 const int64_t r0 = jobs[j].first;
                 const int64_t r1 = jobs[j].second;
@@ -1188,7 +1236,14 @@ bool swap_single_tensor(const llama_model * model,
     }
 
     for (ggml_tensor * t : copies) {
-        const bool loaded_is_float = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
+        quant_advisor_saved_tensor * carried = nullptr;
+        if (carried_evictions) {
+            auto cit = carried_evictions->find(t);
+            if (cit != carried_evictions->end()) {
+                carried = &cit->second;
+            }
+        }
+        const bool loaded_is_float = !carried && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
         if (loaded_is_float && !st->from_bridge && st->type == t->type) {
             // Path A: fake-quantize in-place on BF16/F16 GGUF
             const size_t dst_row_bytes = ggml_row_size(t->type, n_per_row);
@@ -1202,7 +1257,7 @@ bool swap_single_tensor(const llama_model * model,
                 const int64_t nr = std::min(rows_per_slice, n_rows - row0);
                 const int64_t ne = nr * n_per_row;
                 f32_buf.resize((size_t) ne);
-                dequantize_to_f32(eff_type, quantized_all.data() + (size_t) row0 * q_row_bytes, f32_buf.data(), ne);
+                dequantize_to_f32(eff_type, quantized_all + (size_t) row0 * q_row_bytes, f32_buf.data(), ne);
                 deq_slice.resize((size_t) nr * dst_row_bytes);
                 convert_from_f32(t->type, f32_buf.data(), deq_slice.data(), ne);
                 if (use_staged) {
@@ -1223,19 +1278,29 @@ bool swap_single_tensor(const llama_model * model,
         } else {
             // Path B: standalone backend buffer swap (handles quantized working models & safetensors sources!)
             quant_advisor_saved_tensor sv;
-            sv.tensor      = t;
-            sv.in_place    = false;
-            sv.src_name    = name;
-            sv.orig_type   = t->type;
-            for (int d = 0; d < 4; ++d) {
-                sv.orig_nb[d] = t->nb[d];
+            ggml_backend_buffer_type_t buft = nullptr;
+            size_t orig_nbytes = 0;
+            if (carried) {
+                // Reuse already-evicted host backup directly (skipping redundant H2D+D2H round-trip!)
+                sv = std::move(*carried);
+                carried_evictions->erase(t);
+                sv.temp_buffer = nullptr;
+                buft = sv.evicted_orig_buft ? sv.evicted_orig_buft : ggml_backend_cpu_buffer_type();
+            } else {
+                sv.tensor      = t;
+                sv.in_place    = false;
+                sv.src_name    = name;
+                sv.orig_type   = t->type;
+                for (int d = 0; d < 4; ++d) {
+                    sv.orig_nb[d] = t->nb[d];
+                }
+                sv.orig_data   = t->data;
+                sv.orig_buffer = t->buffer;
+                orig_nbytes    = ggml_nbytes(t);
+                buft           = ggml_backend_buffer_get_type(sv.orig_buffer);
             }
-            sv.orig_data   = t->data;
-            sv.orig_buffer = t->buffer;
-            const size_t orig_nbytes = ggml_nbytes(t);
 
             recompute_strides(t, eff_type);
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(sv.orig_buffer);
             const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
             const size_t need_size  = std::max(alloc_size, q_total_bytes + 256);
 
@@ -1256,7 +1321,9 @@ bool swap_single_tensor(const llama_model * model,
             if (orig_is_gpu) {
                 size_t free_b = 0, total_b = 0;
                 ggml_backend_dev_memory(orig_dev, &free_b, &total_b);
-                const size_t res = (orig_dev == gpu0_dev) ? (10240ull * 1024 * 1024) : gpu_reserve;
+                const size_t res = sv.evicted_orig
+                    ? ((orig_dev == gpu0_dev) ? (6144ull * 1024 * 1024) : (2048ull * 1024 * 1024))
+                    : ((orig_dev == gpu0_dev) ? (10240ull * 1024 * 1024) : gpu_reserve);
                 if (free_b < need_size + res) {
                     orig_has_room = false;
                 }
@@ -1265,7 +1332,7 @@ bool swap_single_tensor(const llama_model * model,
             // (e.g. full-recipe `verify` on 1xH100 or 6xH200) and free VRAM is tight, evict the
             // old larger weight buffer to host RAM and free its GPU allocation FIRST so the
             // smaller quantized replacement stays 100% on GPU (splits=1 instead of spilling to CPU!).
-            if (orig_is_gpu && !orig_has_room && replace_owned_buffer && sv.orig_buffer && orig_nbytes > 0) {
+            if (orig_is_gpu && !orig_has_room && !sv.evicted_orig && replace_owned_buffer && sv.orig_buffer && orig_nbytes > 0) {
                 t->type = sv.orig_type;
                 for (int d = 0; d < 4; ++d) {
                     t->nb[d] = sv.orig_nb[d];
@@ -1320,9 +1387,14 @@ bool swap_single_tensor(const llama_model * model,
                 }
             }
             if (!tmp_buf) {
-                t->type = sv.orig_type;
-                for (int d = 0; d < 4; ++d) {
-                    t->nb[d] = sv.orig_nb[d];
+                if (sv.evicted_orig) {
+                    std::string r_err;
+                    restore_saved_entry(sv, &src, replace_owned_buffer, r_err);
+                } else {
+                    t->type = sv.orig_type;
+                    for (int d = 0; d < 4; ++d) {
+                        t->nb[d] = sv.orig_nb[d];
+                    }
                 }
                 err = "swapper: failed to allocate standalone buffer (" + std::to_string(need_size) + " bytes) on " + ggml_backend_buft_name(buft);
                 return false;
@@ -1336,7 +1408,7 @@ bool swap_single_tensor(const llama_model * model,
             t->buffer = tmp_buf;
             t->data   = ggml_backend_buffer_get_base(tmp_buf);
             ggml_backend_buffer_init_tensor(tmp_buf, t);
-            ggml_backend_tensor_set(t, quantized_all.data(), 0, q_total_bytes);
+            ggml_backend_tensor_set(t, quantized_all, 0, q_total_bytes);
 
             saved.push_back(std::move(sv));
         }
@@ -1396,7 +1468,7 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
     for (size_t i = 0; i < to_swap.size(); ++i) {
         const auto & [name, eff_type] = to_swap[i];
         const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, replace_owned_buffer, next_name)) {
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, replace_owned_buffer, scratch, next_name)) {
             restore(err);
             return false;
         }
@@ -1455,6 +1527,8 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
     }
 
     // 2. Restore any previously swapped tensor that was removed or changed type (freeing its VRAM first!)
+    // For replaced tensors whose original GPU buffer was already evicted to host RAM, keep the host backup
+    // directly instead of re-uploading to GPU only to re-evict 1ms later!
     std::vector<std::string> to_restore;
     for (const auto & [name, cur_type] : applied_types) {
         const auto it = desired.find(name);
@@ -1462,6 +1536,7 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
             to_restore.push_back(name);
         }
     }
+    std::map<ggml_tensor *, quant_advisor_saved_tensor> carried_evictions;
     if (!to_restore.empty()) {
         std::vector<quant_advisor_saved_tensor> kept;
         kept.reserve(saved.size());
@@ -1471,8 +1546,21 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
                 if (!sv.in_place) {
                     any_type_changed = true;
                 }
-                if (!restore_saved_entry(sv, source, replace_owned_buffer, err)) {
-                    return false;
+                const bool will_replace = desired.find(sv.src_name) != desired.end();
+                if (will_replace && !sv.in_place && sv.evicted_orig && sv.tensor) {
+                    if (sv.temp_buffer) {
+                        ggml_backend_buffer_free(sv.temp_buffer);
+                        sv.temp_buffer = nullptr;
+                    }
+                    carried_evictions[sv.tensor] = std::move(sv);
+                } else {
+                    if (!restore_saved_entry(sv, source, replace_owned_buffer, err)) {
+                        for (auto & [_, cev] : carried_evictions) {
+                            std::string ce_err;
+                            restore_saved_entry(cev, source, replace_owned_buffer, ce_err);
+                        }
+                        return false;
+                    }
                 }
             } else {
                 kept.push_back(std::move(sv));
@@ -1497,7 +1585,11 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
         const auto & [name, eff_type] = to_swap[i];
         const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
         bool local_changed = false;
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, replace_owned_buffer, next_name)) {
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, replace_owned_buffer, scratch, next_name, &carried_evictions)) {
+            for (auto & [_, cev] : carried_evictions) {
+                std::string ce_err;
+                restore_saved_entry(cev, source, replace_owned_buffer, ce_err);
+            }
             return false;
         }
         if (local_changed) {
@@ -1506,6 +1598,11 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
         }
         applied_types[name] = eff_type;
         ++n_tensors_swapped;
+    }
+    // Safety net: restore any unconsumed carried evictions
+    for (auto & [_, cev] : carried_evictions) {
+        std::string ce_err;
+        restore_saved_entry(cev, source, replace_owned_buffer, ce_err);
     }
     return true;
 }
@@ -1535,4 +1632,5 @@ void quant_advisor_swap_guard::discard_for_teardown() {
     saved.clear();
     applied_types.clear();
     types_changed = false;
+    scratch.release();
 }

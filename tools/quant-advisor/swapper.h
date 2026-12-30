@@ -128,11 +128,36 @@ struct quant_advisor_saved_tensor {
     std::vector<uint8_t>       evicted_orig_bytes;
 };
 
+struct quant_advisor_raw_scratch {
+    uint8_t * data = nullptr;
+    size_t    cap  = 0;
+
+    quant_advisor_raw_scratch() = default;
+    ~quant_advisor_raw_scratch();
+    quant_advisor_raw_scratch(const quant_advisor_raw_scratch &) = delete;
+    quant_advisor_raw_scratch & operator=(const quant_advisor_raw_scratch &) = delete;
+
+    // Grow backing allocation without zero-initializing pages (avoids multi-GiB page-fault + munmap TLB shootdowns).
+    uint8_t * ensure(size_t need_bytes);
+    void      release();
+};
+
+struct quant_advisor_swap_scratch {
+    quant_advisor_raw_scratch quantized;
+    std::vector<float>        f32_buf;
+    std::vector<uint8_t>      nat_data;
+    std::vector<uint8_t>      nat_scales;
+
+    void release();
+};
+
 struct quant_advisor_swap_guard {
     const quant_advisor_source_index *      source = nullptr;
     std::vector<quant_advisor_saved_tensor> saved;
     std::map<std::string, ggml_type>        applied_types;
     bool                                    types_changed = false;
+    // Reusable host scratch buffers kept warm across tensors/bands to eliminate page-fault & munmap stalls
+    quant_advisor_swap_scratch              scratch;
     // Optional callback into quant_advisor_stream_model::replace_standalone_buffer for VRAM eviction
     std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> replace_owned_buffer;
 

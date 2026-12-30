@@ -151,6 +151,7 @@ struct fit_advisor_quant_solve_input {
     double time_limit_s         = 30.0;
     double mip_rel_gap          = 5e-3;
     double move_penalty_frac    = 5e-4;
+    int    threads              = 0;     // 0 = HiGHS default; 1 = single-threaded (safe for outer parallel workers)
 };
 
 struct fit_advisor_quant_solve_result {

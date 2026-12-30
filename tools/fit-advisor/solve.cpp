@@ -1888,6 +1888,9 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
 
     Highs highs;
     highs.setOptionValue("output_flag", false);
+    if (in.threads > 0) {
+        highs.setOptionValue("threads", in.threads);
+    }
     highs.setOptionValue("time_limit", in.time_limit_s);
     highs.setOptionValue("mip_rel_gap", in.mip_rel_gap);
     if (highs.passModel(model) != HighsStatus::kOk) {

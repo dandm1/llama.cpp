@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -1072,6 +1073,145 @@ void test_unified_per_layer_gpu_cpu_split_and_co_location() {
         distinct_gate_types.size(), r_fit.recipe.predicted_gen_tps, r_mix.recipe.predicted_gen_tps);
 }
 
+void test_parallel_solve_and_batch_verify_spec() {
+    // 1. Exercise outer parallel MILP pool with 3 MTP types x 4 depths + no-MTP = 13 concurrent jobs
+    quant_advisor_inventory inv = make_synthetic_inventory(8, false);
+    inv.n_layer_nextn = 1;
+    {
+        quant_advisor_tensor_desc td;
+        td.name = "blk.8.ffn_gate.weight"; td.layer = 8; td.kind = FIT_ADVISOR_TENSOR_FFN;
+        td.role = "mtp_ffn"; td.ne[0] = 2048; td.ne[1] = 2048; td.ne[2] = 1; td.ne[3] = 1;
+        td.quantizable = true; td.fixed_type = GGML_TYPE_Q8_0;
+        inv.tensors.push_back(td);
+        inv.layer_exec_count.push_back(1);
+    }
+    inv.build_default_groups(4);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name = "a_q4"; anch.base_bpw = 4.5;
+    for (const auto & g : inv.groups) {
+        for (ggml_type q : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id = g.id; pe.type = q; pe.bytes = inv.group_bytes(g, q); pe.kld_probed = true;
+            pe.delta.overall.mean_kld = (q == GGML_TYPE_Q8_0) ? 0.0 : 0.015;
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+    for (ggml_type mq : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+        quant_advisor_mtp_entry me;
+        me.anchor_name = "a_q4";
+        me.mtp_type    = mq;
+        me.mtp_accept  = (mq == GGML_TYPE_Q8_0) ? 0.85 : (mq == GGML_TYPE_Q6_K ? 0.84 : 0.78);
+        me.mtp_decay   = 0.85;
+        me.overall.accept_by_depth = { me.mtp_accept, me.mtp_accept * 0.9, me.mtp_accept * 0.8, me.mtp_accept * 0.7 };
+        me.overall.cum_by_depth    = { me.mtp_accept, me.mtp_accept * 0.8, me.mtp_accept * 0.65, me.mtp_accept * 0.5 };
+        sens.mtp_entries.push_back(me);
+    }
+
+    quant_advisor_hardware hw;
+    hw.hostname = "parallel-solve-host";
+    quant_advisor_hw_device gpu;
+    gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+    gpu.total_memory = 16ll * 1024 * 1024 * 1024;
+    gpu.free_memory  = 15ll * 1024 * 1024 * 1024;
+    hw.devices.push_back(gpu);
+    fit_advisor_device_measurements dm;
+    for (ggml_type q : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+        fit_advisor_matmul_rate mr;
+        mr.supported = true; mr.bytes_per_s = 800e9; mr.s_per_byte_b1 = 1.0 / 800e9;
+        dm.matmul[ggml_type_name(q)] = mr;
+    }
+    hw.measurements.devices["gpu0"] = dm;
+
+    quant_advisor_solve_options opts;
+    opts.ladder        = { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 };
+    opts.kv_opts       = { { GGML_TYPE_F16, GGML_TYPE_F16 } };
+    opts.ubatch_opts   = { 512, 1024 };
+    opts.allow_mtp     = true;
+    opts.max_mtp_depth = 4;
+    opts.mode          = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+    opts.max_kld       = 1.0;
+
+    // 2 ubatches x (1 no-MTP + 3*4 MTP) = 26 parallel jobs; verify deterministic repeated results!
+    const auto r1 = quant_advisor_solve(inv, sens, hw, opts);
+    const auto r2 = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(r1.ok && r2.ok);
+    CHECK(r1.recipe.hash() == r2.recipe.hash());
+    CHECK(r1.recipe.use_mtp == r2.recipe.use_mtp);
+    CHECK(r1.recipe.mtp_draft_n == r2.recipe.mtp_draft_n);
+
+    // 2. Verify swapper reusable raw scratch buffer growth & reuse
+    quant_advisor_raw_scratch scratch;
+    uint8_t * p1 = scratch.ensure(4096);
+    CHECK(p1 != nullptr && scratch.cap == 4096);
+    uint8_t * p2 = scratch.ensure(1024);
+    CHECK(p2 == p1 && scratch.cap == 4096);
+    uint8_t * p3 = scratch.ensure(16384);
+    CHECK(p3 != nullptr && scratch.cap == 16384);
+    scratch.release();
+    CHECK(scratch.data == nullptr && scratch.cap == 0);
+
+    // 3. Verify batch verify JSON spec parser
+    const std::string spec_path = "/tmp/test_qa_verify_batch_spec.json";
+    {
+        std::ofstream sf(spec_path);
+        sf << R"({
+          "jobs": [
+            {
+              "label": "literature/mlpc",
+              "hardware": "/tmp/hw_mlpc.json",
+              "recipe": "/tmp/rec1.json",
+              "out": "/tmp/rec1_v.json",
+              "emit_ini": "/tmp/preset1.ini",
+              "imatrix": "0.5:/tmp/a.gguf,0.5:/tmp/b.gguf",
+              "corpus_weight": "poetry=0.45,literature=0.45",
+              "solve_ctx": 262144,
+              "min_gen_tps": 8.0,
+              "gpus": "0,1",
+              "gpu_only": false,
+              "reserve_ram_gib": 16.0,
+              "trust_iters": 2,
+              "trust_radius": 6,
+              "swap_polish": 4,
+              "time_limit": 45.0
+            },
+            {
+              "label": "balanced_vram/6x3090_vram",
+              "hardware": "/tmp/hw_6x3090.json",
+              "recipe": "/tmp/rec2.json",
+              "out": "/tmp/rec2_v.json",
+              "gpu_only": true,
+              "solve_ctx": 262144
+            }
+          ]
+        })";
+    }
+    quant_advisor_verify_options base_v;
+    base_v.max_trust_iters = 3;
+    base_v.max_swap_polish = 8;
+    std::vector<quant_advisor_verify_batch_job> jobs;
+    std::string berr;
+    CHECK(quant_advisor_load_verify_batch_spec(spec_path, base_v, jobs, berr));
+    CHECK(jobs.size() == 2);
+    CHECK(jobs[0].label == "literature/mlpc");
+    CHECK(jobs[0].ini_out_path == "/tmp/preset1.ini");
+    CHECK(jobs[0].imatrix_sources.size() == 2);
+    CHECK(jobs[0].solve_opts.allowed_gpus.size() == 2);
+    CHECK(jobs[0].solve_opts.min_gen_tps == 8.0);
+    CHECK(jobs[0].solve_opts.reserve_ram_gib == 16.0);
+    CHECK(jobs[0].solve_opts.time_limit_s == 45.0);
+    CHECK(jobs[0].max_trust_iters == 2);
+    CHECK(jobs[0].max_swap_polish == 4);
+    CHECK(jobs[1].solve_opts.gpu_only == true);
+    CHECK(jobs[1].max_trust_iters == -1);
+    std::remove(spec_path.c_str());
+
+    std::printf("[PASS] test_parallel_solve_and_batch_verify_spec (26 parallel MILP jobs deterministic + batch spec OK)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1087,6 +1227,7 @@ int main() {
     test_mtp_multi_depth_solver();
     test_dynamic_mem_profile_sizing();
     test_unified_per_layer_gpu_cpu_split_and_co_location();
+    test_parallel_solve_and_batch_verify_spec();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

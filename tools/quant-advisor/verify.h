@@ -18,6 +18,7 @@ struct quant_advisor_verify_options {
     std::string hardware_path;
     std::string recipe_in_path;
     std::string recipe_out_path;
+    std::string ini_out_path;      // optional: rewrite verified server INI preset alongside recipe_out_path
     std::string work_model_path;
     std::string source_gguf_path;
     std::string ref_model_path;
@@ -71,6 +72,31 @@ std::vector<std::vector<size_t>> quant_advisor_partition_verify_sections(
     size_t budget_bytes);
 
 quant_advisor_verify_result quant_advisor_verify(const quant_advisor_verify_options & opts);
+
+struct quant_advisor_verify_batch_job {
+    std::string label;
+    std::string hardware_path;
+    std::string recipe_in_path;
+    std::string recipe_out_path;
+    std::string ini_out_path;
+    std::vector<quant_advisor_imatrix_source> imatrix_sources; // empty = inherit base opts
+    quant_advisor_solve_options               solve_opts;
+    int max_trust_iters      = -1; // <0 = inherit base opts
+    int initial_trust_radius = -1; // <0 = inherit base opts
+    int max_swap_polish      = -1; // <0 = inherit base opts
+};
+
+bool quant_advisor_load_verify_batch_spec(const std::string & json_path,
+                                          const quant_advisor_verify_options & base_opts,
+                                          std::vector<quant_advisor_verify_batch_job> & jobs_out,
+                                          std::string & err);
+
+// Load the working model ONCE and verify all batch jobs back-to-back via incremental hot-swaps,
+// re-blending imatrix in RAM between jobs when weights differ.
+bool quant_advisor_verify_batch(const quant_advisor_verify_options & base_opts,
+                                const std::vector<quant_advisor_verify_batch_job> & jobs,
+                                std::vector<quant_advisor_verify_result> & results_out,
+                                std::string & err);
 
 struct quant_advisor_build_options {
     std::string recipe_path;
