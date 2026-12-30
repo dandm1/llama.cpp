@@ -163,8 +163,8 @@ struct fit_advisor_quant_solve_input {
     double beta_slow_1            = 0.15;  // gentle ReLU slope for 0..knee below target
     double beta_slow_2            = 1.50;  // steeper ReLU slope beyond knee below target
     double vram_headroom_frac     = 0.94;  // soft VRAM headroom ReLU threshold per GPU (1.0 disables)
-    double vram_headroom_penalty  = 0.004; // KLD-equivalent penalty going from headroom_frac -> 100% per GPU
-    double free_gpu_bonus         = 0.0;   // KLD-equivalent benefit for leaving an entire GPU completely empty (0 MiB)
+    double vram_headroom_penalty  = 0.04;  // dimensionless rel-KLD penalty going from headroom_frac -> 100% per GPU
+    double free_gpu_bonus         = 0.0;   // dimensionless rel-KLD benefit for leaving an entire GPU completely empty (0 MiB)
     bool   contiguous_layer_homes = false; // true = monotonic GPU indices across layer homes (mainline llama.cpp: no -old!)
 
     double time_limit_s         = 30.0;

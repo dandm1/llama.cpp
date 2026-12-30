@@ -1633,22 +1633,27 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
             card_score[d] = bw * (1.0 + 0.02 * std::min(64.0, pcie));
             max_score = std::max(max_score, card_score[d]);
         }
+        // In ELASTIC mode, free_gpu_bonus is already dimensionless (fraction of baseline KLD per GPU,
+        // e.g. 0.05 = willing to trade ~5% relative KLD or speed to leave 1 GPU completely free) so it
+        // behaves consistently across Hybrid (KLD ~0.02) and tight VRAM-only (KLD ~0.30).
+        const double fgb_scale = is_elastic ? 1.0 : k_scale;
         for (size_t d = 0; d < nd; d++) {
             const double slow_frac = std::clamp(1.0 - card_score[d] / max_score, 0.0, 1.0);
             const double idx_frac  = (nd > 1) ? ((double) d / (double) (nd - 1)) : 0.0;
             // Up to +15% higher keep-cost on the slowest card + up to +4% on highest index -> deterministic free order
             const double mult = 1.0 + 0.15 * slow_frac + 0.04 * idx_frac;
-            lp.col_cost_[col_has_any(d)] += in.free_gpu_bonus * mult * k_scale;
+            lp.col_cost_[col_has_any(d)] += in.free_gpu_bonus * mult * fgb_scale;
         }
     }
     const bool use_headroom = (is_elastic || in.vram_headroom_penalty > 0.0) &&
                               in.vram_headroom_frac > 0.0 && in.vram_headroom_frac < 0.999 &&
                               in.vram_headroom_penalty > 0.0;
     if (use_headroom) {
+        const double hr_scale = is_elastic ? 1.0 : k_scale;
         for (size_t d = 0; d < nd; d++) {
             const double cap_mib  = std::max(1.0, (double) in.budget[d] / (double) UNIT);
             const double band_mib = std::max(1.0, (1.0 - in.vram_headroom_frac) * cap_mib);
-            lp.col_cost_[col_hr(d)] = (in.vram_headroom_penalty * k_scale) / band_mib;
+            lp.col_cost_[col_hr(d)] = (in.vram_headroom_penalty * hr_scale) / band_mib;
         }
     }
     if (is_elastic && in.target_gen_tps > 0.0) {

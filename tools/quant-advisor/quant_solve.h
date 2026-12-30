@@ -53,8 +53,8 @@ struct quant_advisor_solve_options {
     double                        beta_slow_1           = 0.15;  // gentle ReLU slope for 0..knee below target
     double                        beta_slow_2           = 1.50;  // steeper ReLU slope beyond knee below target
     double                        vram_headroom_frac    = 0.94;  // soft VRAM headroom ReLU threshold per GPU (1.0 disables)
-    double                        vram_headroom_penalty = 0.004; // KLD-equivalent penalty going 94% -> 100% per GPU
-    double                        free_gpu_bonus        = 0.0;   // KLD-equivalent bonus for leaving an entire GPU at 0 MiB
+    double                        vram_headroom_penalty = 0.04;  // dimensionless rel-KLD penalty going 94% -> 100% per GPU
+    double                        free_gpu_bonus        = 0.0;   // dimensionless rel-KLD bonus for leaving an entire GPU at 0 MiB
     double                        max_band_kld_thresh   = 0.0;   // optional per-band max KLD ceiling ReLU (0 = off, e.g. 0.06)
     double                        max_band_kld_penalty  = 0.50;  // slope above max_band_kld_thresh
     double                        kld_scale_override    = 0.0;   // 0 = auto (max(0.025, estimated feasible KLD floor))
