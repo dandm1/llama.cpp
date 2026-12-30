@@ -662,7 +662,9 @@ llama_context::llama_context(
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+        const char * no_pp_env = getenv("LLAMA_NO_PIPELINE_PARALLEL");
         bool pipeline_parallel =
+            !(no_pp_env && atoi(no_pp_env) != 0) &&
             model.n_devices() > 1 &&
             model.n_gpu_layers() > llama_model_n_layer_offload(&model) &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&

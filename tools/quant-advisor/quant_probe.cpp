@@ -329,6 +329,474 @@ quant_advisor_metrics subtract_metrics(const quant_advisor_metrics & a, const qu
 
 } // namespace
 
+double quant_advisor_type_bpw(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F32:     return 32.0;
+        case GGML_TYPE_F16:     return 16.0;
+        case GGML_TYPE_BF16:    return 16.0;
+        case GGML_TYPE_Q8_0:    return 8.50;
+        case GGML_TYPE_Q6_K:    return 6.56;
+        case GGML_TYPE_Q5_K:    return 5.54;
+        case GGML_TYPE_Q5_0:    return 5.50;
+        case GGML_TYPE_Q5_1:    return 6.00;
+        case GGML_TYPE_Q4_K:    return 4.58;
+        case GGML_TYPE_Q4_0:    return 4.50;
+        case GGML_TYPE_Q4_1:    return 5.00;
+        case GGML_TYPE_IQ4_NL:  return 4.50;
+        case GGML_TYPE_IQ4_XS:  return 4.25;
+        case GGML_TYPE_Q3_K:    return 3.44;
+        case GGML_TYPE_IQ3_S:   return 3.44;
+        case GGML_TYPE_IQ3_XXS: return 3.06;
+        case GGML_TYPE_Q2_K:    return 2.63;
+        case GGML_TYPE_IQ2_S:   return 2.50;
+        case GGML_TYPE_IQ2_XS:  return 2.31;
+        case GGML_TYPE_IQ2_XXS: return 2.06;
+        case GGML_TYPE_IQ1_M:   return 1.75;
+        case GGML_TYPE_IQ1_S:   return 1.56;
+        default: {
+            const int64_t bs = ggml_blck_size(t);
+            const size_t  ts = ggml_type_size(t);
+            return (bs > 0 && ts > 0) ? (8.0 * (double) ts / (double) bs) : 4.5;
+        }
+    }
+}
+
+double quant_advisor_rd_weight(double b, double b_hi, double b_lo, double alpha) {
+    const double x_hi = std::pow(2.0, -alpha * b_hi);
+    const double x_lo = std::pow(2.0, -alpha * b_lo);
+    const double x    = std::pow(2.0, -alpha * b);
+    if (std::abs(x_lo - x_hi) < 1e-15) {
+        return 1.0;
+    }
+    return (x - x_hi) / (x_lo - x_hi);
+}
+
+quant_advisor_metrics quant_advisor_subtract_metrics(const quant_advisor_metrics & a,
+                                                     const quant_advisor_metrics & b) {
+    return subtract_metrics(a, b);
+}
+
+quant_advisor_metrics quant_advisor_interp_metrics(const quant_advisor_metrics & m_hi,
+                                                   const quant_advisor_metrics & m_lo,
+                                                   double w) {
+    auto lerp_cm = [w](const quant_advisor_corpus_metrics & a, const quant_advisor_corpus_metrics & b) {
+        quant_advisor_corpus_metrics r = a;
+        r.mean_kld  = a.mean_kld  + w * (b.mean_kld  - a.mean_kld);
+        r.p95_kld   = a.p95_kld   + w * (b.p95_kld   - a.p95_kld);
+        r.max_kld   = a.max_kld   + w * (b.max_kld   - a.max_kld);
+        r.top1_drop = a.top1_drop + w * (b.top1_drop - a.top1_drop);
+        r.top5_drop = a.top5_drop + w * (b.top5_drop - a.top5_drop);
+        r.kld_se    = a.kld_se    + w * (b.kld_se    - a.kld_se);
+        r.delta_ppl = a.delta_ppl + w * (b.delta_ppl - a.delta_ppl);
+        r.cand_ppl  = r.ref_ppl + r.delta_ppl;
+        return r;
+    };
+    quant_advisor_metrics out;
+    out.overall = lerp_cm(m_hi.overall, m_lo.overall);
+    for (const auto & [c, ma] : m_hi.by_corpus) {
+        const auto it = m_lo.by_corpus.find(c);
+        if (it != m_lo.by_corpus.end()) {
+            out.by_corpus[c] = lerp_cm(ma, it->second);
+        } else {
+            out.by_corpus[c] = ma;
+        }
+    }
+    return out;
+}
+
+quant_advisor_metrics quant_advisor_scale_metrics(const quant_advisor_metrics & m_joint,
+                                                  double s_overall,
+                                                  const std::map<std::string, double> & s_by_corpus) {
+    auto scale_cm = [](const quant_advisor_corpus_metrics & m, double s) {
+        quant_advisor_corpus_metrics r = m;
+        r.mean_kld  = m.mean_kld  * s;
+        r.p95_kld   = m.p95_kld   * s;
+        r.max_kld   = m.max_kld   * s;
+        r.top1_drop = m.top1_drop * s;
+        r.top5_drop = m.top5_drop * s;
+        r.kld_se    = m.kld_se    * std::abs(s);
+        r.delta_ppl = m.delta_ppl * s;
+        r.cand_ppl  = r.ref_ppl + r.delta_ppl;
+        return r;
+    };
+    quant_advisor_metrics out;
+    out.overall = scale_cm(m_joint.overall, s_overall);
+    for (const auto & [c, mc] : m_joint.by_corpus) {
+        const auto it = s_by_corpus.find(c);
+        const double sc = it != s_by_corpus.end() ? it->second : s_overall;
+        out.by_corpus[c] = scale_cm(mc, sc);
+    }
+    return out;
+}
+
+bool quant_advisor_run_adaptive_ladder(
+        const std::vector<ggml_type> & ladder_non_anchor,
+        double group_ref_bytes,
+        double total_model_bytes,
+        double anchor_bpw,
+        const quant_advisor_adaptive_config & cfg,
+        const std::function<bool(ggml_type q, quant_advisor_metrics & out_delta, std::string & err)> & probe_fn,
+        quant_advisor_adaptive_result & out,
+        std::string & err) {
+    out = quant_advisor_adaptive_result{};
+    if (ladder_non_anchor.empty()) {
+        return true;
+    }
+
+    // Deduplicate and sort descending by effective bpw (highest precision -> lowest precision)
+    std::vector<ggml_type> ordered;
+    for (const ggml_type q : ladder_non_anchor) {
+        if (std::find(ordered.begin(), ordered.end(), q) == ordered.end()) {
+            ordered.push_back(q);
+        }
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](ggml_type a, ggml_type b) {
+        return quant_advisor_type_bpw(a) > quant_advisor_type_bpw(b);
+    });
+
+    if (!cfg.enabled || ordered.size() <= 2) {
+        for (const ggml_type q : ordered) {
+            quant_advisor_metrics m;
+            if (!probe_fn(q, m, err)) {
+                return false;
+            }
+            out.measured.insert(q);
+            out.deltas[q] = std::move(m);
+        }
+        return true;
+    }
+
+    // Separate Q2_K from smooth ladder: Q2_K is a non-importance K-quant with worse KLD at higher bpw
+    // than IQ2_S, so it must never be interpolated from IQ2_S or trigger early-stop before IQ2_S.
+    std::vector<ggml_type> smooth;
+    bool has_q2k = false;
+    for (const ggml_type q : ordered) {
+        if (q == GGML_TYPE_Q2_K) {
+            has_q2k = true;
+        } else {
+            smooth.push_back(q);
+        }
+    }
+    if (smooth.empty()) {
+        quant_advisor_metrics m;
+        if (!probe_fn(GGML_TYPE_Q2_K, m, err)) {
+            return false;
+        }
+        out.measured.insert(GGML_TYPE_Q2_K);
+        out.deltas[GGML_TYPE_Q2_K] = std::move(m);
+        return true;
+    }
+
+    // Build sparse skeleton over smooth ladder: always include front & back, plus closest smooth rungs
+    // near 3.44 bpw (Q3_K/IQ3_S) and 2.50 bpw (IQ2_S). Works cleanly on any custom ladder.
+    std::vector<size_t> skel_idxs;
+    skel_idxs.push_back(0);
+    const double target_bpws[2] = { 3.44, 2.50 };
+    for (double tb : target_bpws) {
+        size_t best_i = smooth.size();
+        double best_d = 0.45;
+        for (size_t i = 1; i + 1 < smooth.size(); ++i) {
+            const double d = std::abs(quant_advisor_type_bpw(smooth[i]) - tb);
+            if (d < best_d) {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if (best_i < smooth.size() && std::find(skel_idxs.begin(), skel_idxs.end(), best_i) == skel_idxs.end()) {
+            skel_idxs.push_back(best_i);
+        }
+    }
+    if (smooth.size() > 1) {
+        skel_idxs.push_back(smooth.size() - 1);
+    }
+    std::sort(skel_idxs.begin(), skel_idxs.end());
+    skel_idxs.erase(std::unique(skel_idxs.begin(), skel_idxs.end()), skel_idxs.end());
+
+    std::map<ggml_type, quant_advisor_metrics> measured_map;
+    auto probe_one = [&](ggml_type q) -> bool {
+        if (measured_map.find(q) != measured_map.end()) {
+            return true;
+        }
+        quant_advisor_metrics m;
+        if (!probe_fn(q, m, err)) {
+            return false;
+        }
+        measured_map[q] = std::move(m);
+        out.measured.insert(q);
+        return true;
+    };
+
+    // Shift raw negative noise floor (e.g. single bistable router-flip token in anchor) to >= 0
+    // purely for online curvature & slope decisions (emitted deltas remain raw for per-corpus PAVA).
+    auto clean_y = [&](ggml_type q) -> double {
+        double min_v = 0.0;
+        for (const auto & [_, mm] : measured_map) {
+            min_v = std::min(min_v, mm.overall.mean_kld);
+        }
+        const double sh = -min_v;
+        const auto it = measured_map.find(q);
+        return it != measured_map.end() ? std::max(0.0, it->second.overall.mean_kld + sh) : 0.0;
+    };
+
+    std::function<bool(size_t, size_t)> bisect_interval = [&](size_t i0, size_t i1) -> bool {
+        if (i1 <= i0 + 1) {
+            return true;
+        }
+        const ggml_type t0 = smooth[i0];
+        const ggml_type t1 = smooth[i1];
+        const double b0 = quant_advisor_type_bpw(t0);
+        const double b1 = quant_advisor_type_bpw(t1);
+        const double y0 = clean_y(t0);
+        const double y1 = clean_y(t1);
+        double max_gap = 0.0;
+        for (size_t k = i0 + 1; k < i1; ++k) {
+            const double bk   = quant_advisor_type_bpw(smooth[k]);
+            const double wlin = std::abs(b0 - b1) < 1e-12 ? 1.0 : (b0 - bk) / (b0 - b1);
+            const double wrd  = quant_advisor_rd_weight(bk, b0, b1, cfg.rd_alpha);
+            const double ylin = y0 + wlin * (y1 - y0);
+            const double yrd  = y0 + wrd  * (y1 - y0);
+            max_gap = std::max(max_gap, std::abs(ylin - yrd));
+        }
+        if (max_gap > cfg.bisect_tol) {
+            const size_t mid = (i0 + i1) / 2;
+            if (!probe_one(smooth[mid])) {
+                return false;
+            }
+            if (!bisect_interval(i0, mid)) {
+                return false;
+            }
+            if (!bisect_interval(mid, i1)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto eval_clean_curve = [&](size_t idx_end) -> std::vector<double> {
+        std::vector<size_t> m_idxs;
+        for (size_t i = 0; i <= idx_end; ++i) {
+            if (measured_map.find(smooth[i]) != measured_map.end()) {
+                m_idxs.push_back(i);
+            }
+        }
+        std::vector<double> est(idx_end + 1, 0.0);
+        for (size_t i = 0; i <= idx_end; ++i) {
+            if (measured_map.find(smooth[i]) != measured_map.end()) {
+                est[i] = clean_y(smooth[i]);
+            } else {
+                size_t lo_i = m_idxs.front();
+                size_t hi_i = m_idxs.back();
+                for (size_t mi : m_idxs) {
+                    if (mi < i) { lo_i = mi; }
+                    if (mi > i) { hi_i = mi; break; }
+                }
+                const double w = quant_advisor_rd_weight(
+                    quant_advisor_type_bpw(smooth[i]),
+                    quant_advisor_type_bpw(smooth[lo_i]),
+                    quant_advisor_type_bpw(smooth[hi_i]),
+                    cfg.rd_alpha);
+                est[i] = clean_y(smooth[lo_i]) + w * (clean_y(smooth[hi_i]) - clean_y(smooth[lo_i]));
+            }
+        }
+        return est;
+    };
+
+    const double eff_total = std::max(total_model_bytes, 1.0);
+    const double eff_abpw  = std::max(anchor_bpw, 1.0);
+
+    // Step 0: probe top smooth rung (e.g. Q6_K)
+    if (!probe_one(smooth[skel_idxs[0]])) {
+        return false;
+    }
+    size_t reached_idx = skel_idxs[0];
+    bool stopped = false;
+    {
+        const double b0 = quant_advisor_type_bpw(smooth[reached_idx]);
+        const double dbf = (group_ref_bytes * std::max(0.0, eff_abpw - b0) / eff_abpw) / eff_total;
+        const double y0  = std::max(0.0, measured_map[smooth[reached_idx]].overall.mean_kld);
+        if (dbf > 0.0 && y0 >= cfg.min_dkld && (y0 / dbf) > cfg.max_slope) {
+            stopped = true;
+            out.stop_type = smooth[reached_idx];
+        }
+    }
+
+    // Walk remaining skeleton rungs: bisect [prev, curr] FIRST, then check local consecutive-rung slopes
+    for (size_t si = 1; si < skel_idxs.size() && !stopped; ++si) {
+        const size_t prev_idx = skel_idxs[si - 1];
+        const size_t curr_idx = skel_idxs[si];
+        if (!probe_one(smooth[curr_idx])) {
+            return false;
+        }
+        if (!bisect_interval(prev_idx, curr_idx)) {
+            return false;
+        }
+        reached_idx = curr_idx;
+        const auto est = eval_clean_curve(curr_idx);
+        for (size_t j = prev_idx + 1; j <= curr_idx; ++j) {
+            const double b_cur = quant_advisor_type_bpw(smooth[j]);
+            // Use a minimum 0.30 bpw finite-difference baseline so near-identical bpw pairs
+            // (e.g. q4_K=4.58 vs iq4_nl=4.50, or iq2_s=2.50 vs iq2_xs=2.31) don't amplify tiny KLD noise.
+            size_t p = j - 1;
+            while (p > prev_idx && (quant_advisor_type_bpw(smooth[p]) - b_cur) < 0.30) {
+                --p;
+            }
+            const double b_prev = quant_advisor_type_bpw(smooth[p]);
+            const double dbf    = (group_ref_bytes * std::max(0.0, b_prev - b_cur) / eff_abpw) / eff_total;
+            const double dk     = est[j] - est[p];
+            if (dbf > 0.0 && dk >= cfg.min_dkld && (dk / dbf) > cfg.max_slope) {
+                stopped = true;
+                out.stop_type = smooth[j];
+                break;
+            }
+        }
+    }
+
+    // Floor anchor: if early-stop halted before the lowest rung, probe ONLY smooth.back() (no bisection below stop)
+    // so every skipped low-bpw rung stays strictly bracket-interpolated (zero unbounded extrapolation).
+    size_t fill_end = reached_idx;
+    if (reached_idx + 1 < smooth.size() && cfg.floor_anchor) {
+        if (!probe_one(smooth.back())) {
+            return false;
+        }
+        fill_end = smooth.size() - 1;
+    }
+
+    // Populate out.deltas for all smooth rungs [0 .. fill_end]
+    std::vector<size_t> final_m_idxs;
+    for (size_t i = 0; i <= fill_end; ++i) {
+        if (measured_map.find(smooth[i]) != measured_map.end()) {
+            final_m_idxs.push_back(i);
+        }
+    }
+    for (size_t i = 0; i <= fill_end; ++i) {
+        const ggml_type q = smooth[i];
+        const auto it = measured_map.find(q);
+        if (it != measured_map.end()) {
+            out.deltas[q] = it->second;
+        } else {
+            size_t lo_i = final_m_idxs.front();
+            size_t hi_i = final_m_idxs.back();
+            for (size_t mi : final_m_idxs) {
+                if (mi < i) { lo_i = mi; }
+                if (mi > i) { hi_i = mi; break; }
+            }
+            const ggml_type t0 = smooth[lo_i];
+            const ggml_type t1 = smooth[hi_i];
+            const double w = quant_advisor_rd_weight(
+                quant_advisor_type_bpw(q),
+                quant_advisor_type_bpw(t0),
+                quant_advisor_type_bpw(t1),
+                cfg.rd_alpha);
+            out.deltas[q] = quant_advisor_interp_metrics(measured_map[t0], measured_map[t1], w);
+        }
+    }
+
+    // Direct Q2_K measurement whenever the filled range extends to/below Q2_K bpw
+    if (has_q2k && quant_advisor_type_bpw(smooth[fill_end]) <= quant_advisor_type_bpw(GGML_TYPE_Q2_K) + 0.05) {
+        if (!probe_one(GGML_TYPE_Q2_K)) {
+            return false;
+        }
+        out.deltas[GGML_TYPE_Q2_K] = measured_map[GGML_TYPE_Q2_K];
+    }
+
+    return true;
+}
+
+void quant_advisor_split_joint_ffn(
+        const std::map<ggml_type, quant_advisor_metrics> & joint_deltas,
+        ggml_type split_hi,
+        const quant_advisor_metrics & gu_delta_hi,
+        ggml_type split_lo,
+        const quant_advisor_metrics & gu_delta_lo,
+        std::map<ggml_type, quant_advisor_metrics> & out_gu_deltas,
+        std::map<ggml_type, quant_advisor_metrics> & out_dn_deltas) {
+    out_gu_deltas.clear();
+    out_dn_deltas.clear();
+
+    auto sub_delta = [](const quant_advisor_metrics & j, const quant_advisor_metrics & gu) {
+        auto sub_cm = [](const quant_advisor_corpus_metrics & x, const quant_advisor_corpus_metrics & y) {
+            quant_advisor_corpus_metrics r = x;
+            r.mean_kld  = x.mean_kld  - y.mean_kld;
+            r.p95_kld   = x.p95_kld   - y.p95_kld;
+            r.max_kld   = x.max_kld   - y.max_kld;
+            r.top1_drop = x.top1_drop - y.top1_drop;
+            r.top5_drop = x.top5_drop - y.top5_drop;
+            r.kld_se    = x.kld_se;
+            r.delta_ppl = x.delta_ppl - y.delta_ppl;
+            r.cand_ppl  = r.ref_ppl + r.delta_ppl;
+            return r;
+        };
+        quant_advisor_metrics d;
+        d.overall = sub_cm(j.overall, gu.overall);
+        for (const auto & [c, x] : j.by_corpus) {
+            const auto it = gu.by_corpus.find(c);
+            d.by_corpus[c] = it != gu.by_corpus.end() ? sub_cm(x, it->second) : x;
+        }
+        return d;
+    };
+
+    auto compute_share = [](const quant_advisor_metrics & j,
+                            const quant_advisor_metrics & gu,
+                            double & ov_share,
+                            std::map<std::string, double> & corp_share) {
+        auto ratio = [](double k_gu, double k_joint, double fallback) {
+            const double g = std::max(0.0, k_gu);
+            const double d = std::max(0.0, k_joint - k_gu);
+            if (g + d <= 1e-5) {
+                return fallback;
+            }
+            return std::clamp(g / (g + d), 0.25, 0.85);
+        };
+        ov_share = ratio(gu.overall.mean_kld, j.overall.mean_kld, 0.65);
+        corp_share.clear();
+        for (const auto & [c, mj] : j.by_corpus) {
+            const auto it = gu.by_corpus.find(c);
+            const double k_gu = it != gu.by_corpus.end() ? it->second.mean_kld : 0.0;
+            corp_share[c] = ratio(k_gu, mj.mean_kld, ov_share);
+        }
+    };
+
+    double ov1 = 0.65, ov2 = 0.65;
+    std::map<std::string, double> cp1, cp2;
+    const auto it_hi = joint_deltas.find(split_hi);
+    const auto it_lo = joint_deltas.find(split_lo);
+    if (it_hi != joint_deltas.end()) {
+        compute_share(it_hi->second, gu_delta_hi, ov1, cp1);
+    }
+    if (it_lo != joint_deltas.end()) {
+        compute_share(it_lo->second, gu_delta_lo, ov2, cp2);
+    } else {
+        ov2 = ov1;
+        cp2 = cp1;
+    }
+    const double b1 = quant_advisor_type_bpw(split_hi);
+    const double b2 = quant_advisor_type_bpw(split_lo);
+
+    for (const auto & [q, jd] : joint_deltas) {
+        if (q == split_hi) {
+            out_gu_deltas[q] = gu_delta_hi;
+            out_dn_deltas[q] = sub_delta(jd, gu_delta_hi);
+        } else if (q == split_lo) {
+            out_gu_deltas[q] = gu_delta_lo;
+            out_dn_deltas[q] = sub_delta(jd, gu_delta_lo);
+        } else {
+            const double bq   = quant_advisor_type_bpw(q);
+            const double frac = (std::abs(b1 - b2) < 1e-12) ? 0.0 : std::clamp((b1 - bq) / (b1 - b2), 0.0, 1.0);
+            const double sov  = ov1 + frac * (ov2 - ov1);
+            std::map<std::string, double> scp_gu, scp_dn;
+            for (const auto & [c, _] : jd.by_corpus) {
+                const double s1 = cp1.count(c) ? cp1[c] : ov1;
+                const double s2 = cp2.count(c) ? cp2[c] : ov2;
+                const double sc = s1 + frac * (s2 - s1);
+                scp_gu[c] = sc;
+                scp_dn[c] = 1.0 - sc;
+            }
+            out_gu_deltas[q] = quant_advisor_scale_metrics(jd, sov, scp_gu);
+            out_dn_deltas[q] = quant_advisor_scale_metrics(jd, 1.0 - sov, scp_dn);
+        }
+    }
+}
+
 std::vector<quant_advisor_corpus_file> quant_advisor_parse_corpora(const std::string & spec, int default_chunks) {
     std::vector<quant_advisor_corpus_file> out;
     std::stringstream ss(spec);
@@ -607,6 +1075,10 @@ bool quant_advisor_eval_session::init(const std::string & work_model_path,
     // Disable CUDA graphs during hot-swap probing so backend_sched re-selects kernels cleanly
 #ifndef _WIN32
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+    // Avoid wasted multi-copy pipeline-parallel sched_reserve failures during packed multi-GPU probing
+    if (pack_chunks != 1) {
+        setenv("LLAMA_NO_PIPELINE_PARALLEL", "1", 0);
+    }
 #endif
     ggml_backend_load_all();
 
@@ -1608,84 +2080,440 @@ bool quant_advisor_profile(const quant_advisor_profile_options & opts,
         std::string reset_err;
         sess.reset_incremental_swaps(reset_err);
     } else {
-        for (const auto & g : inv.groups) {
-            if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) {
+        auto ends_with = [](const std::string & s, const std::string & suf) {
+            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+
+        // Compute total trunk reference bytes for byte-share cap & marginal-slope denominators
+        std::vector<ggml_type> group_anchor_type(inv.groups.size(), GGML_TYPE_COUNT);
+        std::vector<size_t>    group_ref_bytes(inv.groups.size(), 0);
+        double total_trunk_bytes = 0.0;
+        for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
+            const auto & g = inv.groups[gi];
+            if (g.layer_begin >= (int32_t) inv.n_layer) {
                 continue;
             }
-            bool any_pending = false;
-            for (const ggml_type q : ladder) {
-                if (const auto * ex = anchor->find(g.id, q); !ex || !ex->kld_probed) {
-                    any_pending = true;
-                    break;
-                }
-            }
-            if (!any_pending) {
-                continue;
-            }
-            try_cache_group_raw(g);
             const auto it_bt = anchor->base_group_types.find(g.id);
-            const ggml_type g_anchor_type = it_bt != anchor->base_group_types.end()
+            const ggml_type at = it_bt != anchor->base_group_types.end()
                 ? quant_advisor_parse_type(it_bt->second)
-                : GGML_TYPE_COUNT;
-            for (const ggml_type q : ladder) {
-                if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
+                : (g.pinned ? g.pinned_type : GGML_TYPE_Q8_0);
+            group_anchor_type[gi] = at;
+            group_ref_bytes[gi]   = inv.group_bytes(g, at);
+            total_trunk_bytes    += (double) group_ref_bytes[gi];
+        }
+        if (total_trunk_bytes <= 0.0) {
+            total_trunk_bytes = 1.0;
+        }
+
+        // Discover joint FFN (gate+up, down) pairs eligible for combined probing + 2-point gu_share split
+        std::map<std::string, size_t> gid_to_idx;
+        for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
+            const auto & g = inv.groups[gi];
+            if (!g.pinned && g.layer_begin < (int32_t) inv.n_layer) {
+                gid_to_idx[g.id] = gi;
+            }
+        }
+        std::vector<std::pair<size_t, size_t>> joint_pairs;
+        std::set<size_t> in_joint_pair;
+        if (opts.joint_ffn_probe) {
+            for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
+                const auto & g = inv.groups[gi];
+                if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) {
                     continue;
                 }
-                std::map<std::string, ggml_type> ov;
-                bool any_loaded = false;
-                bool all_match_cur = (!sess.source.has_lora && g_anchor_type == q);
+                std::string dn_id;
+                if (ends_with(g.id, "_ffn_exps_gu")) {
+                    dn_id = g.id.substr(0, g.id.size() - 3) + "_down";
+                } else if (ends_with(g.id, "_ffn_gu")) {
+                    dn_id = g.id.substr(0, g.id.size() - 3) + "_down";
+                } else {
+                    continue;
+                }
+                const auto it_dn = gid_to_idx.find(dn_id);
+                if (it_dn == gid_to_idx.end()) {
+                    continue;
+                }
+                const size_t gi_dn = it_dn->second;
+                const auto & g_dn  = inv.groups[gi_dn];
+                if (g.layer_begin != g_dn.layer_begin || g.layer_end != g_dn.layer_end) {
+                    continue;
+                }
+                if (group_anchor_type[gi] != group_anchor_type[gi_dn]) {
+                    continue;
+                }
+                const double pair_share = (double) (group_ref_bytes[gi] + group_ref_bytes[gi_dn]) / total_trunk_bytes;
+                if (opts.min_full_probe_share > 0.0 && pair_share < opts.min_full_probe_share) {
+                    continue;
+                }
+                joint_pairs.emplace_back(gi, gi_dn);
+                in_joint_pair.insert(gi);
+                in_joint_pair.insert(gi_dn);
+            }
+        }
+
+        size_t n_capped_groups = 0;
+        size_t n_full_single   = 0;
+        for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
+            const auto & g = inv.groups[gi];
+            if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer || in_joint_pair.count(gi)) {
+                continue;
+            }
+            const double share = (double) group_ref_bytes[gi] / total_trunk_bytes;
+            if (opts.min_full_probe_share > 0.0 && share < opts.min_full_probe_share) {
+                ++n_capped_groups;
+            } else {
+                ++n_full_single;
+            }
+        }
+        LOG_INF("%s: smart profiling plan: byte_cap=%.2f%% (%zu capped groups), adaptive_bisection=%s (tol=%.4f, max_slope=%.2f, rd_alpha=%.2f, floor=%s), joint_ffn=%s (%zu pairs, %zu full single groups)\n",
+            __func__, opts.min_full_probe_share * 100.0, n_capped_groups,
+            opts.adaptive_bisection ? "on" : "off", opts.bisect_tol, opts.max_probe_slope, opts.rd_alpha,
+            opts.floor_anchor ? "on" : "off",
+            opts.joint_ffn_probe ? "on" : "off", joint_pairs.size(), n_full_single);
+
+        quant_advisor_adaptive_config adaptive_cfg;
+        adaptive_cfg.enabled      = opts.adaptive_bisection;
+        adaptive_cfg.bisect_tol   = opts.bisect_tol;
+        adaptive_cfg.max_slope    = opts.max_probe_slope;
+        adaptive_cfg.min_dkld     = opts.min_slope_dkld;
+        adaptive_cfg.rd_alpha     = opts.rd_alpha;
+        adaptive_cfg.floor_anchor = opts.floor_anchor;
+
+        auto try_cache_groups_raw = [&](const std::vector<size_t> & gis, const std::string & label) {
+            std::vector<std::string> tnames;
+            size_t est_raw_bytes = 0;
+            size_t max_swap_bytes = 0;
+            for (const size_t gi : gis) {
+                const auto & g = inv.groups[gi];
+                for (const size_t ti : g.tensor_indices) {
+                    const auto & td = inv.tensors[ti];
+                    if (!td.quantizable) { continue; }
+                    tnames.push_back(td.name);
+                    est_raw_bytes += (size_t) td.n_elements() * 2u;
+                }
+                size_t gmax = 0;
+                for (const ggml_type q : ladder) {
+                    gmax = std::max(gmax, inv.group_bytes(g, q));
+                }
+                max_swap_bytes += gmax;
+            }
+            const size_t spare_ram = spare_host_ram_bytes();
+            constexpr size_t reserve = 12ull * 1024 * 1024 * 1024;
+            if (!tnames.empty() && spare_ram > est_raw_bytes + max_swap_bytes + reserve) {
+                std::string cache_err;
+                const size_t budget = spare_ram - max_swap_bytes - reserve;
+                if (sess.source.cache_native_tensors(tnames, budget, cache_err)) {
+                    LOG_INF("%s: cached raw native tensors for %s in host RAM (%.2f GiB, spare=%.2f GiB)\n",
+                        __func__, label.c_str(),
+                        (double) sess.source.native_cache_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double) spare_ram / (1024.0 * 1024.0 * 1024.0));
+                }
+            }
+        };
+
+        auto upsert_probe = [&](const quant_advisor_group_desc & g,
+                                ggml_type q,
+                                const quant_advisor_metrics & delta,
+                                bool interpolated) {
+            quant_advisor_probe_entry pe;
+            if (const auto * existing = anchor->find(g.id, q)) {
+                pe = *existing;
+            } else {
+                pe.group_id = g.id;
+                pe.type     = q;
+                pe.bytes    = inv.group_bytes(g, q);
+            }
+            pe.kld_probed   = true;
+            pe.interpolated = interpolated;
+            pe.delta        = delta;
+            anchor->upsert(pe);
+        };
+
+        auto eval_groups_at = [&](const std::vector<size_t> & gis,
+                                  ggml_type q,
+                                  const std::string & tag,
+                                  quant_advisor_metrics & out_delta,
+                                  std::string & eval_err) -> bool {
+            std::map<std::string, ggml_type> ov;
+            bool any_loaded = false;
+            bool all_match_cur = !sess.source.has_lora;
+            size_t total_q_bytes = 0;
+            for (const size_t gi : gis) {
+                const auto & g = inv.groups[gi];
+                total_q_bytes += inv.group_bytes(g, q);
+                if (group_anchor_type[gi] != q) {
+                    all_match_cur = false;
+                }
                 for (const size_t ti : g.tensor_indices) {
                     if (inv.tensors[ti].quantizable) {
                         const std::string & tname = inv.tensors[ti].name;
                         ov[tname] = q;
-                        const auto copies = llama_quant_get_tensors(sess.model, tname.c_str());
-                        if (!copies.empty()) {
+                        if (!llama_quant_get_tensors(sess.model, tname.c_str()).empty()) {
                             any_loaded = true;
                         }
                     }
                 }
-                if (ov.empty()) {
-                    continue;
+            }
+            const auto t_p0 = std::chrono::steady_clock::now();
+            quant_advisor_metrics cand_m;
+            if (ov.empty() || !any_loaded || all_match_cur) {
+                cand_m = anchor->base_metrics;
+            } else {
+                size_t n_sw = 0;
+                if (!sess.evaluate_overrides_incremental(ov, cand_m, n_sw, eval_err)) {
+                    return false;
                 }
-                const auto t_p0 = std::chrono::steady_clock::now();
-                quant_advisor_metrics cand_m;
-                if (!any_loaded || all_match_cur) {
-                    cand_m = anchor->base_metrics;
-                } else {
-                    size_t n_sw = 0;
-                    if (!sess.evaluate_overrides_incremental(ov, cand_m, n_sw, err)) {
+            }
+            const double p_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
+            ++probes_done;
+            out_delta = subtract_metrics(cand_m, anchor->base_metrics);
+            LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB | %.1fs | probe #%zu)%s\n",
+                __func__, tag.c_str(), ggml_type_name(q),
+                out_delta.overall.mean_kld, out_delta.overall.p95_kld,
+                out_delta.overall.top1_drop, out_delta.overall.delta_ppl,
+                total_q_bytes / (1024 * 1024), p_sec, probes_done,
+                (!any_loaded ? " [unused-in-decode]" : (all_match_cur ? " [matches-anchor]" : "")));
+            return true;
+        };
+
+        auto non_anchor_ladder_desc = [&](ggml_type g_anchor_t) {
+            std::vector<ggml_type> out_l;
+            for (const ggml_type q : ladder) {
+                if (q != g_anchor_t && std::find(out_l.begin(), out_l.end(), q) == out_l.end()) {
+                    out_l.push_back(q);
+                }
+            }
+            std::stable_sort(out_l.begin(), out_l.end(), [](ggml_type a, ggml_type b) {
+                return quant_advisor_type_bpw(a) > quant_advisor_type_bpw(b);
+            });
+            return out_l;
+        };
+
+        const quant_advisor_metrics zero_delta = subtract_metrics(anchor->base_metrics, anchor->base_metrics);
+
+        // 1. Standalone trunk groups (not part of a joint FFN pair)
+        for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
+            const auto & g = inv.groups[gi];
+            if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer || in_joint_pair.count(gi)) {
+                continue;
+            }
+            const ggml_type g_anchor_t = group_anchor_type[gi];
+            const auto non_anchor = non_anchor_ladder_desc(g_anchor_t);
+
+            // Always ensure anchor rung entry (delta=0) is recorded if anchor type is in ladder
+            if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end()) {
+                if (const auto * ex = anchor->find(g.id, g_anchor_t); !ex || !ex->kld_probed) {
+                    upsert_probe(g, g_anchor_t, zero_delta, false);
+                }
+            }
+            if (non_anchor.empty()) {
+                continue;
+            }
+
+            const double share = (double) group_ref_bytes[gi] / total_trunk_bytes;
+            if (opts.min_full_probe_share > 0.0 && share < opts.min_full_probe_share) {
+                // Byte-share cap: probe ONLY the highest non-anchor rung (typically q6_K)
+                const ggml_type top_q = non_anchor.front();
+                if (const auto * ex = anchor->find(g.id, top_q); !ex || !ex->kld_probed) {
+                    quant_advisor_metrics delta_m;
+                    if (!eval_groups_at({ gi }, top_q, g.id + " byte-cap", delta_m, err)) {
                         sess.source.clear_native_cache();
                         return false;
                     }
+                    upsert_probe(g, top_q, delta_m, false);
+                    if (!opts.sensitivity_path.empty()) {
+                        std::string save_err;
+                        out.save(opts.sensitivity_path, save_err);
+                    }
+                    std::string reset_err;
+                    sess.reset_incremental_swaps(reset_err);
                 }
-                const double p_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
-                ++probes_done;
-                const double el_p = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prof_start).count();
-                const double eta_m = probes_done > 0
-                    ? (el_p * (double) (total_pending_probes > probes_done ? total_pending_probes - probes_done : 0) / (double) probes_done) / 60.0
-                    : 0.0;
-                quant_advisor_probe_entry pe;
-                if (const auto * existing = anchor->find(g.id, q)) {
-                    pe = *existing;
-                } else {
-                    pe.group_id = g.id;
-                    pe.type     = q;
-                    pe.bytes    = inv.group_bytes(g, q);
-                }
-                pe.kld_probed = true;
-                pe.delta      = subtract_metrics(cand_m, anchor->base_metrics);
-                anchor->upsert(pe);
+                continue;
+            }
 
-                LOG_INF("%s: [%s] %-6s dKLD=%+.6e p95=%+.6e top1=%+.4f dPPL=%+.4f (%zu MiB | %.1fs | %zu/%zu ETA %.1fm)%s\n",
-                    __func__, g.id.c_str(), ggml_type_name(q),
-                    pe.delta.overall.mean_kld, pe.delta.overall.p95_kld,
-                    pe.delta.overall.top1_drop, pe.delta.overall.delta_ppl,
-                    pe.bytes / (1024 * 1024), p_sec, probes_done, total_pending_probes, eta_m,
-                    (!any_loaded ? " [unused-in-decode]" : (all_match_cur ? " [matches-anchor]" : "")));
+            // Resume check: skip group if all non-anchor rungs are already populated
+            bool all_done = true;
+            for (const ggml_type q : non_anchor) {
+                if (const auto * ex = anchor->find(g.id, q); !ex || !ex->kld_probed) {
+                    all_done = false;
+                    break;
+                }
+            }
+            if (all_done) {
+                continue;
+            }
+
+            try_cache_groups_raw({ gi }, g.id);
+            quant_advisor_adaptive_result ares;
+            auto probe_cb = [&](ggml_type q, quant_advisor_metrics & out_d, std::string & cb_err) -> bool {
+                if (const auto * ex = anchor->find(g.id, q); ex && ex->kld_probed && !ex->interpolated) {
+                    out_d = ex->delta;
+                    return true;
+                }
+                if (!eval_groups_at({ gi }, q, g.id, out_d, cb_err)) {
+                    return false;
+                }
+                upsert_probe(g, q, out_d, false);
                 if (!opts.sensitivity_path.empty()) {
                     std::string save_err;
                     out.save(opts.sensitivity_path, save_err);
                 }
+                return true;
+            };
+            if (!quant_advisor_run_adaptive_ladder(
+                    non_anchor, (double) group_ref_bytes[gi], total_trunk_bytes,
+                    quant_advisor_type_bpw(g_anchor_t), adaptive_cfg, probe_cb, ares, err)) {
+                sess.source.clear_native_cache();
+                return false;
+            }
+            size_t n_interp = 0;
+            for (const auto & [q, dm] : ares.deltas) {
+                const bool is_interp = (ares.measured.count(q) == 0);
+                if (is_interp) {
+                    ++n_interp;
+                    upsert_probe(g, q, dm, true);
+                }
+            }
+            if (n_interp > 0) {
+                LOG_INF("%s: [%s] adaptive summary: %zu measured + %zu rd-interpolated rungs%s\n",
+                    __func__, g.id.c_str(), ares.measured.size(), n_interp,
+                    ares.stop_type != GGML_TYPE_COUNT
+                        ? (std::string(" (slope stop @ ") + ggml_type_name(ares.stop_type) + ")").c_str()
+                        : "");
+            }
+            if (!opts.sensitivity_path.empty()) {
+                std::string save_err;
+                out.save(opts.sensitivity_path, save_err);
+            }
+            {
+                std::string reset_err;
+                sess.reset_incremental_swaps(reset_err);
+            }
+            sess.source.clear_native_cache();
+        }
+
+        // 2. Joint FFN pairs (gate+up+down probed together + 2 gu-only split probes)
+        for (const auto & [gi_gu, gi_dn] : joint_pairs) {
+            const auto & g_gu = inv.groups[gi_gu];
+            const auto & g_dn = inv.groups[gi_dn];
+            const ggml_type g_anchor_t = group_anchor_type[gi_gu];
+            const auto non_anchor = non_anchor_ladder_desc(g_anchor_t);
+
+            if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end()) {
+                if (const auto * ex = anchor->find(g_gu.id, g_anchor_t); !ex || !ex->kld_probed) {
+                    upsert_probe(g_gu, g_anchor_t, zero_delta, false);
+                }
+                if (const auto * ex = anchor->find(g_dn.id, g_anchor_t); !ex || !ex->kld_probed) {
+                    upsert_probe(g_dn, g_anchor_t, zero_delta, false);
+                }
+            }
+            if (non_anchor.empty()) {
+                continue;
+            }
+
+            bool both_done = true;
+            for (const ggml_type q : non_anchor) {
+                const auto * eg = anchor->find(g_gu.id, q);
+                const auto * ed = anchor->find(g_dn.id, q);
+                if (!eg || !eg->kld_probed || !ed || !ed->kld_probed) {
+                    both_done = false;
+                    break;
+                }
+            }
+            if (both_done) {
+                continue;
+            }
+
+            const std::string band_label = g_gu.id.substr(0, g_gu.id.size() - 3); // strip "_gu"
+            try_cache_groups_raw({ gi_gu, gi_dn }, "JOINT " + band_label);
+
+            quant_advisor_adaptive_result jres;
+            auto joint_cb = [&](ggml_type q, quant_advisor_metrics & out_d, std::string & cb_err) -> bool {
+                return eval_groups_at({ gi_gu, gi_dn }, q, "JOINT " + band_label, out_d, cb_err);
+            };
+            const double pair_bytes = (double) (group_ref_bytes[gi_gu] + group_ref_bytes[gi_dn]);
+            if (!quant_advisor_run_adaptive_ladder(
+                    non_anchor, pair_bytes, total_trunk_bytes,
+                    quant_advisor_type_bpw(g_anchor_t), adaptive_cfg, joint_cb, jres, err)) {
+                sess.source.clear_native_cache();
+                return false;
+            }
+
+            // Pick 2 split rungs from measured smooth rungs: split_hi (near q3_K) and split_lo (lowest measured, e.g. iq1_m)
+            std::vector<ggml_type> meas_smooth;
+            for (const ggml_type q : jres.measured) {
+                if (q != GGML_TYPE_Q2_K) {
+                    meas_smooth.push_back(q);
+                }
+            }
+            if (meas_smooth.empty()) {
+                meas_smooth.assign(jres.measured.begin(), jres.measured.end());
+            }
+            std::sort(meas_smooth.begin(), meas_smooth.end(), [](ggml_type a, ggml_type b) {
+                return quant_advisor_type_bpw(a) > quant_advisor_type_bpw(b);
+            });
+            const ggml_type split_lo = meas_smooth.back();
+            ggml_type split_hi = split_lo;
+            if (meas_smooth.size() >= 2) {
+                if (std::find(meas_smooth.begin(), meas_smooth.end(), GGML_TYPE_Q3_K) != meas_smooth.end() &&
+                    split_lo != GGML_TYPE_Q3_K) {
+                    split_hi = GGML_TYPE_Q3_K;
+                } else {
+                    double best_d = 1e9;
+                    for (const ggml_type q : meas_smooth) {
+                        if (q == split_lo) { continue; }
+                        const double d = std::abs(quant_advisor_type_bpw(q) - 3.44);
+                        if (d < best_d) {
+                            best_d   = d;
+                            split_hi = q;
+                        }
+                    }
+                }
+            }
+
+            auto eval_gu_split = [&](ggml_type st, quant_advisor_metrics & out_d) -> bool {
+                if (const auto * ex = anchor->find(g_gu.id, st); ex && ex->kld_probed && !ex->interpolated) {
+                    out_d = ex->delta;
+                    return true;
+                }
+                return eval_groups_at({ gi_gu }, st, "SPLIT-GU " + g_gu.id, out_d, err);
+            };
+
+            quant_advisor_metrics gu_hi, gu_lo;
+            if (!eval_gu_split(split_hi, gu_hi)) {
+                sess.source.clear_native_cache();
+                return false;
+            }
+            if (split_lo != split_hi) {
+                if (!eval_gu_split(split_lo, gu_lo)) {
+                    sess.source.clear_native_cache();
+                    return false;
+                }
+            } else {
+                gu_lo = gu_hi;
+            }
+
+            std::map<ggml_type, quant_advisor_metrics> gu_deltas, dn_deltas;
+            quant_advisor_split_joint_ffn(jres.deltas, split_hi, gu_hi, split_lo, gu_lo, gu_deltas, dn_deltas);
+            for (const auto & [q, gm] : gu_deltas) {
+                const bool is_direct = (q == split_hi || q == split_lo);
+                upsert_probe(g_gu, q, gm, !is_direct);
+            }
+            for (const auto & [q, dm] : dn_deltas) {
+                upsert_probe(g_dn, q, dm, true);
+            }
+
+            LOG_INF("%s: [JOINT %s] done: %zu joint + %d split probes (@ %s/%s) -> populated %zu rungs for %s & %s%s\n",
+                __func__, band_label.c_str(), jres.measured.size(), (split_lo != split_hi ? 2 : 1),
+                ggml_type_name(split_hi), ggml_type_name(split_lo), jres.deltas.size(),
+                g_gu.id.c_str(), g_dn.id.c_str(),
+                jres.stop_type != GGML_TYPE_COUNT
+                    ? (std::string(" (slope stop @ ") + ggml_type_name(jres.stop_type) + ")").c_str()
+                    : "");
+
+            if (!opts.sensitivity_path.empty()) {
+                std::string save_err;
+                out.save(opts.sensitivity_path, save_err);
             }
             {
                 std::string reset_err;

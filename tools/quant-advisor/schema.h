@@ -164,11 +164,12 @@ struct quant_advisor_inventory {
 
 struct quant_advisor_probe_entry {
     std::string           group_id;
-    ggml_type             type        = GGML_TYPE_Q4_K;
-    size_t                bytes       = 0;
-    double                imatrix_mse = 0.0; // Tier-0 CPU weighted MSE
-    bool                  kld_probed  = false;
-    quant_advisor_metrics delta;             // marginal delta relative to anchor base
+    ggml_type             type         = GGML_TYPE_Q4_K;
+    size_t                bytes        = 0;
+    double                imatrix_mse  = 0.0; // Tier-0 CPU weighted MSE
+    bool                  kld_probed   = false;
+    bool                  interpolated = false; // true when filled via bracketed rate-distortion interpolation or joint-FFN split
+    quant_advisor_metrics delta;                // marginal delta relative to anchor base
 };
 
 struct quant_advisor_window_record {

@@ -303,6 +303,12 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--work-type" && i + 1 < argc)   { opts.work_model_type = argv[++i]; }
         else if (a == "--window-bg" && i + 1 < argc)   { opts.window_bg = argv[++i]; }
         else if (a == "--window-mem-gib" && i + 1 < argc) { opts.window_mem_gib = std::stod(argv[++i]); }
+        else if (a == "--min-full-probe-share" && i + 1 < argc) { opts.min_full_probe_share = std::stod(argv[++i]); }
+        else if (a == "--no-adaptive-bisection")       { opts.adaptive_bisection = false; }
+        else if (a == "--bisect-tol" && i + 1 < argc)  { opts.bisect_tol = std::stod(argv[++i]); }
+        else if (a == "--max-probe-slope" && i + 1 < argc) { opts.max_probe_slope = std::stod(argv[++i]); }
+        else if (a == "--no-floor-anchor")             { opts.floor_anchor = false; }
+        else if (a == "--no-joint-ffn")                { opts.joint_ffn_probe = false; }
     }
     if (opts.work_model_path.empty()) {
         opts.work_model_path = opts.source_gguf_path;

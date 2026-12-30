@@ -803,14 +803,18 @@ bool quant_advisor_sensitivity::save(const std::string & path, std::string & err
     for (const auto & a : anchors) {
         json je = json::array();
         for (const auto & e : a.entries) {
-            je.push_back({
+            json e_obj = {
                 { "group_id",    e.group_id },
                 { "type",        ggml_type_name(e.type) },
                 { "bytes",       e.bytes },
                 { "imatrix_mse", e.imatrix_mse },
                 { "kld_probed",  e.kld_probed },
                 { "delta",       metrics_to_json(e.delta) },
-            });
+            };
+            if (e.interpolated) {
+                e_obj["interpolated"] = true;
+            }
+            je.push_back(std::move(e_obj));
         }
         json jw = json::array();
         for (const auto & w : a.windows) {
@@ -931,8 +935,9 @@ bool quant_advisor_sensitivity::load(const std::string & path, std::string & err
                         const ggml_type t = quant_advisor_parse_type(je.value("type", "q4_K"));
                         e.type        = t != GGML_TYPE_COUNT ? t : GGML_TYPE_Q4_K;
                         e.bytes       = je.value("bytes", (size_t) 0);
-                        e.imatrix_mse = je.value("imatrix_mse", 0.0);
-                        e.kld_probed  = je.value("kld_probed", false);
+                        e.imatrix_mse  = je.value("imatrix_mse", 0.0);
+                        e.kld_probed   = je.value("kld_probed", false);
+                        e.interpolated = je.value("interpolated", false);
                         if (je.contains("delta")) {
                             e.delta = metrics_from_json(je.at("delta"));
                         }

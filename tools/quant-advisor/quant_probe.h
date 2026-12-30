@@ -10,8 +10,10 @@
 #include "stream_loader.h"
 #include "swapper.h"
 
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -148,7 +150,66 @@ struct quant_advisor_profile_options {
     // "none" (disabled), or explicit ggml_type ("q8_0", "bf16", "f16", "f32").
     std::string window_bg      = "none";
     double      window_mem_gib = 0.0; // 0 = auto-size (collapses 100% into VRAM when anchor + window fit in VRAM)
+
+    // Smart profiling acceleration ("Sim D"):
+    // 1) Byte-share cap: groups < min_full_probe_share of total model bytes only probe the top non-anchor rung (e.g. q6_K).
+    // 2) Online coupled adaptive bisection + marginal-slope early stop + floor anchor (bracketed 2^(-rd_alpha*bpw) interpolation, zero extrapolation).
+    // 3) Joint FFN probing: pairs *_ffn_exps_gu + *_ffn_exps_down (and large dense *_ffn_gu + *_ffn_down) across the ladder + 2 gu-only split probes.
+    double min_full_probe_share = 0.005;  // 0.0 disables byte-share cap
+    bool   adaptive_bisection   = true;   // false probes the full ladder sequentially
+    double bisect_tol           = 0.0020; // max |linear - rd| curvature uncertainty before midpoint backfill
+    double max_probe_slope      = 0.50;   // marginal slope ceiling (dKLD / saved_model_frac)
+    double min_slope_dkld       = 0.0005; // minimum dKLD to trigger slope early-stop
+    double rd_alpha             = 1.75;   // rate-distortion exponent (2^(-rd_alpha * bpw))
+    bool   floor_anchor         = true;   // probe lowest ladder rung after early-stop so skipped rungs stay bracketed
+    bool   joint_ffn_probe      = true;   // joint gate+up+down probing + 2-point gu_share split
 };
+
+// Pure adaptive-ladder & joint-FFN attribution helpers (directly unit-testable)
+struct quant_advisor_adaptive_config {
+    bool   enabled      = true;
+    double bisect_tol   = 0.0020;
+    double max_slope    = 0.50;
+    double min_dkld     = 0.0005;
+    double rd_alpha     = 1.75;
+    bool   floor_anchor = true;
+};
+
+struct quant_advisor_adaptive_result {
+    std::map<ggml_type, quant_advisor_metrics> deltas;
+    std::set<ggml_type>                        measured;
+    ggml_type                                  stop_type = GGML_TYPE_COUNT;
+};
+
+double quant_advisor_type_bpw(ggml_type t);
+double quant_advisor_rd_weight(double b, double b_hi, double b_lo, double alpha = 1.75);
+quant_advisor_metrics quant_advisor_interp_metrics(const quant_advisor_metrics & m_hi,
+                                                   const quant_advisor_metrics & m_lo,
+                                                   double w);
+quant_advisor_metrics quant_advisor_scale_metrics(const quant_advisor_metrics & m_joint,
+                                                  double s_overall,
+                                                  const std::map<std::string, double> & s_by_corpus);
+quant_advisor_metrics quant_advisor_subtract_metrics(const quant_advisor_metrics & a,
+                                                     const quant_advisor_metrics & b);
+
+bool quant_advisor_run_adaptive_ladder(
+    const std::vector<ggml_type> & ladder_non_anchor,
+    double group_ref_bytes,
+    double total_model_bytes,
+    double anchor_bpw,
+    const quant_advisor_adaptive_config & cfg,
+    const std::function<bool(ggml_type q, quant_advisor_metrics & out_delta, std::string & err)> & probe_fn,
+    quant_advisor_adaptive_result & out,
+    std::string & err);
+
+void quant_advisor_split_joint_ffn(
+    const std::map<ggml_type, quant_advisor_metrics> & joint_deltas,
+    ggml_type split_hi,
+    const quant_advisor_metrics & gu_delta_hi,
+    ggml_type split_lo,
+    const quant_advisor_metrics & gu_delta_lo,
+    std::map<ggml_type, quant_advisor_metrics> & out_gu_deltas,
+    std::map<ggml_type, quant_advisor_metrics> & out_dn_deltas);
 
 // Partition movable inventory groups into contiguous architectural windows fitting within `budget_bytes` delta.
 // Keeps paired groups sharing [layer_begin, layer_end) together whenever possible and respects layer_exec_count boundaries.

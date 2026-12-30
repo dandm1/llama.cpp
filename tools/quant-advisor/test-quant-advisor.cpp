@@ -1277,6 +1277,175 @@ void test_monotone_negative_delta_cleanup() {
     std::printf("[PASS] test_monotone_negative_delta_cleanup (100%% q8_0 chosen despite negative poetry noise)\n");
 }
 
+void test_adaptive_bisection_floor_and_q2k() {
+    const std::vector<ggml_type> ladder11 = {
+        GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_K, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_M
+    };
+
+    auto make_m = [](double ov, double poe, double cod) {
+        quant_advisor_metrics m;
+        m.overall.mean_kld = ov;
+        m.overall.p95_kld  = ov * 2.0;
+        m.overall.top1_drop = ov * 1.5;
+        m.by_corpus["poetry"].mean_kld = poe;
+        m.by_corpus["code"].mean_kld   = cod;
+        return m;
+    };
+
+    // Case 1: Pure 2^(-1.75*b) rate-distortion curve + non-monotone Q2_K spike (higher KLD than IQ2_S)
+    {
+        const double x_ref = std::pow(2.0, -1.75 * 8.50);
+        auto true_kld = [&](ggml_type q) {
+            if (q == GGML_TYPE_Q2_K) { return 0.029; } // deliberately worse than iq2_s (~0.0086)
+            const double b = quant_advisor_type_bpw(q);
+            return 0.18 * (std::pow(2.0, -1.75 * b) - x_ref);
+        };
+        quant_advisor_adaptive_config cfg;
+        cfg.enabled      = true;
+        cfg.bisect_tol   = 0.0020;
+        cfg.max_slope    = 0.50;
+        cfg.min_dkld     = 0.0005;
+        cfg.rd_alpha     = 1.75;
+        cfg.floor_anchor = true;
+
+        quant_advisor_adaptive_result res;
+        std::string err;
+        auto probe = [&](ggml_type q, quant_advisor_metrics & out_d, std::string &) {
+            const double k = true_kld(q);
+            out_d = make_m(k, k * 1.3, k * 0.7);
+            return true;
+        };
+        // Large group (12% of model bytes) with gentle curve -> reaches iq1_m cleanly
+        CHECK(quant_advisor_run_adaptive_ladder(ladder11, 12.0, 100.0, 8.50, cfg, probe, res, err));
+        CHECK(res.deltas.size() == ladder11.size());
+        // Q2_K must be directly measured and match its spike exactly (never interpolated from iq2_s!)
+        CHECK(res.measured.count(GGML_TYPE_Q2_K) == 1);
+        CHECK(std::abs(res.deltas[GGML_TYPE_Q2_K].overall.mean_kld - 0.029) < 1e-9);
+        // Should only measure sparse skeleton + q2_K (5 probes out of 11!)
+        CHECK(res.measured.size() <= 6);
+        // Every smooth rung (including iq4_nl, q5_K, q4_K, iq4_xs, iq3_xxs, iq2_xs) matches 2^-1.75b curve exactly
+        for (ggml_type q : ladder11) {
+            CHECK(std::abs(res.deltas[q].overall.mean_kld - true_kld(q)) < 1e-6);
+            CHECK(std::abs(res.deltas[q].by_corpus["poetry"].mean_kld - true_kld(q) * 1.3) < 1e-6);
+        }
+    }
+
+    // Case 2: Steep cliff at q3_K -> must bisect (measure q4_K), trigger slope stop, AND measure floor anchor iq1_m
+    {
+        std::map<ggml_type, double> cliff = {
+            { GGML_TYPE_Q6_K,    0.0005 },
+            { GGML_TYPE_Q5_K,    0.0012 },
+            { GGML_TYPE_Q4_K,    0.0025 },
+            { GGML_TYPE_IQ4_NL,  0.0026 },
+            { GGML_TYPE_IQ4_XS,  0.0030 },
+            { GGML_TYPE_Q3_K,    0.0320 }, // steep jump -> high curvature AND slope > 0.50!
+            { GGML_TYPE_IQ3_XXS, 0.0420 },
+            { GGML_TYPE_Q2_K,    0.0750 },
+            { GGML_TYPE_IQ2_S,   0.0560 },
+            { GGML_TYPE_IQ2_XS,  0.0640 },
+            { GGML_TYPE_IQ1_M,   0.0950 },
+        };
+        quant_advisor_adaptive_config cfg;
+        cfg.enabled      = true;
+        cfg.bisect_tol   = 0.0020;
+        cfg.max_slope    = 0.50;
+        cfg.min_dkld     = 0.0005;
+        cfg.rd_alpha     = 1.75;
+        cfg.floor_anchor = true;
+
+        quant_advisor_adaptive_result res;
+        std::string err;
+        auto probe = [&](ggml_type q, quant_advisor_metrics & out_d, std::string &) {
+            const double k = cliff.at(q);
+            out_d = make_m(k, k * 1.2, k * 0.8);
+            return true;
+        };
+        CHECK(quant_advisor_run_adaptive_ladder(ladder11, 5.0, 100.0, 8.50, cfg, probe, res, err));
+        CHECK(res.stop_type == GGML_TYPE_Q3_K);
+        // Must have bisected into q4_K, skipped iq2_s/iq2_xs, and probed floor anchor iq1_m + direct q2_K
+        CHECK(res.measured.count(GGML_TYPE_Q4_K) == 1);
+        CHECK(res.measured.count(GGML_TYPE_IQ2_S) == 0);
+        CHECK(res.measured.count(GGML_TYPE_IQ2_XS) == 0);
+        CHECK(res.measured.count(GGML_TYPE_IQ1_M) == 1);
+        CHECK(res.measured.count(GGML_TYPE_Q2_K) == 1);
+        // All 11 rungs populated, and iq2_s/iq2_xs are strictly bracketed between q3_K (0.032) and iq1_m (0.095)
+        CHECK(res.deltas.size() == ladder11.size());
+        CHECK(res.deltas[GGML_TYPE_IQ2_S].overall.mean_kld > 0.032 && res.deltas[GGML_TYPE_IQ2_S].overall.mean_kld < 0.095);
+        CHECK(res.deltas[GGML_TYPE_IQ2_XS].overall.mean_kld > res.deltas[GGML_TYPE_IQ2_S].overall.mean_kld);
+    }
+
+    // Case 3: Schema JSON round-trip of `interpolated` flag
+    {
+        quant_advisor_sensitivity s;
+        s.model_name = "test-interp";
+        quant_advisor_anchor a;
+        a.name = "anchor_q8_0";
+        quant_advisor_probe_entry p1;
+        p1.group_id = "G1"; p1.type = GGML_TYPE_Q6_K; p1.kld_probed = true; p1.interpolated = false;
+        quant_advisor_probe_entry p2;
+        p2.group_id = "G1"; p2.type = GGML_TYPE_Q5_K; p2.kld_probed = true; p2.interpolated = true;
+        a.entries.push_back(p1);
+        a.entries.push_back(p2);
+        s.anchors.push_back(a);
+        const std::string p = "/tmp/test_qa_interp_roundtrip.json";
+        std::string err;
+        CHECK(s.save(p, err));
+        quant_advisor_sensitivity s2;
+        CHECK(s2.load(p, err));
+        std::remove(p.c_str());
+        const auto * r1 = s2.anchors[0].find("G1", GGML_TYPE_Q6_K);
+        const auto * r2 = s2.anchors[0].find("G1", GGML_TYPE_Q5_K);
+        CHECK(r1 && !r1->interpolated);
+        CHECK(r2 && r2->interpolated);
+    }
+
+    std::printf("[PASS] test_adaptive_bisection_floor_and_q2k (smooth RD, cliff bisect+floor, direct q2_K, JSON roundtrip OK)\n");
+}
+
+void test_joint_ffn_two_point_split() {
+    auto make_m = [](double ov, double poe, double cod) {
+        quant_advisor_metrics m;
+        m.overall.mean_kld = ov;
+        m.overall.delta_ppl = ov * 10.0;
+        m.by_corpus["poetry"].mean_kld = poe;
+        m.by_corpus["code"].mean_kld   = cod;
+        return m;
+    };
+
+    std::map<ggml_type, quant_advisor_metrics> joint = {
+        { GGML_TYPE_Q6_K,  make_m(0.0020, 0.0030, 0.0010) },
+        { GGML_TYPE_Q4_K,  make_m(0.0060, 0.0090, 0.0030) },
+        { GGML_TYPE_Q3_K,  make_m(0.0200, 0.0300, 0.0100) },
+        { GGML_TYPE_IQ2_S, make_m(0.0500, 0.0700, 0.0300) },
+        { GGML_TYPE_IQ1_M, make_m(0.1000, 0.1400, 0.0600) },
+    };
+    // gu_share drifts from 0.72 at q3_K (3.44 bpw) down to 0.58 at iq1_m (1.75 bpw)
+    const quant_advisor_metrics gu_hi = make_m(0.0200 * 0.72, 0.0300 * 0.75, 0.0100 * 0.65);
+    const quant_advisor_metrics gu_lo = make_m(0.1000 * 0.58, 0.1400 * 0.60, 0.0600 * 0.50);
+
+    std::map<ggml_type, quant_advisor_metrics> out_gu, out_dn;
+    quant_advisor_split_joint_ffn(joint, GGML_TYPE_Q3_K, gu_hi, GGML_TYPE_IQ1_M, gu_lo, out_gu, out_dn);
+
+    CHECK(out_gu.size() == joint.size());
+    CHECK(out_dn.size() == joint.size());
+    // Exact preservation on split rungs + additive conservation everywhere
+    for (const auto & [q, jm] : joint) {
+        CHECK(std::abs((out_gu[q].overall.mean_kld + out_dn[q].overall.mean_kld) - jm.overall.mean_kld) < 1e-9);
+        CHECK(std::abs((out_gu[q].by_corpus["poetry"].mean_kld + out_dn[q].by_corpus["poetry"].mean_kld) - jm.by_corpus.at("poetry").mean_kld) < 1e-9);
+        CHECK(std::abs((out_gu[q].by_corpus["code"].mean_kld + out_dn[q].by_corpus["code"].mean_kld) - jm.by_corpus.at("code").mean_kld) < 1e-9);
+    }
+    // Above q3_K (q6_K, q4_K) clamps to split_hi share (0.72 overall, 0.75 poetry)
+    CHECK(std::abs(out_gu[GGML_TYPE_Q4_K].overall.mean_kld / joint[GGML_TYPE_Q4_K].overall.mean_kld - 0.72) < 1e-6);
+    CHECK(std::abs(out_gu[GGML_TYPE_Q4_K].by_corpus["poetry"].mean_kld / joint[GGML_TYPE_Q4_K].by_corpus["poetry"].mean_kld - 0.75) < 1e-6);
+    // At iq2_s (2.50 bpw), frac = (3.44 - 2.50)/(3.44 - 1.75) = 0.55621 -> share ~ 0.6421
+    const double exp_frac = (3.44 - 2.50) / (3.44 - 1.75);
+    const double exp_s    = 0.72 + exp_frac * (0.58 - 0.72);
+    CHECK(std::abs(out_gu[GGML_TYPE_IQ2_S].overall.mean_kld / joint[GGML_TYPE_IQ2_S].overall.mean_kld - exp_s) < 1e-6);
+
+    std::printf("[PASS] test_joint_ffn_two_point_split (2-pt bpw-interpolated gu_share + conservation OK)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1294,6 +1463,8 @@ int main() {
     test_unified_per_layer_gpu_cpu_split_and_co_location();
     test_parallel_solve_and_batch_verify_spec();
     test_monotone_negative_delta_cleanup();
+    test_adaptive_bisection_floor_and_q2k();
+    test_joint_ffn_two_point_split();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
