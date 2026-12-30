@@ -337,7 +337,7 @@ int cmd_solve(int argc, char ** argv) {
         if (a == "-h" || a == "--help") {
             std::printf(
                 "usage: llama-quant-advisor solve --inventory inv.json --sensitivity sens.json --hardware hw.json\n"
-                "         [--workload chat|rag|batch|agent] [--ctx 8192] [--slots 1]\n"
+                "         [--workload chat|rag|batch|agent] [--ctx 8192] [--slots 1] [--ubatch 512,2048,4096]\n"
                 "         [--min-gen-tps X | --max-kld Y | --pareto N]\n"
                 "         [--corpus-weight poetry=2,literature=2,code=0.5]\n"
                 "         [--p95-thresh 0.15] [--top1-thresh 0.06]\n"
@@ -352,6 +352,12 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--workload" && i + 1 < argc)        { opts.workload = argv[++i]; }
         else if (a == "--ctx" && i + 1 < argc)             { opts.n_ctx    = (uint32_t) std::stoul(argv[++i]); }
         else if (a == "--slots" && i + 1 < argc)           { opts.n_slots  = (uint32_t) std::stoul(argv[++i]); }
+        else if (a == "--ubatch" && i + 1 < argc) {
+            opts.ubatch_opts.clear();
+            for (const auto & tok : parse_csv_list(argv[++i])) {
+                opts.ubatch_opts.push_back((uint32_t) std::stoul(tok));
+            }
+        }
         else if (a == "--min-gen-tps" && i + 1 < argc)     { opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.min_gen_tps = std::stod(argv[++i]); }
         else if (a == "--max-request-s" && i + 1 < argc)   { opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.max_request_s = std::stod(argv[++i]); }
         else if (a == "--max-kld" && i + 1 < argc)         { opts.mode = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD; opts.max_kld = std::stod(argv[++i]); }
