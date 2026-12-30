@@ -1406,17 +1406,40 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
         if (pu.home_block < 0) {
             continue;
         }
+        const bool is_draft_pu = active_draft && inv.is_draft_layer(pu.layer);
         const double exec_mul = (pu.layer < inv.layers.size())
             ? (double) std::max<uint32_t>(1u, inv.layers[pu.layer].exec_count) : 1.0;
+        const size_t act_bytes_d1 = batch_ver > 0
+            ? std::max<size_t>(1, (pu.act_bytes_ver * (size_t) batch_gen) / (size_t) batch_ver)
+            : pu.act_bytes_ver;
+        auto pu_gen_excursion = [&](int from_dev, int to_dev) -> double {
+            if (!is_draft_pu) {
+                return exec_mul * excursion_at(from_dev, to_dev, batch_ver, pu.act_bytes_ver);
+            }
+            if (depth == 0) {
+                return 0.0;
+            }
+            const double e_d1 = excursion_at(from_dev, to_dev, batch_gen, act_bytes_d1);
+            const double e_dv = excursion_at(from_dev, to_dev, batch_ver, pu.act_bytes_ver);
+            double eg = inv.draft_is_block() ? e_dv : (double) depth * e_d1;
+            if (inv.draft_follows_target()) {
+                eg += e_dv;
+            }
+            return eg;
+        };
+        const double pp_mul = (is_draft_pu && inv.draft_shares_kv()) ? 0.0 : exec_mul;
         for (size_t d = 0; d < nd; d++) {
             const int rh = dev_of(ref_home_for_gpu[d]);
-            const double eg = exec_mul * excursion_at(rh, (int) d, batch_ver, pu.act_bytes_ver);
-            const double ep = exec_mul * excursion_at(rh, (int) d, n_ub,      pu.act_bytes_pp);
+            const double eg = pu_gen_excursion(rh, (int) d);
+            const double ep = pp_mul * excursion_at(rh, (int) d, n_ub, pu.act_bytes_pp);
             away_gen_us[p * nd + d] = eg;
             away_req_us[p * nd + d] = n_gen * eg + n_pp * ep;
         }
         // Reference PCIe prefill copy time at ref_cpu_home
         auto cpu_prefill_copy_us = [&](int h_dev) -> double {
+            if (pp_mul <= 0.0) {
+                return 0.0;
+            }
             const int taker = fit_advisor_offload_taker(devices, n_ub, h_dev, &wl);
             if (taker < 0 || !devices[(size_t) taker].meas) {
                 return 0.0;
@@ -1431,13 +1454,13 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 const double uniform = 1.0 - std::pow(1.0 - (double) inv.n_expert_used / (double) inv.n_expert, (double) n_ub);
                 share = wl.expert_coverage > 0.0 ? wl.expert_coverage : std::min(uniform, n_ub >= 256 ? 0.6 : 1.0);
             }
-            return exec_mul * n_pp * ((double) pu_mid_bytes[p] * share / (rate * 1e9) * 1e6);
+            return pp_mul * n_pp * ((double) pu_mid_bytes[p] * share / (rate * 1e9) * 1e6);
         };
         const double ref_copy_pp = cpu_prefill_copy_us(ref_cpu_home);
         for (size_t h = 0; h < nk; h++) {
             const int h_dev = dev_of(h);
-            const double eg = exec_mul * excursion_at(h_dev, fit_advisor_allocation::DEV_CPU, batch_ver, pu.act_bytes_ver);
-            const double ep = exec_mul * excursion_at(h_dev, fit_advisor_allocation::DEV_CPU, n_ub,      pu.act_bytes_pp);
+            const double eg = pu_gen_excursion(h_dev, fit_advisor_allocation::DEV_CPU);
+            const double ep = pp_mul * excursion_at(h_dev, fit_advisor_allocation::DEV_CPU, n_ub, pu.act_bytes_pp);
             const double diff_pp = std::max(0.0, cpu_prefill_copy_us(h_dev) - ref_copy_pp);
             zcpu_gen_us[p * nk + h] = eg;
             zcpu_req_us[p * nk + h] = n_gen * eg + n_pp * ep + diff_pp;
