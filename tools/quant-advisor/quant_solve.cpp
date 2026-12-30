@@ -883,7 +883,9 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         const int64_t margin = gpu_devs[d]->margin;
         qin.budget[d] = std::max<int64_t>(0, gpu_devs[d]->free_memory - margin);
         if (dyn_compute_total > 0) {
-            const double share = (nd <= 1) ? 1.0 : (d == 0 ? 0.75 : 0.45);
+            // Symmetric per-GPU compute scratchpad share when nd > 1 so CUDA0 is not artificially
+            // penalized relative to CUDA1..N when free_gpu_bonus evaluates which card to leave empty.
+            const double share = (nd <= 1) ? 1.0 : 0.55;
             qin.compute_layers[d] = std::max<int64_t>(512ll * MB, (int64_t) std::llround((double) dyn_compute_total * share)) + 256ll * MB;
             qin.compute_store[d]  = std::min<int64_t>(qin.compute_layers[d], 384ll * MB);
         } else {

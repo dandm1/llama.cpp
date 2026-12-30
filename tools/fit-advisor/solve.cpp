@@ -1608,9 +1608,37 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     lp.col_cost_[col_st1]  = (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) ? 0.0 : (in.top1_drop_penalty * k_scale);
 
     // GPU exclusion bonus & soft VRAM headroom / soft speed ReLU costs (active in ELASTIC or when free_gpu_bonus > 0)
+    // Add a small deterministic tie-breaker on col_has_any(d) favoring keeping faster / lower-index cards
+    // active and freeing slower (lower memory BW / slower PCIe) or higher-index cards first when cards are near-tied.
     if (in.free_gpu_bonus > 0.0) {
+        double max_score = 1.0;
+        std::vector<double> card_score(nd, 1.0);
         for (size_t d = 0; d < nd; d++) {
-            lp.col_cost_[col_has_any(d)] += in.free_gpu_bonus * k_scale;
+            double bw = 1.0;
+            double pcie = 1.0;
+            if (d < devices.size() && devices[d].meas) {
+                const auto & dm = *devices[d].meas;
+                auto it = dm.matmul.find("q4_K");
+                if (it != dm.matmul.end() && it->second.bytes_per_s > 0.0) {
+                    bw = it->second.bytes_per_s * 1e-9;
+                } else {
+                    for (const auto & [k, v] : dm.matmul) {
+                        if (v.supported && v.bytes_per_s > 0.0) { bw = v.bytes_per_s * 1e-9; break; }
+                    }
+                }
+                const double h2d = dm.copy.h2d_pinned_gb_s > 0.0 ? dm.copy.h2d_pinned_gb_s : dm.copy.h2d_gb_s;
+                if (h2d > 0.0) { pcie = h2d; }
+            }
+            // Combine memory bandwidth + PCIe link speed into a preference score (higher = better card to keep)
+            card_score[d] = bw * (1.0 + 0.02 * std::min(64.0, pcie));
+            max_score = std::max(max_score, card_score[d]);
+        }
+        for (size_t d = 0; d < nd; d++) {
+            const double slow_frac = std::clamp(1.0 - card_score[d] / max_score, 0.0, 1.0);
+            const double idx_frac  = (nd > 1) ? ((double) d / (double) (nd - 1)) : 0.0;
+            // Up to +15% higher keep-cost on the slowest card + up to +4% on highest index -> deterministic free order
+            const double mult = 1.0 + 0.15 * slow_frac + 0.04 * idx_frac;
+            lp.col_cost_[col_has_any(d)] += in.free_gpu_bonus * mult * k_scale;
         }
     }
     const bool use_headroom = (is_elastic || in.vram_headroom_penalty > 0.0) &&
@@ -1780,6 +1808,51 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                     begin_row(-kHighsInf, 0.0);
                     push_term(col_copy_share(d), -1.0);
                     push_term(col_z_cpu(p, d), ratio);
+                }
+            }
+        }
+    }
+
+    // 4b. Deterministic GPU activation dominance symmetry-breaking when free_gpu_bonus > 0:
+    // If GPU `a` dominates GPU `b` on VRAM budget, matmul bandwidth, and PCIe link speed
+    // (with lower index winning on near-ties within 1%), never activate `b` while `a` is empty.
+    // This eliminates permutation symmetry across identical GPUs and guarantees slower/higher-index
+    // cards are always freed first (e.g. 3060s before 3090s, half-PCIe cards before full-PCIe cards).
+    if (in.free_gpu_bonus > 0.0 && nd > 1) {
+        std::vector<double> gpu_bw(nd, 1.0), gpu_pcie(nd, 1.0);
+        for (size_t d = 0; d < nd; d++) {
+            if (d < devices.size() && devices[d].meas) {
+                const auto & dm = *devices[d].meas;
+                auto it = dm.matmul.find("q4_K");
+                if (it != dm.matmul.end() && it->second.bytes_per_s > 0.0) {
+                    gpu_bw[d] = it->second.bytes_per_s * 1e-9;
+                } else {
+                    for (const auto & [k, v] : dm.matmul) {
+                        if (v.supported && v.bytes_per_s > 0.0) { gpu_bw[d] = v.bytes_per_s * 1e-9; break; }
+                    }
+                }
+                const double h2d = dm.copy.h2d_pinned_gb_s > 0.0 ? dm.copy.h2d_pinned_gb_s : dm.copy.h2d_gb_s;
+                if (h2d > 0.0) { gpu_pcie[d] = h2d; }
+            }
+        }
+        auto strictly_or_tie_dominates = [&](size_t a, size_t b) -> bool {
+            if (a == b) { return false; }
+            const bool bud_ge  = (double) in.budget[a] >= 0.99 * (double) in.budget[b];
+            const bool bw_ge   = gpu_bw[a]   >= 0.99 * gpu_bw[b];
+            const bool pcie_ge = gpu_pcie[a] >= 0.99 * gpu_pcie[b];
+            if (!bud_ge || !bw_ge || !pcie_ge) { return false; }
+            const bool strict_better = (double) in.budget[a] > 1.01 * (double) in.budget[b]
+                                    || gpu_bw[a]   > 1.01 * gpu_bw[b]
+                                    || gpu_pcie[a] > 1.01 * gpu_pcie[b];
+            return strict_better || (a < b);
+        };
+        for (size_t b = 0; b < nd; b++) {
+            for (size_t a = 0; a < nd; a++) {
+                if (strictly_or_tie_dominates(a, b) && !strictly_or_tie_dominates(b, a)) {
+                    // has_any(b) <= has_any(a)
+                    begin_row(-kHighsInf, 0.0);
+                    push_term(col_has_any(b),  1.0);
+                    push_term(col_has_any(a), -1.0);
                 }
             }
         }
