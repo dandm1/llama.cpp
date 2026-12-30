@@ -17,13 +17,23 @@ static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val,
 static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, block_q4_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
+    bool has_nan = false;
 
     for (int j = 0; j < QK4_0; ++j) {
         const float v = x[j];
+        if (isnan(v)) {
+            has_nan = true;
+        }
         if (amax < fabsf(v)) {
             amax = fabsf(v);
             vmax = v;
         }
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d  = vmax / -8;
@@ -46,11 +56,22 @@ static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, blo
 static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, block_q4_1 * __restrict__ y) {
     float vmin = FLT_MAX;
     float vmax = -FLT_MAX;
+    bool has_nan = false;
 
     for (int j = 0; j < QK4_1; ++j) {
         const float v = x[j];
+        if (isnan(v)) {
+            has_nan = true;
+        }
         if (v < vmin) vmin = v;
         if (v > vmax) vmax = v;
+    }
+
+    if (has_nan) {
+        y->dm.x = NAN;
+        y->dm.y = NAN;
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d  = (vmax - vmin) / ((1 << 4) - 1);
@@ -74,13 +95,24 @@ static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, blo
 static __device__ void quantize_f32_q5_0_block(const float * __restrict__ x, block_q5_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
+    bool has_nan = false;
 
     for (int j = 0; j < QK5_0; ++j) {
         const float v = x[j];
+        if (isnan(v)) {
+            has_nan = true;
+        }
         if (amax < fabsf(v)) {
             amax = fabsf(v);
             vmax = v;
         }
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qh, 0, sizeof(y->qh));
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d  = vmax / -16;
@@ -106,11 +138,23 @@ static __device__ void quantize_f32_q5_0_block(const float * __restrict__ x, blo
 static __device__ void quantize_f32_q5_1_block(const float * __restrict__ x, block_q5_1 * __restrict__ y) {
     float min = x[0];
     float max = x[0];
+    bool has_nan = isnan(x[0]);
 
     for (int j = 1; j < QK5_1; ++j) {
         const float v = x[j];
+        if (isnan(v)) {
+            has_nan = true;
+        }
         min = v < min ? v : min;
         max = v > max ? v : max;
+    }
+
+    if (has_nan) {
+        y->dm.x = NAN;
+        y->dm.y = NAN;
+        memset(y->qh, 0, sizeof(y->qh));
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d  = (max - min) / 31;
@@ -136,10 +180,20 @@ static __device__ void quantize_f32_q5_1_block(const float * __restrict__ x, blo
 
 static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, block_q8_0 * __restrict__ y) {
     float amax = 0.0f; // absolute max
+    bool has_nan = false;
 
     for (int j = 0; j < QK8_0; j++) {
         const float v = x[j];
+        if (isnan(v)) {
+            has_nan = true;
+        }
         amax = fmaxf(amax, fabsf(v));
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d = amax / ((1 << 7) - 1);
@@ -156,13 +210,23 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
+    bool has_nan = false;
 
     for (int j = 0; j < QK4_NL; ++j) {
         const float v = x[j];
+        if (isnan(v)) {
+            has_nan = true;
+        }
         if (amax < fabsf(v)) {
             amax = fabsf(v);
             vmax = v;
         }
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     float d = vmax / kvalues_iq4nl[0];
