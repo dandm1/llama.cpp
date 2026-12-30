@@ -2351,40 +2351,85 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
             std::vector<size_t>  b_home(nb, nd);
             std::vector<size_t>  p_dev(np, nd);
 
-            // Step 1: Place layer homes onto fastest-PCIe GPUs (leaving room for copy buffer when CPU exists)
+            // Step 1: Place layer homes onto GPUs (leaving room for copy buffer when CPU exists).
+            // When contiguous_layer_homes is true (mainline llama.cpp: no -old), march monotonically
+            // through 0 -> 1 -> ... -> nd-1 -> CPU so the warm-start seed is 100% primal-feasible!
+            size_t mono_d = 0;
             for (size_t b = 0; b < nb; b++) {
                 int64_t b_bytes = blocks[b].ctx_bytes;
                 for (const size_t u : block_units[b]) {
                     b_bytes += (int64_t) in.quant_units[u].options[u_qi[u]].bytes;
                 }
                 bool placed = false;
-                for (const size_t d : home_gpu_order) {
-                    const bool nl = has_l[d] || blocks[b].runs_layer;
-                    const bool na = true;
-                    const double cs = (cpu_allowed_global && !enforce_gpu_only && in.compute_copies[d] > 0) ? 1.0 : c_share[d];
-                    if (used_b[d] + b_bytes + gpu_overhead(d, nl, na, cs) <= in.budget[d]) {
-                        b_home[b] = d;
-                        used_b[d] += b_bytes;
-                        has_l[d]   = nl;
-                        has_a[d]   = na;
-                        c_share[d] = cs;
-                        placed = true;
-                        break;
+                if (in.contiguous_layer_homes) {
+                    for (size_t d = mono_d; d < nd; d++) {
+                        const bool nl = has_l[d] || blocks[b].runs_layer;
+                        const bool na = true;
+                        const double cs = (cpu_allowed_global && !enforce_gpu_only && in.compute_copies[d] > 0) ? 1.0 : c_share[d];
+                        const int64_t cap = use_headroom
+                            ? (int64_t) std::llround(in.vram_headroom_frac * (double) in.budget[d])
+                            : in.budget[d];
+                        if (used_b[d] + b_bytes + gpu_overhead(d, nl, na, cs) <= cap) {
+                            b_home[b] = d;
+                            used_b[d] += b_bytes;
+                            has_l[d]   = nl;
+                            has_a[d]   = na;
+                            c_share[d] = cs;
+                            if (blocks[b].runs_layer) { mono_d = d; }
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (!placed && use_headroom) {
+                        for (size_t d = mono_d; d < nd; d++) {
+                            const bool nl = has_l[d] || blocks[b].runs_layer;
+                            const bool na = true;
+                            const double cs = (cpu_allowed_global && !enforce_gpu_only && in.compute_copies[d] > 0) ? 1.0 : c_share[d];
+                            if (used_b[d] + b_bytes + gpu_overhead(d, nl, na, cs) <= in.budget[d]) {
+                                b_home[b] = d;
+                                used_b[d] += b_bytes;
+                                has_l[d]   = nl;
+                                has_a[d]   = na;
+                                c_share[d] = cs;
+                                if (blocks[b].runs_layer) { mono_d = d; }
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed && blocks[b].runs_layer) { mono_d = nd; }
+                } else {
+                    for (const size_t d : home_gpu_order) {
+                        const bool nl = has_l[d] || blocks[b].runs_layer;
+                        const bool na = true;
+                        const double cs = (cpu_allowed_global && !enforce_gpu_only && in.compute_copies[d] > 0) ? 1.0 : c_share[d];
+                        if (used_b[d] + b_bytes + gpu_overhead(d, nl, na, cs) <= in.budget[d]) {
+                            b_home[b] = d;
+                            used_b[d] += b_bytes;
+                            has_l[d]   = nl;
+                            has_a[d]   = na;
+                            c_share[d] = cs;
+                            placed = true;
+                            break;
+                        }
                     }
                 }
                 if (!placed && cpu_allowed_global && !enforce_gpu_only) {
                     b_home[b] = nd;
                     used_b[nd] += b_bytes;
                 } else if (!placed && nd > 0) {
-                    size_t best_d = 0;
-                    int64_t best_rem = -1e18;
-                    for (size_t d = 0; d < nd; d++) {
-                        const int64_t rem = in.budget[d] - used_b[d] - gpu_overhead(d, true, true, c_share[d]);
-                        if (rem > best_rem) { best_rem = rem; best_d = d; }
+                    size_t best_d = in.contiguous_layer_homes ? std::min(mono_d, nd - 1) : 0;
+                    if (!in.contiguous_layer_homes) {
+                        int64_t best_rem = -1e18;
+                        for (size_t d = 0; d < nd; d++) {
+                            const int64_t rem = in.budget[d] - used_b[d] - gpu_overhead(d, true, true, c_share[d]);
+                            if (rem > best_rem) { best_rem = rem; best_d = d; }
+                        }
                     }
                     b_home[b] = best_d;
                     used_b[best_d] += b_bytes;
                     has_l[best_d] = has_a[best_d] = true;
+                    if (in.contiguous_layer_homes && blocks[b].runs_layer) { mono_d = best_d; }
                 }
             }
 
@@ -2937,7 +2982,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
             }
         }
 
-        if (!best_sv.empty() && !in.contiguous_layer_homes) {
+        if (!best_sv.empty()) {
             HighsSolution hs;
             hs.col_value = std::move(best_sv);
             highs.setSolution(hs);
