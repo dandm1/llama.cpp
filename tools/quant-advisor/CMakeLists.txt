@@ -2,6 +2,11 @@
 if(GGML_CUDA)
     find_package(CUDAToolkit REQUIRED)
     enable_language(CUDA)
+    # llama-quant-advisor-cuda is always SHARED (dlopen'd by cuda_quant_bridge.py), so ensure
+    # ggml-base is built with -fPIC even when the user configures with -DBUILD_SHARED_LIBS=OFF.
+    if(TARGET ggml-base)
+        set_target_properties(ggml-base PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
     add_library(llama-quant-advisor-cuda SHARED cuda_quantize.cu cuda_iq_tables.cpp)
     set_target_properties(llama-quant-advisor-cuda PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
