@@ -62,6 +62,81 @@ struct group_quality_cost {
     double top1_drop = 0.0;
 };
 
+double type_bpw(ggml_type q) {
+    return 8.0 * (double) ggml_type_size(q) / (double) std::max<int64_t>(1, ggml_blck_size(q));
+}
+
+bool is_high_prec_type(ggml_type q) {
+    return q == GGML_TYPE_Q8_0 || q == GGML_TYPE_BF16 || q == GGML_TYPE_F16 || q == GGML_TYPE_F32;
+}
+
+// Pool Adjacent Violators Algorithm (PAVA) enforcing monotone non-increasing values
+// as bitrate increases (lower bpw -> higher KLD, higher bpw -> lower KLD).
+std::vector<double> pava_nonincreasing(const std::vector<double> & vals) {
+    struct blk { double sum; int cnt; };
+    std::vector<blk> st;
+    st.reserve(vals.size());
+    for (const double v : vals) {
+        st.push_back({ v, 1 });
+        while (st.size() >= 2) {
+            const double prev_mean = st[st.size() - 2].sum / (double) st[st.size() - 2].cnt;
+            const double cur_mean  = st.back().sum / (double) st.back().cnt;
+            if (prev_mean < cur_mean) {
+                const blk b = st.back();
+                st.pop_back();
+                st.back().sum += b.sum;
+                st.back().cnt += b.cnt;
+            } else {
+                break;
+            }
+        }
+    }
+    std::vector<double> out;
+    out.reserve(vals.size());
+    for (const auto & b : st) {
+        const double m = b.sum / (double) b.cnt;
+        for (int i = 0; i < b.cnt; ++i) {
+            out.push_back(m);
+        }
+    }
+    return out;
+}
+
+// Clean one metric curve (sorted ascending by bytes/bpw) against single-token MoE router-flip
+// baseline outliers: on a high-precision anchor (base_bpw >= 7.5 with lossless top format at 0.0),
+// un-shift perturbed entries if any dip below 0, then enforce monotone non-increasing order via PAVA.
+// On mid-bitrate anchors (base_bpw < 7.5), preserve legitimate negative deltas of q > anchor_q while
+// smoothing non-monotone measurement noise.
+std::vector<double> clean_monotone_metric_curve(const std::vector<ggml_type> & sorted_types,
+                                                const std::vector<double> & raw_vals,
+                                                bool high_prec_anchor,
+                                                double tie_slope_per_bpw) {
+    if (raw_vals.size() <= 1) {
+        return raw_vals;
+    }
+    const ggml_type top_q = sorted_types.back();
+    const double    top_v = raw_vals.back();
+    if (high_prec_anchor && is_high_prec_type(top_q) && std::abs(top_v) < 1e-12) {
+        std::vector<double> pert(raw_vals.begin(), raw_vals.end() - 1);
+        const double min_pert = *std::min_element(pert.begin(), pert.end());
+        if (min_pert < 0.0) {
+            for (double & v : pert) {
+                v -= min_pert;
+            }
+        }
+        std::vector<double> iso = pava_nonincreasing(pert);
+        const double top_bpw = type_bpw(top_q);
+        std::vector<double> out(raw_vals.size(), 0.0);
+        for (size_t i = 0; i < iso.size(); ++i) {
+            const double bpw_gap = std::max(0.0, top_bpw - type_bpw(sorted_types[i]));
+            out[i] = std::max(0.0, iso[i]) + tie_slope_per_bpw * bpw_gap;
+        }
+        out.back() = 0.0;
+        return out;
+    }
+    return pava_nonincreasing(raw_vals);
+}
+
 group_quality_cost lookup_group_quality(const quant_advisor_anchor * anchor,
                                         const quant_advisor_group_desc & g,
                                         ggml_type q,
@@ -86,11 +161,147 @@ group_quality_cost lookup_group_quality(const quant_advisor_anchor * anchor,
         }
     }
     // Conservative monotonic fallback based on effective bits per weight
-    const double bpw = 8.0 * (double) ggml_type_size(q) / (double) std::max<int64_t>(1, ggml_blck_size(q));
+    const double bpw = type_bpw(q);
     const double pen = std::max(0.0, std::pow(2.0, 5.0 - bpw) * 1e-4);
     out.mean_kld  = pen;
     out.p95_kld   = pen * 3.0;
     out.top1_drop = pen * 2.0;
+    return out;
+}
+
+// Compute per-group monotone-cleaned quality costs across all candidate formats in `q_choices`.
+// Cleans per-corpus curves before weighted aggregation so a single-corpus router-flip outlier
+// never corrupts clean domains or causes the solver/Pareto pruner to prefer lower bitrates over Q8_0.
+std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
+        const quant_advisor_anchor * anchor,
+        const quant_advisor_inventory & inv,
+        const quant_advisor_group_desc & g,
+        const std::vector<ggml_type> & q_choices,
+        const std::map<std::string, double> & corpus_weights) {
+    std::map<ggml_type, group_quality_cost> out;
+    if (g.pinned || !anchor) {
+        for (const ggml_type q : q_choices) {
+            out[q] = lookup_group_quality(anchor, g, q, corpus_weights);
+        }
+        return out;
+    }
+
+    // Collect all kld_probed entries for this group (using the full probed ladder gives PAVA
+    // complete context even if q_choices was compacted for dense bands!)
+    struct entry_ref {
+        ggml_type                          type  = GGML_TYPE_COUNT;
+        size_t                             bytes = 0;
+        const quant_advisor_probe_entry *  pe    = nullptr;
+    };
+    std::vector<entry_ref> probed;
+    for (const auto & pe : anchor->entries) {
+        if (pe.group_id == g.id && pe.kld_probed) {
+            const size_t b = pe.bytes > 0 ? pe.bytes : inv.group_bytes(g, pe.type);
+            probed.push_back({ pe.type, b, &pe });
+        }
+    }
+    if (probed.size() <= 1) {
+        for (const ggml_type q : q_choices) {
+            out[q] = lookup_group_quality(anchor, g, q, corpus_weights);
+        }
+        return out;
+    }
+    std::sort(probed.begin(), probed.end(), [](const entry_ref & a, const entry_ref & b) {
+        if (a.bytes != b.bytes) { return a.bytes < b.bytes; }
+        return type_bpw(a.type) < type_bpw(b.type);
+    });
+
+    const bool high_prec_anchor = (anchor->base_bpw >= 7.5);
+    std::vector<ggml_type> sorted_types;
+    sorted_types.reserve(probed.size());
+    for (const auto & e : probed) {
+        sorted_types.push_back(e.type);
+    }
+
+    // Collect union of domain names present in by_corpus
+    std::set<std::string> domains;
+    for (const auto & e : probed) {
+        for (const auto & [dom, _] : e.pe->delta.by_corpus) {
+            domains.insert(dom);
+        }
+    }
+
+    std::vector<group_quality_cost> cleaned(probed.size());
+    const bool use_by_corpus = !domains.empty();
+    if (use_by_corpus) {
+        // Compute effective weights matching quant_advisor_metrics::weighted()
+        std::map<std::string, double> eff_w;
+        double sum_w = 0.0;
+        for (const auto & dom : domains) {
+            double w = 1.0;
+            if (!corpus_weights.empty()) {
+                const auto it = corpus_weights.find(dom);
+                w = (it != corpus_weights.end()) ? std::max(0.0, it->second) : 0.0;
+            }
+            if (w > 0.0) {
+                eff_w[dom] = w;
+                sum_w += w;
+            }
+        }
+        if (sum_w <= 0.0) {
+            for (const auto & dom : domains) {
+                eff_w[dom] = 1.0;
+                sum_w += 1.0;
+            }
+        }
+
+        for (const auto & [dom, w] : eff_w) {
+            const double nw = w / sum_w;
+            std::vector<double> r_mean(probed.size(), 0.0);
+            std::vector<double> r_p95(probed.size(), 0.0);
+            std::vector<double> r_top1(probed.size(), 0.0);
+            for (size_t i = 0; i < probed.size(); ++i) {
+                const auto it = probed[i].pe->delta.by_corpus.find(dom);
+                const auto & cm = (it != probed[i].pe->delta.by_corpus.end()) ? it->second : probed[i].pe->delta.overall;
+                r_mean[i] = cm.mean_kld;
+                r_p95[i]  = cm.p95_kld;
+                r_top1[i] = cm.top1_drop;
+            }
+            const auto c_mean = clean_monotone_metric_curve(sorted_types, r_mean, high_prec_anchor, 5e-5);
+            const auto c_p95  = clean_monotone_metric_curve(sorted_types, r_p95,  high_prec_anchor, 0.0);
+            const auto c_top1 = clean_monotone_metric_curve(sorted_types, r_top1, high_prec_anchor, 0.0);
+            for (size_t i = 0; i < probed.size(); ++i) {
+                cleaned[i].mean_kld  += nw * c_mean[i];
+                cleaned[i].p95_kld   += nw * c_p95[i];
+                cleaned[i].top1_drop += nw * c_top1[i];
+            }
+        }
+    } else {
+        std::vector<double> r_mean(probed.size(), 0.0);
+        std::vector<double> r_p95(probed.size(), 0.0);
+        std::vector<double> r_top1(probed.size(), 0.0);
+        for (size_t i = 0; i < probed.size(); ++i) {
+            r_mean[i] = probed[i].pe->delta.overall.mean_kld;
+            r_p95[i]  = probed[i].pe->delta.overall.p95_kld;
+            r_top1[i] = probed[i].pe->delta.overall.top1_drop;
+        }
+        const auto c_mean = clean_monotone_metric_curve(sorted_types, r_mean, high_prec_anchor, 5e-5);
+        const auto c_p95  = clean_monotone_metric_curve(sorted_types, r_p95,  high_prec_anchor, 0.0);
+        const auto c_top1 = clean_monotone_metric_curve(sorted_types, r_top1, high_prec_anchor, 0.0);
+        for (size_t i = 0; i < probed.size(); ++i) {
+            cleaned[i].mean_kld  = c_mean[i];
+            cleaned[i].p95_kld   = c_p95[i];
+            cleaned[i].top1_drop = c_top1[i];
+        }
+    }
+
+    std::map<ggml_type, group_quality_cost> by_type;
+    for (size_t i = 0; i < probed.size(); ++i) {
+        by_type[probed[i].type] = cleaned[i];
+    }
+    for (const ggml_type q : q_choices) {
+        const auto it = by_type.find(q);
+        if (it != by_type.end()) {
+            out[q] = it->second;
+        } else {
+            out[q] = lookup_group_quality(anchor, g, q, corpus_weights);
+        }
+    }
     return out;
 }
 
@@ -501,6 +712,10 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             }
         }
 
+        const auto cleaned_q = is_mtp_group
+            ? std::map<ggml_type, group_quality_cost>{}
+            : build_monotone_group_quality(anchor, inv, g, q_choices, opts.corpus_weights);
+
         const auto prev_it = opts.prev_group_types.find(g.id);
         for (const auto & [layer_id, t_indices] : by_layer) {
             int64_t sub_elems = 0;
@@ -545,9 +760,11 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                     const ggml_type eff = quant_advisor_effective_type(td.ne, td.quantizable, td.fixed_type, q);
                     sub_bytes += quant_advisor_tensor_nbytes(td.ne, eff);
                 }
-                const group_quality_cost qc = is_mtp_group
-                    ? group_quality_cost{}
-                    : lookup_group_quality(anchor, g, q, opts.corpus_weights);
+                group_quality_cost qc;
+                if (!is_mtp_group) {
+                    const auto qit = cleaned_q.find(q);
+                    qc = (qit != cleaned_q.end()) ? qit->second : lookup_group_quality(anchor, g, q, opts.corpus_weights);
+                }
                 fit_advisor_quant_option opt;
                 opt.type         = q;
                 opt.bytes        = sub_bytes;

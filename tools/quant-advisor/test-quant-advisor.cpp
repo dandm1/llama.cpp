@@ -1212,6 +1212,71 @@ void test_parallel_solve_and_batch_verify_spec() {
     std::printf("[PASS] test_parallel_solve_and_batch_verify_spec (26 parallel MILP jobs deterministic + batch spec OK)\n");
 }
 
+void test_monotone_negative_delta_cleanup() {
+    // Regression test for single-token MoE router-flip outliers on Q8_0 anchors:
+    // if q4_K / q6_K report negative delta_kld relative to q8_0=0.0 on one corpus,
+    // the solver must NOT prefer q4_K over q8_0 when VRAM fits q8_0!
+    quant_advisor_inventory inv = make_synthetic_inventory(4, false);
+    inv.build_default_groups(4);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name     = "anchor_q8_0";
+    anch.base_bpw = 8.5;
+    anch.base_metrics.overall.mean_kld = 0.015;
+    for (const auto & g : inv.groups) {
+        for (ggml_type q : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id   = g.id;
+            pe.type       = q;
+            pe.bytes      = inv.group_bytes(g, q);
+            pe.kld_probed = true;
+            // Inject noisy negative deltas on poetry (simulating router flip), clean positive on lit
+            double d_lit = (q == GGML_TYPE_Q8_0) ? 0.0 : (q == GGML_TYPE_Q6_K ? 0.001 : (q == GGML_TYPE_Q4_K ? 0.004 : 0.012));
+            double d_poe = (q == GGML_TYPE_Q8_0) ? 0.0 : (q == GGML_TYPE_Q6_K ? -0.006 : (q == GGML_TYPE_Q4_K ? -0.010 : +0.005));
+            pe.delta.by_corpus["literature"].mean_kld = d_lit;
+            pe.delta.by_corpus["poetry"].mean_kld     = d_poe;
+            pe.delta.overall.mean_kld = 0.5 * (d_lit + d_poe);
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    // Spacious GPU that easily holds 100% Q8_0
+    quant_advisor_hardware hw;
+    hw.hostname = "spacious-gpu";
+    quant_advisor_hw_device gpu;
+    gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+    gpu.total_memory = 16ll * 1024 * 1024 * 1024;
+    gpu.free_memory  = 15ll * 1024 * 1024 * 1024;
+    hw.devices.push_back(gpu);
+    fit_advisor_device_measurements dm;
+    for (ggml_type q : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+        fit_advisor_matmul_rate mr;
+        mr.supported = true; mr.bytes_per_s = 900e9; mr.s_per_byte_b1 = 1.0 / 900e9;
+        dm.matmul[ggml_type_name(q)] = mr;
+    }
+    hw.measurements.devices["gpu0"] = dm;
+
+    quant_advisor_solve_options opts;
+    opts.ladder         = { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    opts.kv_opts        = { { GGML_TYPE_F16, GGML_TYPE_F16 } };
+    opts.corpus_weights = { { "literature", 1.0 }, { "poetry", 3.0 } };
+    opts.mode           = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+    opts.min_gen_tps    = 0.0;
+    opts.allow_mtp      = false;
+
+    const auto r = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(r.ok);
+    for (const auto & [gid, qname] : r.recipe.group_types) {
+        if (qname != "f32") {
+            CHECK(qname == "q8_0");
+        }
+    }
+    std::printf("[PASS] test_monotone_negative_delta_cleanup (100%% q8_0 chosen despite negative poetry noise)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1228,6 +1293,7 @@ int main() {
     test_dynamic_mem_profile_sizing();
     test_unified_per_layer_gpu_cpu_split_and_co_location();
     test_parallel_solve_and_batch_verify_spec();
+    test_monotone_negative_delta_cleanup();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
