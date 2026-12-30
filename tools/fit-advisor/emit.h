@@ -25,8 +25,16 @@ struct fit_advisor_passthrough_option {
     std::string value;
     std::string cli;
 };
+struct fit_advisor_emit_compat {
+    bool mainline_compat         = false; // master switch for stock mainline llama.cpp compatibility
+    bool allow_old               = true;  // emit --override-layer-device (-old) when layer homes are non-contiguous
+    bool allow_per_dev_op_offload = true; // emit comma-separated --op-offload-min-batch
+    bool allow_load_mode         = true;  // emit --load-mode (false -> emit standard --no-mmap instead of load-mode=none)
+};
+
 // the speculative types follow the candidate: draft-mtp is added or removed according to its spec_mtp
-std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common_params & params, const fit_advisor_candidate & cand);
+std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common_params & params, const fit_advisor_candidate & cand,
+                                                                    const fit_advisor_emit_compat & compat = {});
 
 // the command-line text of every pass-through option, with a leading space, or empty
 std::string fit_advisor_passthrough_cli(const common_params & params, const fit_advisor_candidate & cand);
@@ -34,7 +42,8 @@ std::string fit_advisor_passthrough_cli(const common_params & params, const fit_
 // Format an INI preset section string without writing to disk (shared by fit-advisor and quant-advisor)
 fit_advisor_emit_result fit_advisor_format_ini(const std::string & section, const common_params_model & model,
                                                const fit_advisor_candidate & cand, int32_t n_batch_base,
-                                               const std::vector<fit_advisor_passthrough_option> & passthrough = {});
+                                               const std::vector<fit_advisor_passthrough_option> & passthrough = {},
+                                               const fit_advisor_emit_compat & compat = {});
 
 // model: what the section loads (-m, -mu or -hf, as the user named it); n_batch_base: the -b to write when the candidate sets a ubatch
 // the file is created if missing; an existing section with the same name is replaced, everything else is kept

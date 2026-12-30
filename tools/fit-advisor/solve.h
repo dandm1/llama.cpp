@@ -74,6 +74,7 @@ struct fit_advisor_quant_option {
     double    mean_kld     = 0.0;
     double    p95_kld      = 0.0;
     double    top1_drop    = 0.0;
+    double    extra_cost   = 0.0; // optional per-option KLD-equivalent penalty (e.g. per-band KLD ceiling ReLU)
     bool      changed_prev = false; // differs from previous recipe (for trust-region step cap)
 };
 
@@ -104,6 +105,7 @@ enum fit_advisor_quant_mode {
     FIT_ADVISOR_QMODE_MIN_KLD_FOR_SPEED = 0, // minimize KLD + slacks subject to gen_tps >= min_gen_tps / req_s <= max_request_s
     FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD  = 1, // minimize request time subject to total_kld <= max_kld (pure fit-advisor when |Q|==1)
     FIT_ADVISOR_QMODE_WEIGHTED          = 2, // minimize KLD + slacks + time_weight * request_s
+    FIT_ADVISOR_QMODE_ELASTIC           = 3, // dimensionless relative KLD + separate gen/pp elasticities + soft ReLUs + headroom + GPU exclusion
 };
 
 struct fit_advisor_quant_solve_input {
@@ -142,14 +144,31 @@ struct fit_advisor_quant_solve_input {
     double base_kld             = 0.0;
     double base_p95             = 0.0;
     double base_top1            = 0.0;
-    double p95_kld_threshold    = 0.15;
-    double p95_kld_penalty      = 5.0;
-    double top1_drop_threshold  = 0.06;
-    double top1_drop_penalty    = 10.0;
+    double p95_kld_threshold    = 0.45;
+    double p95_kld_penalty      = 0.05;
+    double top1_drop_threshold  = 0.25;
+    double top1_drop_penalty    = 0.15;
     int    max_unit_changes     = 0;      // trust-region cap on changed quant units (0 = disabled)
 
+    // Elastic multi-objective & soft ReLU guideline controls (FIT_ADVISOR_QMODE_ELASTIC)
+    double e_gen                  = 0.20;  // relative KLD elasticity for gen speed (% rel KLD per % gen time)
+    double e_pp                   = 0.05;  // relative KLD elasticity for prompt speed (% rel KLD per % pp time)
+    double kld_scale              = 0.0;   // 0 = auto (max(0.025, estimated floor))
+    double ref_gen_us_per_tok     = 0.0;   // 0 = auto (analytic GPU baseline gen us/tok)
+    double ref_pp_us_per_tok      = 0.0;   // 0 = auto (analytic GPU baseline pp us/tok)
+    double target_gen_tps         = 0.0;   // soft ReLU guideline gen tok/s (0 = none)
+    double target_pp_tps          = 0.0;   // soft ReLU guideline pp tok/s (0 = none)
+    bool   hard_speed_floor       = false; // true = enforce target_gen_tps as strict hard inequality too
+    double soft_speed_knee        = 0.15;  // 2nd ReLU hinge at (1 + knee) * target_time
+    double beta_slow_1            = 0.15;  // gentle ReLU slope for 0..knee below target
+    double beta_slow_2            = 1.50;  // steeper ReLU slope beyond knee below target
+    double vram_headroom_frac     = 0.94;  // soft VRAM headroom ReLU threshold per GPU (1.0 disables)
+    double vram_headroom_penalty  = 0.004; // KLD-equivalent penalty going from headroom_frac -> 100% per GPU
+    double free_gpu_bonus         = 0.0;   // KLD-equivalent benefit for leaving an entire GPU completely empty (0 MiB)
+    bool   contiguous_layer_homes = false; // true = monotonic GPU indices across layer homes (mainline llama.cpp: no -old!)
+
     double time_limit_s         = 30.0;
-    double mip_rel_gap          = 5e-3;
+    double mip_rel_gap          = 2e-3;
     double move_penalty_frac    = 5e-4;
     int    threads              = 0;     // 0 = HiGHS default; 1 = single-threaded (safe for outer parallel workers)
 };
@@ -176,6 +195,9 @@ struct fit_advisor_quant_solve_result {
     double pred_gen_step_us = 0.0;
     double pred_gen_tps    = 0.0;
     double pred_prompt_tps = 0.0;
+    double pred_obj        = 0.0;
+    int    gpus_used       = 0;
+    std::vector<size_t> gpu_used_bytes;
 };
 
 fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advisor_quant_solve_input & in);

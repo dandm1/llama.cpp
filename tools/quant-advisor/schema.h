@@ -293,8 +293,10 @@ struct quant_advisor_recipe {
 
     std::map<std::string, std::string> group_types;   // group_id -> ggml_type name
     std::map<std::string, std::string> tensor_types;  // tensor_name -> ggml_type name
+    std::map<std::string, std::string> tensor_devices; // tensor_name -> device buft ("CUDA0", "CPU")
     std::map<uint32_t, std::string>    layer_homes;   // layer_idx -> device buft ("CUDA0", "CPU")
     std::map<std::string, std::string> group_devices; // group_id -> device buft
+    std::map<std::string, uint64_t>    device_used_bytes; // device buft -> estimated allocated bytes (0 for excluded GPUs)
 
     ggml_type kv_type_k   = GGML_TYPE_F16;
     ggml_type kv_type_v   = GGML_TYPE_F16;

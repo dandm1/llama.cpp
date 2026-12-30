@@ -1144,6 +1144,9 @@ bool quant_advisor_recipe::save(const std::string & path, std::string & err) con
     j["recipe_hash"]        = hash();
     j["group_types"]        = group_types;
     j["tensor_types"]       = tensor_types;
+    if (!tensor_devices.empty()) {
+        j["tensor_devices"] = tensor_devices;
+    }
 
     json jlh = json::object();
     for (const auto & [il, dev] : layer_homes) {
@@ -1151,6 +1154,9 @@ bool quant_advisor_recipe::save(const std::string & path, std::string & err) con
     }
     j["layer_homes"]          = std::move(jlh);
     j["group_devices"]        = group_devices;
+    if (!device_used_bytes.empty()) {
+        j["device_used_bytes"] = device_used_bytes;
+    }
     j["kv_type_k"]            = ggml_type_name(kv_type_k);
     j["kv_type_v"]            = ggml_type_name(kv_type_v);
     j["n_ctx"]                = n_ctx;
@@ -1199,6 +1205,7 @@ bool quant_advisor_recipe::load(const std::string & path, std::string & err) {
         workload           = j.value("workload", "chat");
         group_types        = j.value("group_types", std::map<std::string, std::string>{});
         tensor_types       = j.value("tensor_types", std::map<std::string, std::string>{});
+        tensor_devices     = j.value("tensor_devices", std::map<std::string, std::string>{});
 
         layer_homes.clear();
         if (j.contains("layer_homes")) {
@@ -1206,7 +1213,8 @@ bool quant_advisor_recipe::load(const std::string & path, std::string & err) {
                 layer_homes[(uint32_t) std::stoul(k)] = v.get<std::string>();
             }
         }
-        group_devices = j.value("group_devices", std::map<std::string, std::string>{});
+        group_devices     = j.value("group_devices", std::map<std::string, std::string>{});
+        device_used_bytes = j.value("device_used_bytes", std::map<std::string, uint64_t>{});
 
         const ggml_type tk = quant_advisor_parse_type(j.value("kv_type_k", "f16"));
         const ggml_type tv = quant_advisor_parse_type(j.value("kv_type_v", "f16"));

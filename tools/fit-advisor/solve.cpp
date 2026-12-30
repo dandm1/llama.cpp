@@ -1236,8 +1236,9 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
         size_t bytes  = 0;
         double req_us = 0.0;
         double gen_us = 0.0;
-        double kld    = 0.0;
-        double p95    = 0.0;
+        double kld        = 0.0;
+        double extra_cost = 0.0;
+        double p95        = 0.0;
         double top1   = 0.0;
         bool   changed_prev = false;
     };
@@ -1374,6 +1375,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 wv.gen_us       = g_us;
                 wv.req_us       = r_us;
                 wv.kld          = opt.mean_kld;
+                wv.extra_cost   = opt.extra_cost;
                 wv.p95          = opt.p95_kld;
                 wv.top1         = opt.top1_drop;
                 wv.changed_prev = opt.changed_prev;
@@ -1470,7 +1472,12 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     const size_t off_zcpu  = off_away + np * nd;
     const size_t col_sp95  = off_zcpu + np * nk;
     const size_t col_st1   = col_sp95 + 1;
-    const int    n_cols    = (int) (col_st1 + 1);
+    const size_t off_hr    = col_st1 + 1;
+    const size_t col_sg1   = off_hr + nd;
+    const size_t col_sg2   = col_sg1 + 1;
+    const size_t col_sp1   = col_sg2 + 1;
+    const size_t col_sp2   = col_sp1 + 1;
+    const int    n_cols    = (int) (col_sp2 + 1);
 
     auto col_y          = [&](size_t b, size_t h) -> HighsInt { return (HighsInt) (off_y + b * nk + h); };
     auto col_x          = [&](size_t p, size_t k) -> HighsInt { return (HighsInt) (off_x + p * nk + k); };
@@ -1481,6 +1488,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     auto col_step       = [&](size_t b, size_t h) -> HighsInt { return (HighsInt) (off_step + b * nk + h); };
     auto col_away_gpu   = [&](size_t p, size_t d) -> HighsInt { return (HighsInt) (off_away + p * nd + d); };
     auto col_z_cpu      = [&](size_t p, size_t h) -> HighsInt { return (HighsInt) (off_zcpu + p * nk + h); };
+    auto col_hr         = [&](size_t d)           -> HighsInt { return (HighsInt) (off_hr + d); };
 
     HighsModel model;
     HighsLp & lp = model.lp_;
@@ -1494,6 +1502,13 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     }
     lp.col_upper_[col_sp95] = kHighsInf;
     lp.col_upper_[col_st1]  = kHighsInf;
+    for (size_t d = 0; d < nd; d++) {
+        lp.col_upper_[col_hr(d)] = kHighsInf;
+    }
+    lp.col_upper_[col_sg1]  = kHighsInf;
+    lp.col_upper_[col_sg2]  = kHighsInf;
+    lp.col_upper_[col_sp1]  = kHighsInf;
+    lp.col_upper_[col_sp2]  = kHighsInf;
 
     // Enforce CPU disallow rules on y and x
     for (size_t b = 0; b < nb; b++) {
@@ -1508,44 +1523,114 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     }
 
     // Objective scaling by mode:
-    // When MIN_KLD_FOR_SPEED is unconstrained (min_gen_tps==0 && max_request_s==0), use a small practical latency
-    // weight (1e-5/s) so the solver never dumps 256K KV cache onto CPU for negligible KLD gains; when speed is
-    // constrained by an explicit floor, use 1e-9 tie-breaker so quality dominates strictly within the floor.
+    // - FIT_ADVISOR_QMODE_ELASTIC: dimensionless relative KLD (KLD / kld_scale) + separate normalized
+    //   gen/pp elasticities (e_gen, e_pp) + 2-segment soft ReLU speed targets + VRAM headroom + GPU exclusion.
+    // - Legacy modes preserved cleanly for backward compatibility.
+    const bool is_elastic = (in.mode == FIT_ADVISOR_QMODE_ELASTIC);
     const bool speed_unconstrained = (in.mode == FIT_ADVISOR_QMODE_MIN_KLD_FOR_SPEED && in.min_gen_tps <= 0.0 && in.max_request_s <= 0.0);
     const double t_scale = (in.mode == FIT_ADVISOR_QMODE_MIN_KLD_FOR_SPEED) ? (speed_unconstrained ? 1e-5 : 1e-9)
                          : (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD)  ? 1.0
                          : in.time_weight;
-    const double k_scale = (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD)  ? 1e-4 : 1.0;
+
+    auto pp_of = [&](double r_us, double g_us) -> double {
+        return std::max(0.0, r_us - n_gen * g_us);
+    };
+
+    double eff_kld_scale = in.kld_scale > 1e-6 ? in.kld_scale : std::max(0.025, in.base_kld + folded_base_kld + 0.01);
+    double eff_ref_gen   = in.ref_gen_us_per_tok;
+    double eff_ref_pp    = in.ref_pp_us_per_tok;
+    if (is_elastic && (eff_ref_gen <= 1.0 || eff_ref_pp <= 1.0)) {
+        // Auto-compute fast GPU0 reference step times (per single generated token & per single prompt token)
+        const size_t ref_k = nd > 0 ? 0 : nd;
+        double rg = rollback_step_us, rp = 0.0;
+        for (size_t b = 0; b < nb; b++) {
+            rg += block_gen_us[b * nk + ref_k];
+            rp += pp_of(block_req_us[b * nk + ref_k], block_gen_us[b * nk + ref_k]);
+        }
+        for (size_t p = 0; p < np; p++) {
+            rg += pu_fixed_gen_us[p * nk + ref_k];
+            rp += pp_of(pu_fixed_req_us[p * nk + ref_k], pu_fixed_gen_us[p * nk + ref_k]);
+        }
+        for (size_t u = 0; u < nu; u++) {
+            if (unit_folded[u] || unit_dev_w[u][ref_k].empty()) { continue; }
+            const int mid_wid = unit_dev_w[u][ref_k][unit_dev_w[u][ref_k].size() / 2];
+            rg += w_vars[(size_t) mid_wid].gen_us;
+            rp += pp_of(w_vars[(size_t) mid_wid].req_us, w_vars[(size_t) mid_wid].gen_us);
+        }
+        if (eff_ref_gen <= 1.0) {
+            eff_ref_gen = std::max(100.0, rg / std::max(1.0, tok_step * (double) batch_gen));
+        }
+        if (eff_ref_pp <= 1.0) {
+            eff_ref_pp = std::max(10.0, rp / std::max(1.0, (double) wl.prompt_tokens));
+        }
+    }
+
+    const double k_scale = is_elastic ? (1.0 / eff_kld_scale)
+                         : ((in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) ? 1e-4 : 1.0);
+    const double g_scale = is_elastic ? (in.e_gen / std::max(1.0, eff_ref_gen * tok_step * (double) batch_gen)) : 0.0;
+    const double p_scale = is_elastic ? (in.e_pp  / std::max(1.0, eff_ref_pp  * std::max(1.0, (double) wl.prompt_tokens))) : 0.0;
+
+    auto lat_cost = [&](double r_us, double g_us) -> double {
+        if (is_elastic) {
+            return g_scale * g_us + p_scale * pp_of(r_us, g_us);
+        }
+        return t_scale * (r_us * 1e-6);
+    };
 
     for (size_t b = 0; b < nb; b++) {
         for (size_t h = 0; h < nk; h++) {
-            lp.col_cost_[col_y(b, h)] = t_scale * (block_req_us[b * nk + h] * 1e-6);
+            lp.col_cost_[col_y(b, h)] = lat_cost(block_req_us[b * nk + h], block_gen_us[b * nk + h]);
         }
     }
     for (size_t b = 0; b < nt; b++) {
         for (size_t h = 0; h < nk; h++) {
-            lp.col_cost_[col_step(b, h)] = t_scale * (step_req_us[h] * 1e-6);
+            lp.col_cost_[col_step(b, h)] = lat_cost(step_req_us[h], step_gen_us[h]);
         }
     }
     for (size_t p = 0; p < np; p++) {
         for (size_t k = 0; k < nk; k++) {
-            if (pu_fixed_req_us[p * nk + k] != 0.0) {
-                lp.col_cost_[col_x(p, k)] += t_scale * (pu_fixed_req_us[p * nk + k] * 1e-6);
+            if (pu_fixed_req_us[p * nk + k] != 0.0 || pu_fixed_gen_us[p * nk + k] != 0.0) {
+                lp.col_cost_[col_x(p, k)] += lat_cost(pu_fixed_req_us[p * nk + k], pu_fixed_gen_us[p * nk + k]);
             }
         }
         for (size_t d = 0; d < nd; d++) {
-            lp.col_cost_[col_away_gpu(p, d)] = t_scale * (away_req_us[p * nd + d] * 1e-6);
+            lp.col_cost_[col_away_gpu(p, d)] = lat_cost(away_req_us[p * nd + d], away_gen_us[p * nd + d]);
         }
         for (size_t h = 0; h < nk; h++) {
-            lp.col_cost_[col_z_cpu(p, h)] = t_scale * (zcpu_req_us[p * nk + h] * 1e-6);
+            lp.col_cost_[col_z_cpu(p, h)] = lat_cost(zcpu_req_us[p * nk + h], zcpu_gen_us[p * nk + h]);
         }
     }
     for (size_t wid = 0; wid < w_vars.size(); wid++) {
         const auto & wv = w_vars[wid];
-        lp.col_cost_[col_w(wid)] = k_scale * wv.kld + t_scale * (wv.req_us * 1e-6);
+        lp.col_cost_[col_w(wid)] = k_scale * (wv.kld + wv.extra_cost) + lat_cost(wv.req_us, wv.gen_us);
     }
-    lp.col_cost_[col_sp95] = (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) ? 0.0 : in.p95_kld_penalty;
-    lp.col_cost_[col_st1]  = (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) ? 0.0 : in.top1_drop_penalty;
+    lp.col_cost_[col_sp95] = (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) ? 0.0 : (in.p95_kld_penalty * k_scale);
+    lp.col_cost_[col_st1]  = (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) ? 0.0 : (in.top1_drop_penalty * k_scale);
+
+    // GPU exclusion bonus & soft VRAM headroom / soft speed ReLU costs (active in ELASTIC or when free_gpu_bonus > 0)
+    if (in.free_gpu_bonus > 0.0) {
+        for (size_t d = 0; d < nd; d++) {
+            lp.col_cost_[col_has_any(d)] += in.free_gpu_bonus * k_scale;
+        }
+    }
+    const bool use_headroom = (is_elastic || in.vram_headroom_penalty > 0.0) &&
+                              in.vram_headroom_frac > 0.0 && in.vram_headroom_frac < 0.999 &&
+                              in.vram_headroom_penalty > 0.0;
+    if (use_headroom) {
+        for (size_t d = 0; d < nd; d++) {
+            const double cap_mib  = std::max(1.0, (double) in.budget[d] / (double) UNIT);
+            const double band_mib = std::max(1.0, (1.0 - in.vram_headroom_frac) * cap_mib);
+            lp.col_cost_[col_hr(d)] = (in.vram_headroom_penalty * k_scale) / band_mib;
+        }
+    }
+    if (is_elastic && in.target_gen_tps > 0.0) {
+        lp.col_cost_[col_sg1] = in.beta_slow_1;
+        lp.col_cost_[col_sg2] = std::max(0.0, in.beta_slow_2 - in.beta_slow_1);
+    }
+    if (is_elastic && in.target_pp_tps > 0.0) {
+        lp.col_cost_[col_sp1] = 0.5 * in.beta_slow_1;
+        lp.col_cost_[col_sp2] = 0.5 * std::max(0.0, in.beta_slow_2 - in.beta_slow_1);
+    }
 
     std::vector<double>   row_lower, row_upper;
     std::vector<HighsInt> a_start, a_index;
@@ -1673,6 +1758,18 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
             push_term(col_x(p, d), 1.0);
             push_term(col_has_any(d), -1.0);
         }
+        // Link any unattached global quant units placed on GPU d to col_has_any(d)
+        for (size_t u = 0; u < nu; u++) {
+            if (unit_folded[u]) { continue; }
+            const auto & qu = in.quant_units[u];
+            if (qu.placement_unit < 0 && qu.block_idx < 0 && !unit_dev_w[u][d].empty()) {
+                begin_row(-kHighsInf, 0.0);
+                for (const int wid : unit_dev_w[u][d]) {
+                    push_term(col_w((size_t) wid), 1.0);
+                }
+                push_term(col_has_any(d), -1.0);
+            }
+        }
         if (in.compute_copies[d] > 0 && in.copies_ref_bytes[d] > 0) {
             for (size_t p = 0; p < np; p++) {
                 if (in.placement_units[p].home_block < 0) {
@@ -1719,6 +1816,37 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
         const double copies_mib = (double) in.compute_copies[d] / (double) UNIT;
         if (copies_mib != 0.0) {
             push_term(col_copy_share(d), copies_mib);
+        }
+
+        // Optional soft VRAM headroom ReLU: bytes_d - hr_d <= headroom_frac * budget_d
+        if (use_headroom) {
+            begin_row(-kHighsInf, in.vram_headroom_frac * (double) in.budget[d] / (double) UNIT);
+            for (size_t b = 0; b < nb; b++) {
+                const int64_t b_bytes = blocks[b].ctx_bytes + block_fixed_bytes[b * nk + d];
+                if (b_bytes > 0) {
+                    push_term(col_y(b, d), (double) b_bytes / (double) UNIT);
+                }
+            }
+            for (size_t p = 0; p < np; p++) {
+                if (pu_fixed_bytes[p * nk + d] > 0) {
+                    push_term(col_x(p, d), (double) pu_fixed_bytes[p * nk + d] / (double) UNIT);
+                }
+            }
+            for (size_t wid = 0; wid < w_vars.size(); wid++) {
+                if (w_vars[wid].k_idx == d && w_vars[wid].bytes > 0) {
+                    push_term(col_w(wid), (double) w_vars[wid].bytes / (double) UNIT);
+                }
+            }
+            if (layer_delta != 0.0) {
+                push_term(col_has_layer(d), layer_delta);
+            }
+            if (store_mib != 0.0) {
+                push_term(col_has_any(d), store_mib);
+            }
+            if (copies_mib != 0.0) {
+                push_term(col_copy_share(d), copies_mib);
+            }
+            push_term(col_hr(d), -1.0);
         }
     }
 
@@ -1855,6 +1983,116 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
             if (w_vars[wid].kld != 0.0) {
                 push_term(col_w(wid), w_vars[wid].kld);
             }
+        }
+    } else if (is_elastic) {
+        auto emit_gen_terms = [&](double scale) {
+            for (size_t wid = 0; wid < w_vars.size(); wid++) {
+                if (w_vars[wid].gen_us != 0.0) { push_term(col_w(wid), w_vars[wid].gen_us * scale); }
+            }
+            for (size_t b = 0; b < nb; b++) {
+                for (size_t h = 0; h < nk; h++) {
+                    if (block_gen_us[b * nk + h] != 0.0) { push_term(col_y(b, h), block_gen_us[b * nk + h] * scale); }
+                }
+            }
+            for (size_t p = 0; p < np; p++) {
+                for (size_t k = 0; k < nk; k++) {
+                    if (pu_fixed_gen_us[p * nk + k] != 0.0) { push_term(col_x(p, k), pu_fixed_gen_us[p * nk + k] * scale); }
+                }
+            }
+            for (size_t b = 0; b < nt; b++) {
+                for (size_t h = 0; h < nk; h++) {
+                    if (step_gen_us[h] != 0.0) { push_term(col_step(b, h), step_gen_us[h] * scale); }
+                }
+            }
+            for (size_t p = 0; p < np; p++) {
+                for (size_t d = 0; d < nd; d++) {
+                    if (away_gen_us[p * nd + d] != 0.0) { push_term(col_away_gpu(p, d), away_gen_us[p * nd + d] * scale); }
+                }
+                for (size_t h = 0; h < nk; h++) {
+                    if (zcpu_gen_us[p * nk + h] != 0.0) { push_term(col_z_cpu(p, h), zcpu_gen_us[p * nk + h] * scale); }
+                }
+            }
+        };
+        auto emit_pp_terms = [&](double scale) {
+            for (size_t wid = 0; wid < w_vars.size(); wid++) {
+                const double pp = pp_of(w_vars[wid].req_us, w_vars[wid].gen_us);
+                if (pp != 0.0) { push_term(col_w(wid), pp * scale); }
+            }
+            for (size_t b = 0; b < nb; b++) {
+                for (size_t h = 0; h < nk; h++) {
+                    const double pp = pp_of(block_req_us[b * nk + h], block_gen_us[b * nk + h]);
+                    if (pp != 0.0) { push_term(col_y(b, h), pp * scale); }
+                }
+            }
+            for (size_t p = 0; p < np; p++) {
+                for (size_t k = 0; k < nk; k++) {
+                    const double pp = pp_of(pu_fixed_req_us[p * nk + k], pu_fixed_gen_us[p * nk + k]);
+                    if (pp != 0.0) { push_term(col_x(p, k), pp * scale); }
+                }
+            }
+            for (size_t b = 0; b < nt; b++) {
+                for (size_t h = 0; h < nk; h++) {
+                    const double pp = pp_of(step_req_us[h], step_gen_us[h]);
+                    if (pp != 0.0) { push_term(col_step(b, h), pp * scale); }
+                }
+            }
+            for (size_t p = 0; p < np; p++) {
+                for (size_t d = 0; d < nd; d++) {
+                    const double pp = pp_of(away_req_us[p * nd + d], away_gen_us[p * nd + d]);
+                    if (pp != 0.0) { push_term(col_away_gpu(p, d), pp * scale); }
+                }
+                for (size_t h = 0; h < nk; h++) {
+                    const double pp = pp_of(zcpu_req_us[p * nk + h], zcpu_gen_us[p * nk + h]);
+                    if (pp != 0.0) { push_term(col_z_cpu(p, h), pp * scale); }
+                }
+            }
+        };
+
+        if (in.target_gen_tps > 0.0) {
+            const double t_tgt_step_us = (tok_step * (double) batch_gen / in.target_gen_tps) * 1e6;
+            const double inv_t = 1.0 / std::max(1.0, t_tgt_step_us);
+            const double rb_norm = rollback_step_us * inv_t;
+            // 2-segment soft ReLU below target_gen_tps
+            begin_row(-kHighsInf, 1.0 - rb_norm);
+            emit_gen_terms(inv_t);
+            push_term(col_sg1, -1.0);
+
+            begin_row(-kHighsInf, (1.0 + std::max(0.01, in.soft_speed_knee)) - rb_norm);
+            emit_gen_terms(inv_t);
+            push_term(col_sg2, -1.0);
+
+            if (in.hard_speed_floor) {
+                begin_row(-kHighsInf, t_tgt_step_us - rollback_step_us);
+                emit_gen_terms(1.0);
+            }
+        }
+        if (in.target_pp_tps > 0.0) {
+            const double t_tgt_pp_us = ((double) wl.prompt_tokens / in.target_pp_tps) * 1e6;
+            const double inv_p = 1.0 / std::max(1.0, t_tgt_pp_us);
+            begin_row(-kHighsInf, 1.0);
+            emit_pp_terms(inv_p);
+            push_term(col_sp1, -1.0);
+
+            begin_row(-kHighsInf, 1.0 + std::max(0.01, in.soft_speed_knee));
+            emit_pp_terms(inv_p);
+            push_term(col_sp2, -1.0);
+        }
+    }
+
+    // 8b. Mainline llama.cpp compatibility: monotonic GPU indices across consecutive layer homes
+    // so -ts (tensor-split) alone represents all layer homes with ZERO -old (override-layer-device) flags!
+    if (in.contiguous_layer_homes && nk > 1) {
+        size_t prev_b = nb;
+        for (size_t b = 0; b < nb; b++) {
+            if (!blocks[b].runs_layer) { continue; }
+            if (prev_b < nb) {
+                begin_row(-kHighsInf, 0.0);
+                for (size_t h = 1; h < nk; h++) {
+                    push_term(col_y(prev_b, h),  (double) h);
+                    push_term(col_y(b,      h), -(double) h);
+                }
+            }
+            prev_b = b;
         }
     }
 
@@ -2173,10 +2411,26 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 }
             }
 
-            auto eval_obj = [&](double kld_v, double p95_v, double top1_v, double req_us_v) -> double {
+            auto eval_obj = [&](double kld_v, double p95_v, double top1_v, double req_us_v, double gen_us_v) -> double {
                 const double sp95 = (in.p95_kld_threshold > 0.0) ? std::max(0.0, p95_v - in.p95_kld_threshold) : 0.0;
                 const double st1  = (in.top1_drop_threshold > 0.0) ? std::max(0.0, top1_v - in.top1_drop_threshold) : 0.0;
                 const double q_obj = kld_v + in.p95_kld_penalty * sp95 + in.top1_drop_penalty * st1;
+                if (is_elastic) {
+                    double obj_v = k_scale * q_obj + lat_cost(req_us_v, gen_us_v);
+                    if (in.target_gen_tps > 0.0) {
+                        const double t_tgt = (tok_step * (double) batch_gen / in.target_gen_tps) * 1e6;
+                        const double gn = gen_us_v / std::max(1.0, t_tgt);
+                        obj_v += in.beta_slow_1 * std::max(0.0, gn - 1.0)
+                               + std::max(0.0, in.beta_slow_2 - in.beta_slow_1) * std::max(0.0, gn - (1.0 + in.soft_speed_knee));
+                    }
+                    if (in.target_pp_tps > 0.0) {
+                        const double t_tgt = ((double) wl.prompt_tokens / in.target_pp_tps) * 1e6;
+                        const double pn = pp_of(req_us_v, gen_us_v) / std::max(1.0, t_tgt);
+                        obj_v += 0.5 * in.beta_slow_1 * std::max(0.0, pn - 1.0)
+                               + 0.5 * std::max(0.0, in.beta_slow_2 - in.beta_slow_1) * std::max(0.0, pn - (1.0 + in.soft_speed_knee));
+                    }
+                    return obj_v;
+                }
                 if (in.mode == FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD) {
                     return req_us_v * 1e-6;
                 }
@@ -2191,7 +2445,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 int best_u = -1;
                 size_t best_qi = 0;
                 double best_gain = 0.0;
-                const double base_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us);
+                const double base_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us, cur_gen_us);
 
                 for (size_t u = 0; u < nu; u++) {
                     if (unit_folded[u] || in.quant_units[u].options.size() <= 1) { continue; }
@@ -2212,7 +2466,8 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                         const double new_obj = eval_obj(cur_kld + wn.kld - wc.kld,
                                                         cur_p95 + wn.p95 - wc.p95,
                                                         cur_top1 + wn.top1 - wc.top1,
-                                                        cur_req_us + wn.req_us - wc.req_us);
+                                                        cur_req_us + wn.req_us - wc.req_us,
+                                                        cur_gen_us + wn.gen_us - wc.gen_us);
                         const double dobj = base_obj - new_obj;
                         if (dobj <= 1e-12) { continue; }
                         const int64_t dbytes = (int64_t) wn.bytes - (int64_t) wc.bytes;
@@ -2272,7 +2527,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 };
 
                 for (int sw = 0; sw < 16; sw++) {
-                    const double base_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us);
+                    const double base_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us, cur_gen_us);
                     double best_dobj = 1e-7;
                     int best_pg = -1, best_pc = -1;
                     std::vector<size_t> best_pg_qis, best_pc_qis;
@@ -2461,7 +2716,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                                 cur_kld  - pg_old_kld - pc_old_kld + try_pg_kld + pc_new_kld,
                                 cur_p95  - pg_old_p95 - pc_old_p95 + try_pg_p95 + pc_new_p95,
                                 cur_top1 - pg_old_t1  - pc_old_t1  + try_pg_t1  + pc_new_t1,
-                                new_req);
+                                new_req, new_gen);
                             const double dobj = base_obj - cand_obj;
                             if (dobj > best_dobj) {
                                 best_dobj   = dobj;
@@ -2542,7 +2797,7 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
             if (cur_kld > max_kld_lim + 1e-9) { seed_ok = false; }
 
             if (seed_ok) {
-                const double seed_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us);
+                const double seed_obj = eval_obj(cur_kld, cur_p95, cur_top1, cur_req_us, cur_gen_us);
                 if (seed_obj < best_seed_obj) {
                     best_seed_obj = seed_obj;
                     best_sv.assign(n_cols, 0.0);
@@ -2581,11 +2836,30 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                     if (in.top1_drop_threshold > 0.0) {
                         best_sv[col_st1] = std::max(0.0, cur_top1 - in.top1_drop_threshold);
                     }
+                    if (use_headroom) {
+                        for (size_t d = 0; d < nd; d++) {
+                            const double tot_mib = (double) (used_b[d] + gpu_overhead(d, has_l[d], has_a[d], c_share[d])) / (double) UNIT;
+                            const double hr_mib  = in.vram_headroom_frac * (double) in.budget[d] / (double) UNIT;
+                            best_sv[col_hr(d)] = std::max(0.0, tot_mib - hr_mib);
+                        }
+                    }
+                    if (is_elastic && in.target_gen_tps > 0.0) {
+                        const double t_tgt = (tok_step * (double) batch_gen / in.target_gen_tps) * 1e6;
+                        const double gn = cur_gen_us / std::max(1.0, t_tgt);
+                        best_sv[col_sg1] = std::max(0.0, gn - 1.0);
+                        best_sv[col_sg2] = std::max(0.0, gn - (1.0 + in.soft_speed_knee));
+                    }
+                    if (is_elastic && in.target_pp_tps > 0.0) {
+                        const double t_tgt = ((double) wl.prompt_tokens / in.target_pp_tps) * 1e6;
+                        const double pn = pp_of(cur_req_us, cur_gen_us) / std::max(1.0, t_tgt);
+                        best_sv[col_sp1] = std::max(0.0, pn - 1.0);
+                        best_sv[col_sp2] = std::max(0.0, pn - (1.0 + in.soft_speed_knee));
+                    }
                 }
             }
         }
 
-        if (!best_sv.empty()) {
+        if (!best_sv.empty() && !in.contiguous_layer_homes) {
             HighsSolution hs;
             hs.col_value = std::move(best_sv);
             highs.setSolution(hs);
@@ -2743,6 +3017,45 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     r.pred_gen_tps     = (tok_step * (double) batch_gen) / (r.pred_gen_step_us * 1e-6);
     const double pp_us = std::max(1.0, r.pred_req_us - r.pred_gen_step_us * n_gen);
     r.pred_prompt_tps  = (double) wl.prompt_tokens / (pp_us * 1e-6);
+
+    // Exact per-GPU allocated bytes & active GPU count (0 bytes for excluded GPUs)
+    r.gpu_used_bytes.assign(nd, 0);
+    r.gpus_used = 0;
+    for (size_t d = 0; d < nd; d++) {
+        if (sol[col_has_any(d)] <= 0.5) {
+            continue;
+        }
+        ++r.gpus_used;
+        int64_t ub = 0;
+        for (size_t b = 0; b < nb; b++) {
+            if (r.block_homes[b] == dev_of(d)) {
+                ub += blocks[b].ctx_bytes + block_fixed_bytes[b * nk + d];
+            }
+        }
+        for (size_t p = 0; p < np; p++) {
+            if (pu_devs[p] == dev_of(d)) {
+                ub += pu_fixed_bytes[p * nk + d];
+            }
+        }
+        for (size_t u = 0; u < nu; u++) {
+            if (!unit_folded[u] && r.unit_devices[u] == dev_of(d)) {
+                ub += (int64_t) in.quant_units[u].options[(size_t) r.unit_option_idx[u]].bytes;
+            }
+        }
+        const int64_t layer_fixed = in.compute_layers[d] + (nd == 1 ? in.ctx_fixed_bytes : in.ctx_fixed_bytes / (int64_t) nd);
+        if (sol[col_has_layer(d)] > 0.5) {
+            ub += layer_fixed;
+        } else {
+            ub += in.compute_store[d];
+        }
+        ub += (int64_t) std::llround(sol[col_copy_share(d)] * (double) in.compute_copies[d]);
+        r.gpu_used_bytes[d] = (size_t) std::max<int64_t>(0, ub);
+    }
+
+    // Complete objective value including constant base KLD & rollback latency for apples-to-apples outer comparison
+    const double const_obj = k_scale * (in.base_kld + folded_base_kld)
+                           + lat_cost(n_gen * rollback_step_us, rollback_step_us);
+    r.pred_obj = info.objective_function_value + const_obj;
     r.ok = true;
     return r;
 }

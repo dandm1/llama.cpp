@@ -1446,6 +1446,169 @@ void test_joint_ffn_two_point_split() {
     std::printf("[PASS] test_joint_ffn_two_point_split (2-pt bpw-interpolated gu_share + conservation OK)\n");
 }
 
+void test_elastic_gpu_exclusion_mainline_and_solve_config() {
+    // 6-layer synthetic MoE model on a 3-GPU heterogeneous rig:
+    //   CUDA0 (fast, 24 GiB) + CUDA1 (fast, 24 GiB) + CUDA2 (slow, 12 GiB)
+    // With 6 small layers (~3 GiB total at Q8_0), 1 GPU holds everything easily.
+    // Verify:
+    //   1) Elastic mode trades speed vs KLD smoothly as e_gen increases.
+    //   2) free_gpu_bonus > 0 leaves redundant GPUs completely empty (device_used_bytes == 0).
+    //   3) mainline_compat suppresses override-layer-device, op-offload-min-batch, and load-mode.
+    //   4) quant_advisor_load_solve_config parses presets, per_gpu_reserve_gib, role_min_quant, and compat flags.
+    quant_advisor_inventory inv = make_synthetic_inventory(6, false);
+    inv.build_default_groups(3);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    sens.corpora    = { "code", "literature" };
+    quant_advisor_anchor anch;
+    anch.name     = "anchor_q8_0";
+    anch.base_bpw = 8.5;
+    anch.base_metrics.overall.mean_kld = 0.012;
+    for (const auto & g : inv.groups) {
+        for (ggml_type q : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id   = g.id;
+            pe.type       = q;
+            pe.bytes      = inv.group_bytes(g, q);
+            pe.kld_probed = true;
+            const double d = (q == GGML_TYPE_Q8_0) ? 0.000
+                           : (q == GGML_TYPE_Q6_K) ? 0.0015
+                           : (q == GGML_TYPE_Q4_K) ? 0.0055
+                                                   : 0.0160;
+            pe.delta.overall.mean_kld  = d;
+            pe.delta.overall.p95_kld   = d * 2.5;
+            pe.delta.overall.top1_drop = d * 1.5;
+            pe.delta.by_corpus["code"].mean_kld       = d * 0.9;
+            pe.delta.by_corpus["literature"].mean_kld = d * 1.1;
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    quant_advisor_hardware hw;
+    hw.hostname = "hetero-3gpu";
+    auto add_gpu = [&](const char * name, const char * fp, int64_t gib, double bw_gbps) {
+        quant_advisor_hw_device d;
+        d.name = name; d.buft = name; d.fingerprint_key = fp;
+        d.total_memory = gib * 1024ll * 1024 * 1024;
+        d.free_memory  = (gib - 1) * 1024ll * 1024 * 1024;
+        d.margin       = 256ll * 1024 * 1024;
+        hw.devices.push_back(d);
+        fit_advisor_device_measurements dm;
+        for (ggml_type q : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            fit_advisor_matmul_rate mr;
+            mr.supported     = true;
+            mr.bytes_per_s   = bw_gbps * 1e9;
+            mr.s_per_byte_b1 = 1.0 / (bw_gbps * 1e9);
+            dm.matmul[ggml_type_name(q)] = mr;
+        }
+        hw.measurements.devices[fp] = dm;
+    };
+    add_gpu("CUDA0", "fast0", 24, 900.0);
+    add_gpu("CUDA1", "fast1", 24, 880.0);
+    add_gpu("CUDA2", "slow2", 12, 320.0);
+
+    // 1. Elastic continuum: max-quality vs fast
+    quant_advisor_solve_options opts_q;
+    opts_q.ladder    = { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    opts_q.kv_opts   = { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } };
+    opts_q.allow_mtp = false;
+    opts_q.n_ctx     = 8192;
+    CHECK(quant_advisor_apply_solve_preset("max-quality", opts_q));
+    CHECK(opts_q.mode == QUANT_ADVISOR_MODE_ELASTIC);
+
+    quant_advisor_solve_options opts_f = opts_q;
+    CHECK(quant_advisor_apply_solve_preset("fast", opts_f));
+    opts_f.e_gen = 1.20; // strong speed preference
+
+    const auto rq = quant_advisor_solve(inv, sens, hw, opts_q);
+    const auto rf = quant_advisor_solve(inv, sens, hw, opts_f);
+    CHECK(rq.ok && rf.ok);
+    CHECK(rq.recipe.predicted_metrics.mean_kld <= rf.recipe.predicted_metrics.mean_kld + 1e-6);
+    CHECK(rf.recipe.predicted_gen_tps >= rq.recipe.predicted_gen_tps - 1e-3);
+
+    // 2. GPU-exclusion bonus: with free_gpu_bonus > 0 and ample room on CUDA0, unused GPUs must be completely empty (0 bytes)
+    quant_advisor_solve_options opts_ex = opts_q;
+    opts_ex.free_gpu_bonus = 0.05;
+    opts_ex.gpu_only       = true;
+    const auto rex = quant_advisor_solve(inv, sens, hw, opts_ex);
+    CHECK(rex.ok);
+    CHECK(rex.recipe.device_used_bytes.size() == 3);
+    int active_gpus = 0;
+    for (const auto & [dname, bytes] : rex.recipe.device_used_bytes) {
+        if (bytes > 0) { active_gpus++; }
+    }
+    CHECK(active_gpus >= 1 && active_gpus <= 2);
+    CHECK(rex.recipe.device_used_bytes.at("CUDA2") == 0);
+
+    // 3. Mainline llama.cpp compat: emit INI without override-layer-device, op-offload-min-batch, or load-mode
+    quant_advisor_solve_options opts_ml = opts_q;
+    opts_ml.mainline_compat = true;
+    opts_ml.gpu_only        = false;
+    const auto rml = quant_advisor_solve(inv, sens, hw, opts_ml);
+    CHECK(rml.ok);
+    CHECK(rml.recipe.server_ini.find("override-layer-device") == std::string::npos);
+    CHECK(rml.recipe.server_ini.find("op-offload-min-batch") == std::string::npos);
+    CHECK(rml.recipe.server_ini.find("load-mode") == std::string::npos);
+
+    // 4. --solve-config JSON loader + role_min_quant + per_gpu_reserve_gib
+    const std::string cfg_path = "/tmp/test_qa_solve_config.json";
+    {
+        std::ofstream cf(cfg_path);
+        cf << R"({
+            "preset": "balanced",
+            "e_gen": 0.35,
+            "e_pp": 0.08,
+            "target_gen_tps": 25.0,
+            "target_pp_tps": 300.0,
+            "hard_speed_floor": false,
+            "vram_headroom_frac": 0.92,
+            "vram_headroom_penalty": 0.005,
+            "free_gpu_bonus": 0.025,
+            "max_band_kld_thresh": 0.012,
+            "max_band_kld_penalty": 4.0,
+            "mainline_compat": true,
+            "allow_mtp": false,
+            "gpu_only": true,
+            "n_ctx": 16384,
+            "mip_rel_gap": 0.003,
+            "time_limit_s": 10.0,
+            "corpus_weights": { "code": 0.7, "literature": 0.3 },
+            "per_gpu_reserve_gib": { "CUDA0": 2.0 },
+            "role_min_quant": { "attn_qkv": "q6_K" },
+            "ladder": ["q3_K", "q4_K", "q6_K", "q8_0"],
+            "kv_opts": ["q8_0"]
+        })";
+    }
+    quant_advisor_solve_options opts_cfg;
+    std::string cerr;
+    CHECK(quant_advisor_load_solve_config(cfg_path, opts_cfg, cerr));
+    std::remove(cfg_path.c_str());
+    CHECK(opts_cfg.mode == QUANT_ADVISOR_MODE_ELASTIC);
+    CHECK(std::abs(opts_cfg.e_gen - 0.35) < 1e-9);
+    CHECK(std::abs(opts_cfg.e_pp - 0.08) < 1e-9);
+    CHECK(std::abs(opts_cfg.free_gpu_bonus - 0.025) < 1e-9);
+    CHECK(opts_cfg.mainline_compat == true);
+    CHECK(opts_cfg.per_gpu_reserve_gib.at("CUDA0") == 2.0);
+    CHECK(opts_cfg.role_min_quant.at("attn_qkv") == "q6_K");
+
+    const auto rcfg = quant_advisor_solve(inv, sens, hw, opts_cfg);
+    CHECK(rcfg.ok);
+    // Recipe JSON round-trip preserves device_used_bytes & tensor_devices
+    const std::string rec_path = "/tmp/test_qa_elastic_rec.json";
+    CHECK(rcfg.recipe.save(rec_path, cerr));
+    quant_advisor_recipe rec2;
+    CHECK(rec2.load(rec_path, cerr));
+    std::remove(rec_path.c_str());
+    CHECK(rec2.device_used_bytes.size() == 3);
+    CHECK(!rec2.tensor_devices.empty());
+
+    std::printf("[PASS] test_elastic_gpu_exclusion_mainline_and_solve_config (q_kld=%.4f@%.1f vs f_kld=%.4f@%.1f, active_gpus=%d, mainline_ini=clean)\n",
+        rq.recipe.predicted_metrics.mean_kld, rq.recipe.predicted_gen_tps,
+        rf.recipe.predicted_metrics.mean_kld, rf.recipe.predicted_gen_tps, active_gpus);
+}
+
 } // namespace
 
 int main() {
@@ -1465,6 +1628,7 @@ int main() {
     test_monotone_negative_delta_cleanup();
     test_adaptive_bisection_floor_and_q2k();
     test_joint_ffn_two_point_split();
+    test_elastic_gpu_exclusion_mainline_and_solve_config();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

@@ -43,9 +43,12 @@ std::string without_section(const std::string & text, const std::string & sectio
 
 } // namespace
 
-std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common_params & params, const fit_advisor_candidate & cand) {
+std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common_params & params, const fit_advisor_candidate & cand,
+                                                                    const fit_advisor_emit_compat & compat) {
     const common_params defaults = {};
     std::vector<fit_advisor_passthrough_option> ret;
+    const bool emit_per_dev_offload = !compat.mainline_compat && compat.allow_per_dev_op_offload;
+    const bool emit_load_mode       = !compat.mainline_compat && compat.allow_load_mode;
     if (params.cache_type_k != defaults.cache_type_k) {
         ret.push_back({ "LLAMA_ARG_CACHE_TYPE_K", ggml_type_name(params.cache_type_k), std::string("-ctk ") + ggml_type_name(params.cache_type_k) });
     }
@@ -56,7 +59,7 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
         const char * v = cand.flash_attn ? "on" : "off";
         ret.push_back({ "LLAMA_ARG_FLASH_ATTN", v, std::string("-fa ") + v });
     }
-    if (cand.tensor_split.size() > 1) {
+    if (emit_per_dev_offload && cand.tensor_split.size() > 1) {
         // the per-device offload thresholds, always spelled out with several devices: the plan was priced with an
         // offloaded op running on its layer's own device, which the server only does when given per-device values
         std::string v;
@@ -85,7 +88,7 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
     if (params.kv_unified) {
         ret.push_back({ "LLAMA_ARG_KV_UNIFIED", "true", "-kvu" });
     }
-    if (params.load_mode != defaults.load_mode) {
+    if (emit_load_mode && params.load_mode != defaults.load_mode) {
         const char * v = params.load_mode == LLAMA_LOAD_MODE_NONE ? "none" : params.load_mode == LLAMA_LOAD_MODE_MMAP ? "mmap"
                        : params.load_mode == LLAMA_LOAD_MODE_MLOCK ? "mlock" : params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ? "mmap+mlock" : "auto";
         ret.push_back({ "LLAMA_ARG_LOAD_MODE", v, std::string("--load-mode ") + v });
@@ -101,8 +104,13 @@ std::vector<fit_advisor_passthrough_option> fit_advisor_passthrough(const common
             // OS page cache and triggers severe swap/reclaim stalls during startup; prefer mmap in that regime.
             const bool tight_ram = cand.host_model_bytes > 0 && cand.host_ram_bytes > 0 &&
                 (double) cand.host_model_bytes > 0.75 * (double) cand.host_ram_bytes;
-            const char * lm = tight_ram ? "mmap" : "none";
-            ret.push_back({ "LLAMA_ARG_LOAD_MODE", lm, std::string("--load-mode ") + lm });
+            if (emit_load_mode) {
+                const char * lm = tight_ram ? "mmap" : "none";
+                ret.push_back({ "LLAMA_ARG_LOAD_MODE", lm, std::string("--load-mode ") + lm });
+            } else if (!tight_ram) {
+                // Mainline llama.cpp uses --no-mmap instead of --load-mode none
+                ret.push_back({ "LLAMA_ARG_MMAP", "false", "--no-mmap" });
+            }
         }
     }
     if (!params.devices.empty()) {
@@ -178,7 +186,8 @@ std::string fit_advisor_passthrough_cli(const common_params & params, const fit_
 static fit_advisor_emit_result format_ini_impl(const std::string & section, const common_params_model & model,
                                                const fit_advisor_candidate & cand, int32_t n_batch_base,
                                                const std::vector<fit_advisor_passthrough_option> & passthrough,
-                                               std::vector<std::pair<std::string, std::string>> & kv_out) {
+                                               std::vector<std::pair<std::string, std::string>> & kv_out,
+                                               const fit_advisor_emit_compat & compat = {}) {
     fit_advisor_emit_result r;
     r.section = section;
 
@@ -210,7 +219,7 @@ static fit_advisor_emit_result format_ini_impl(const std::string & section, cons
     if (!cand.overrides.empty()) {
         kv_out.push_back({ "LLAMA_ARG_OVERRIDE_TENSOR", cand.overrides_str() });
     }
-    if (!cand.layer_devices.empty()) {
+    if (!compat.mainline_compat && compat.allow_old && !cand.layer_devices.empty()) {
         kv_out.push_back({ "LLAMA_ARG_OVERRIDE_LAYER_DEVICE", cand.layer_devices_cli() });
     }
     if (cand.n_ubatch > 0) {
@@ -240,9 +249,10 @@ static fit_advisor_emit_result format_ini_impl(const std::string & section, cons
 
 fit_advisor_emit_result fit_advisor_format_ini(const std::string & section, const common_params_model & model,
                                                const fit_advisor_candidate & cand, int32_t n_batch_base,
-                                               const std::vector<fit_advisor_passthrough_option> & passthrough) {
+                                               const std::vector<fit_advisor_passthrough_option> & passthrough,
+                                               const fit_advisor_emit_compat & compat) {
     std::vector<std::pair<std::string, std::string>> kv;
-    return format_ini_impl(section, model, cand, n_batch_base, passthrough, kv);
+    return format_ini_impl(section, model, cand, n_batch_base, passthrough, kv, compat);
 }
 
 fit_advisor_emit_result fit_advisor_emit_ini(const std::string & path, const std::string & section, const common_params_model & model,

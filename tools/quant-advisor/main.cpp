@@ -367,6 +367,28 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--min-gen-tps" && i + 1 < argc)     { opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.min_gen_tps = std::stod(argv[++i]); }
         else if (a == "--max-request-s" && i + 1 < argc)   { opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; opts.max_request_s = std::stod(argv[++i]); }
         else if (a == "--max-kld" && i + 1 < argc)         { opts.mode = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD; opts.max_kld = std::stod(argv[++i]); }
+        else if (a == "--preset" && i + 1 < argc)          { quant_advisor_apply_solve_preset(argv[++i], opts); }
+        else if (a == "--e-gen" && i + 1 < argc)           { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; opts.e_gen = std::stod(argv[++i]); }
+        else if (a == "--e-pp" && i + 1 < argc)            { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; opts.e_pp  = std::stod(argv[++i]); }
+        else if (a == "--target-gen-tps" && i + 1 < argc)  { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; opts.target_gen_tps = std::stod(argv[++i]); }
+        else if (a == "--target-pp-tps" && i + 1 < argc)   { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; opts.target_pp_tps  = std::stod(argv[++i]); }
+        else if (a == "--hard-speed-floor")                { opts.hard_speed_floor = true; }
+        else if (a == "--vram-headroom" && i + 1 < argc)   { opts.vram_headroom_frac = std::stod(argv[++i]); }
+        else if (a == "--headroom-penalty" && i + 1 < argc){ opts.vram_headroom_penalty = std::stod(argv[++i]); }
+        else if (a == "--free-gpu-bonus" && i + 1 < argc)  { opts.free_gpu_bonus = std::stod(argv[++i]); }
+        else if (a == "--max-band-kld" && i + 1 < argc)    { opts.max_band_kld_thresh = std::stod(argv[++i]); }
+        else if (a == "--mainline-compat")                 { opts.mainline_compat = true; opts.allow_old = false; opts.allow_per_dev_op_offload = false; opts.allow_load_mode = false; }
+        else if (a == "--no-old")                          { opts.allow_old = false; }
+        else if (a == "--mtp-depth" && i + 1 < argc)       { opts.pin_mtp_depth = (uint32_t) std::stoul(argv[++i]); }
+        else if (a == "--mtp-type" && i + 1 < argc)        { opts.pin_mtp_type = argv[++i]; }
+        else if (a == "--mip-gap" && i + 1 < argc)         { opts.mip_rel_gap = std::stod(argv[++i]); }
+        else if (a == "--solve-config" && i + 1 < argc) {
+            std::string cerr;
+            if (!quant_advisor_load_solve_config(argv[++i], opts, cerr)) {
+                std::fprintf(stderr, "solve config error: %s\n", cerr.c_str());
+                return 1;
+            }
+        }
         else if (a == "--pareto" && i + 1 < argc)          { pareto_n  = std::stoi(argv[++i]); }
         else if (a == "--corpus-weight" && i + 1 < argc)   { opts.corpus_weights = parse_weights(argv[++i]); }
         else if (a == "--p95-thresh" && i + 1 < argc)      { opts.p95_kld_threshold   = std::stod(argv[++i]); }

@@ -9,6 +9,8 @@
 #include "probe.h"
 #include "solve.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -445,7 +447,12 @@ std::string format_unified_server_ini(const fit_advisor_inventory & inv_fa,
     common_params p;
     p.cache_type_k = rec.kv_type_k;
     p.cache_type_v = rec.kv_type_v;
-    auto pt = fit_advisor_passthrough(p, cand);
+    fit_advisor_emit_compat compat;
+    compat.mainline_compat          = opts.mainline_compat;
+    compat.allow_old                = opts.allow_old;
+    compat.allow_per_dev_op_offload = opts.allow_per_dev_op_offload;
+    compat.allow_load_mode          = opts.allow_load_mode;
+    auto pt = fit_advisor_passthrough(p, cand, compat);
 
     // Append explicit allowed GPUs when coexistence subset was requested
     if (!opts.allowed_gpus.empty()) {
@@ -466,7 +473,7 @@ std::string format_unified_server_ini(const fit_advisor_inventory & inv_fa,
 
     common_params_model mdl;
     mdl.path = opts.output_gguf_hint;
-    const auto em = fit_advisor_format_ini(section, mdl, cand, std::max<int32_t>(2048, (int32_t) rec.n_ubatch), pt);
+    const auto em = fit_advisor_format_ini(section, mdl, cand, std::max<int32_t>(2048, (int32_t) rec.n_ubatch), pt, compat);
     if (em.ok) {
         return em.ini;
     }
@@ -488,7 +495,10 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                                             double mtp_accept_fallback,
                                             double mtp_decay_fallback,
                                             const quant_advisor_anchor * anchor,
-                                            int highs_threads = 0) {
+                                            int highs_threads = 0,
+                                            double shared_kld_scale = 0.0,
+                                            double shared_ref_gen_us = 0.0,
+                                            double shared_ref_pp_us = 0.0) {
     quant_advisor_solve_result res;
     if (hw.devices.empty()) {
         res.error = "hardware profile has no devices";
@@ -689,6 +699,30 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             }
         }
 
+        // Optional per-role minimum quant floors (e.g. attn >= q6_K, output >= q6_K, ffn_exps_down >= q3_K)
+        if (!g.pinned && !is_mtp_group && !opts.role_min_quant.empty() && q_choices.size() > 1) {
+            double floor_bpw = 0.0;
+            for (const auto & [rkey, qname] : opts.role_min_quant) {
+                if (g.role == rkey || g.id.find(rkey) != std::string::npos) {
+                    const ggml_type qt = quant_advisor_parse_type(qname);
+                    if (qt != GGML_TYPE_COUNT) {
+                        floor_bpw = std::max(floor_bpw, type_bpw(qt));
+                    }
+                }
+            }
+            if (floor_bpw > 0.0) {
+                std::vector<ggml_type> filtered;
+                for (const ggml_type q : q_choices) {
+                    if (type_bpw(q) + 1e-6 >= floor_bpw) {
+                        filtered.push_back(q);
+                    }
+                }
+                if (!filtered.empty()) {
+                    q_choices = std::move(filtered);
+                }
+            }
+        }
+
         // On MoE models, small dense attn/ffn_shexp layers stay high-precision on GPU and represent <5% of total bytes:
         // keep top-2/3 highest-quality quant choices for dense layers when band > 1 layer so HiGHS focuses its branch-and-bound
         // budget on per-layer MoE expert placement + mixed quantization (95% of weights & latency!).
@@ -771,6 +805,9 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                 opt.mean_kld     = qc.mean_kld  * elem_frac;
                 opt.p95_kld      = qc.p95_kld   * elem_frac;
                 opt.top1_drop    = qc.top1_drop * elem_frac;
+                if (opts.max_band_kld_thresh > 0.0 && qc.mean_kld > opts.max_band_kld_thresh) {
+                    opt.extra_cost = opts.max_band_kld_penalty * (qc.mean_kld - opts.max_band_kld_thresh) * elem_frac;
+                }
                 opt.changed_prev = (prev_it != opts.prev_group_types.end() && prev_it->second != ggml_type_name(q));
                 qu.options.push_back(opt);
             }
@@ -872,11 +909,27 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
 
     qin.mode = (opts.mode == QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED) ? FIT_ADVISOR_QMODE_MIN_KLD_FOR_SPEED
              : (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD)  ? FIT_ADVISOR_QMODE_MIN_TIME_FOR_KLD
+             : (opts.mode == QUANT_ADVISOR_MODE_ELASTIC)           ? FIT_ADVISOR_QMODE_ELASTIC
              : FIT_ADVISOR_QMODE_WEIGHTED;
-    qin.min_gen_tps         = opts.min_gen_tps;
-    qin.max_request_s       = opts.max_request_s;
-    qin.max_kld             = opts.max_kld;
-    qin.time_weight         = opts.time_weight;
+    qin.min_gen_tps            = opts.min_gen_tps;
+    qin.max_request_s          = opts.max_request_s;
+    qin.max_kld                = opts.max_kld;
+    qin.time_weight            = opts.time_weight;
+    qin.e_gen                  = opts.e_gen;
+    qin.e_pp                   = opts.e_pp;
+    qin.kld_scale              = shared_kld_scale;
+    qin.ref_gen_us_per_tok     = shared_ref_gen_us;
+    qin.ref_pp_us_per_tok      = shared_ref_pp_us;
+    qin.target_gen_tps         = opts.target_gen_tps;
+    qin.target_pp_tps          = opts.target_pp_tps;
+    qin.hard_speed_floor       = opts.hard_speed_floor;
+    qin.soft_speed_knee        = opts.soft_speed_knee;
+    qin.beta_slow_1            = opts.beta_slow_1;
+    qin.beta_slow_2            = opts.beta_slow_2;
+    qin.vram_headroom_frac     = opts.vram_headroom_frac;
+    qin.vram_headroom_penalty  = (opts.mode == QUANT_ADVISOR_MODE_ELASTIC) ? opts.vram_headroom_penalty : 0.0;
+    qin.free_gpu_bonus         = opts.free_gpu_bonus;
+    qin.contiguous_layer_homes = opts.mainline_compat || !opts.allow_old;
     const double base_kld   = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).mean_kld  : 0.0;
     const double base_p95   = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).p95_kld   : 0.0;
     const double base_top1  = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).top1_drop : 0.0;
@@ -889,6 +942,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     qin.top1_drop_penalty   = opts.top1_drop_penalty;
     qin.max_unit_changes    = opts.max_group_changes;
     qin.time_limit_s        = opts.time_limit_s;
+    qin.mip_rel_gap         = opts.mip_rel_gap;
     qin.threads             = highs_threads;
 
     const fit_advisor_quant_solve_result sol = fit_advisor_solve_quant_placement(qin);
@@ -902,6 +956,8 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     res.optimal    = sol.optimal;
     res.slack_p95  = sol.slack_p95;
     res.slack_top1 = sol.slack_top1;
+    res.pred_obj   = sol.pred_obj;
+    res.gpus_used  = sol.gpus_used;
 
     auto & rec = res.recipe;
     rec.version            = 1;
@@ -929,21 +985,33 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         return (dev >= 0 && (size_t) dev < device_bufts.size()) ? device_bufts[(size_t) dev] : "CPU";
     };
 
-    // Populate exact per-tensor types from every quant unit
+    // Populate exact per-tensor types and per-tensor devices from every quant unit
     rec.tensor_types.clear();
+    rec.tensor_devices.clear();
     for (size_t u = 0; u < qin.quant_units.size(); ++u) {
         const auto & qu = qin.quant_units[u];
         const ggml_type chosen_q = sol.unit_types[u];
+        const std::string chosen_dev = buft_of(sol.unit_devices[u]);
         for (const size_t ti : qu.tensor_idx) {
-            if (ti < inv.tensors.size() && inv.tensors[ti].quantizable) {
+            if (ti < inv.tensors.size()) {
                 const auto & td = inv.tensors[ti];
-                const ggml_type eff = quant_advisor_effective_type(td.ne, td.quantizable, td.fixed_type, chosen_q);
-                rec.tensor_types[td.name] = ggml_type_name(eff);
+                rec.tensor_devices[td.name] = chosen_dev;
+                if (td.quantizable) {
+                    const ggml_type eff = quant_advisor_effective_type(td.ne, td.quantizable, td.fixed_type, chosen_q);
+                    rec.tensor_types[td.name] = ggml_type_name(eff);
+                }
             }
         }
         if (qu.is_mtp && rec.mtp_type.empty() && qu.options.size() > 1) {
             rec.mtp_type = ggml_type_name(chosen_q);
         }
+    }
+    rec.device_used_bytes.clear();
+    for (size_t d = 0; d < device_bufts.size() && d < sol.gpu_used_bytes.size(); ++d) {
+        rec.device_used_bytes[device_bufts[d]] = (uint64_t) sol.gpu_used_bytes[d];
+    }
+    if (has_cpu) {
+        rec.device_used_bytes["CPU"] = (uint64_t) sol.host_bytes;
     }
 
     // Populate backward-compatible band-level group_types and group_devices (majority by bytes)
@@ -1083,7 +1151,7 @@ void quant_advisor_format_recipe_outputs(const quant_advisor_inventory & inv,
 
 static quant_advisor_hardware apply_coexistence_constraints(const quant_advisor_hardware & hw,
                                                             const quant_advisor_solve_options & opts) {
-    if (opts.allowed_gpus.empty() && opts.reserve_ram_gib <= 0.0 && opts.reserve_vram_gib <= 0.0) {
+    if (opts.allowed_gpus.empty() && opts.reserve_ram_gib <= 0.0 && opts.reserve_vram_gib <= 0.0 && opts.per_gpu_reserve_gib.empty()) {
         return hw;
     }
     auto to_lower = [](std::string s) {
@@ -1108,11 +1176,11 @@ static quant_advisor_hardware apply_coexistence_constraints(const quant_advisor_
             out.devices.push_back(std::move(d));
         } else {
             const int cur_gpu_idx = gpu_idx++;
+            const std::string idx_str  = std::to_string(cur_gpu_idx);
+            const std::string name_lo  = to_lower(d.name);
+            const std::string buft_lo  = to_lower(d.buft);
             bool keep = opts.allowed_gpus.empty();
             if (!keep) {
-                const std::string idx_str  = std::to_string(cur_gpu_idx);
-                const std::string name_lo  = to_lower(d.name);
-                const std::string buft_lo  = to_lower(d.buft);
                 for (const auto & tok : opts.allowed_gpus) {
                     const std::string tlo = to_lower(tok);
                     if (tlo == "none") {
@@ -1126,8 +1194,15 @@ static quant_advisor_hardware apply_coexistence_constraints(const quant_advisor_
                 }
             }
             if (keep) {
-                if (res_vram_b > 0) {
-                    d.free_memory = std::max<int64_t>(0, d.free_memory - res_vram_b);
+                int64_t extra_b = res_vram_b;
+                for (const auto & [rk, rgib] : opts.per_gpu_reserve_gib) {
+                    const std::string rlo = to_lower(rk);
+                    if (rlo == idx_str || rlo == name_lo || rlo == buft_lo) {
+                        extra_b = std::max<int64_t>(extra_b, (int64_t) std::llround(std::max(0.0, rgib) * 1024.0 * (double) MB));
+                    }
+                }
+                if (extra_b > 0) {
+                    d.free_memory = std::max<int64_t>(0, d.free_memory - extra_b);
                 }
                 out.devices.push_back(std::move(d));
             }
@@ -1187,42 +1262,179 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
         const uint32_t max_d = std::max<uint32_t>(1u, opts.max_mtp_depth);
         std::vector<const quant_advisor_mtp_entry *> matching_mtp;
         for (const auto & m : sens.mtp_entries) {
+            if (!opts.pin_mtp_type.empty() && std::string(ggml_type_name(m.mtp_type)) != opts.pin_mtp_type) {
+                continue;
+            }
             if (!anchor || m.anchor_name == anchor->name || m.anchor_name.empty()) {
                 matching_mtp.push_back(&m);
             }
         }
         if (matching_mtp.empty()) {
             for (const auto & m : sens.mtp_entries) {
+                if (!opts.pin_mtp_type.empty() && std::string(ggml_type_name(m.mtp_type)) != opts.pin_mtp_type) {
+                    continue;
+                }
                 matching_mtp.push_back(&m);
             }
         }
+        auto select_mtp_depths = [&](const quant_advisor_mtp_corpus_stats & wstats, double acc, double dec, uint32_t d_cap) {
+            std::vector<uint32_t> ds;
+            if (opts.pin_mtp_depth > 0) {
+                ds.push_back(std::min<uint32_t>(opts.pin_mtp_depth, d_cap));
+                return ds;
+            }
+            uint32_t best_d = 1;
+            double best_score = -1.0;
+            for (uint32_t d = 1; d <= d_cap; ++d) {
+                double tps_mul = 1.0;
+                if (!wstats.cum_by_depth.empty()) {
+                    for (uint32_t k = 0; k < d && k < wstats.cum_by_depth.size(); ++k) {
+                        tps_mul += wstats.cum_by_depth[k];
+                    }
+                } else {
+                    double p = 1.0;
+                    for (uint32_t k = 0; k < d; ++k) {
+                        p *= acc * std::pow(dec, (double) k);
+                        tps_mul += p;
+                    }
+                }
+                const double sc = tps_mul / (1.0 + 0.14 * (double) d);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_d = d;
+                }
+            }
+            ds.push_back(best_d);
+            if (best_d > 1 && !opts.gpu_only) {
+                ds.push_back(1);
+            }
+            return ds;
+        };
+
         if (!matching_mtp.empty()) {
+            // Pareto-prune dominated MTP quant types (when not explicitly pinned) so we don't solve redundant
+            // MILPs for larger MTP quants that have equal or lower expected tokens/step than a smaller quant.
+            struct mtp_cand_info {
+                const quant_advisor_mtp_entry * entry = nullptr;
+                quant_advisor_mtp_corpus_stats  wstats;
+                double bpw = 0.0;
+                double best_tps_mul = 1.0;
+                std::vector<uint32_t> depths;
+            };
+            std::vector<mtp_cand_info> cands;
             for (const auto * m : matching_mtp) {
-                const auto wstats = m->weighted(opts.corpus_weights);
-                const uint32_t d_cap = !wstats.cum_by_depth.empty()
-                    ? std::min<uint32_t>(max_d, (uint32_t) wstats.cum_by_depth.size())
+                mtp_cand_info ci;
+                ci.entry  = m;
+                ci.wstats = m->weighted(opts.corpus_weights);
+                ci.bpw    = type_bpw(m->mtp_type);
+                const uint32_t d_cap = !ci.wstats.cum_by_depth.empty()
+                    ? std::min<uint32_t>(max_d, (uint32_t) ci.wstats.cum_by_depth.size())
                     : std::min<uint32_t>(max_d, 4u);
-                for (uint32_t d = 1; d <= d_cap; ++d) {
+                ci.depths = select_mtp_depths(ci.wstats, m->mtp_accept, m->mtp_decay, d_cap);
+                const uint32_t d0 = ci.depths.empty() ? 1u : ci.depths.front();
+                ci.best_tps_mul = !ci.wstats.cum_by_depth.empty()
+                    ? ci.wstats.tokens_per_step(d0)
+                    : (1.0 + m->mtp_accept);
+                cands.push_back(std::move(ci));
+            }
+            if (opts.pin_mtp_type.empty() && cands.size() > 3) {
+                std::sort(cands.begin(), cands.end(), [](const mtp_cand_info & a, const mtp_cand_info & b) {
+                    return a.bpw < b.bpw;
+                });
+                std::vector<mtp_cand_info> env;
+                double max_mul = -1.0;
+                for (auto & c : cands) {
+                    if (c.best_tps_mul > max_mul + 0.008) {
+                        max_mul = c.best_tps_mul;
+                        env.push_back(std::move(c));
+                    }
+                }
+                if (env.size() > 3) {
+                    // Keep smallest, middle, and highest-acceptance Pareto MTP options
+                    std::vector<mtp_cand_info> slim;
+                    slim.push_back(std::move(env.front()));
+                    slim.push_back(std::move(env[env.size() / 2]));
+                    slim.push_back(std::move(env.back()));
+                    env = std::move(slim);
+                }
+                if (!env.empty()) {
+                    cands = std::move(env);
+                }
+            }
+            for (const auto & ci : cands) {
+                for (const uint32_t d : ci.depths) {
                     mtp_plan p;
                     p.use_mtp    = true;
-                    p.mtp_type   = m->mtp_type;
+                    p.mtp_type   = ci.entry->mtp_type;
                     p.mtp_depth  = d;
-                    p.has_stats  = !wstats.cum_by_depth.empty() || !wstats.accept_by_depth.empty();
-                    p.stats      = wstats;
-                    p.mtp_accept = m->mtp_accept;
-                    p.mtp_decay  = m->mtp_decay;
+                    p.has_stats  = !ci.wstats.cum_by_depth.empty() || !ci.wstats.accept_by_depth.empty();
+                    p.stats      = ci.wstats;
+                    p.mtp_accept = ci.entry->mtp_accept;
+                    p.mtp_decay  = ci.entry->mtp_decay;
                     mtp_plans.push_back(std::move(p));
                 }
             }
         } else {
             const uint32_t d_cap = std::min<uint32_t>(max_d, 4u);
-            for (uint32_t d = 1; d <= d_cap; ++d) {
-                mtp_plan p;
-                p.use_mtp   = true;
-                p.mtp_type  = GGML_TYPE_COUNT;
-                p.mtp_depth = d;
-                mtp_plans.push_back(std::move(p));
+            const uint32_t d_sel = opts.pin_mtp_depth > 0 ? std::min<uint32_t>(opts.pin_mtp_depth, d_cap) : std::min<uint32_t>(2u, d_cap);
+            mtp_plan p;
+            p.use_mtp   = true;
+            p.mtp_type  = opts.pin_mtp_type.empty() ? GGML_TYPE_COUNT : quant_advisor_parse_type(opts.pin_mtp_type);
+            p.mtp_depth = d_sel;
+            mtp_plans.push_back(std::move(p));
+        }
+    }
+
+    // Precompute shared (kld_scale, ref_gen_us_per_tok, ref_pp_us_per_tok) ONCE across all outer jobs
+    double shared_kld_scale = opts.kld_scale_override;
+    double shared_ref_gen   = 0.0;
+    double shared_ref_pp    = 0.0;
+    if (opts.mode == QUANT_ADVISOR_MODE_ELASTIC) {
+        if (shared_kld_scale <= 0.0) {
+            double est_k = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).mean_kld : 0.025;
+            if (anchor) {
+                for (const auto & g : inv.groups) {
+                    if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) { continue; }
+                    const quant_advisor_probe_entry * best_pe = nullptr;
+                    double best_bd = 1e9;
+                    for (const auto & pe : anchor->entries) {
+                        if (pe.group_id == g.id && pe.kld_probed) {
+                            const double bd = std::abs(type_bpw(pe.type) - est_bpw);
+                            if (bd < best_bd) { best_bd = bd; best_pe = &pe; }
+                        }
+                    }
+                    if (best_pe) {
+                        est_k += std::max(0.0, best_pe->delta.weighted(opts.corpus_weights).mean_kld);
+                    }
+                }
             }
+            shared_kld_scale = std::max(0.025, est_k);
+        }
+        if (opts.target_gen_tps > 0.0) {
+            shared_ref_gen = 1e6 / opts.target_gen_tps;
+        } else {
+            double ref_bw = 400e9;
+            for (const auto & d : hw.devices) {
+                if (!d.is_cpu) {
+                    const auto it = hw.measurements.devices.find(d.fingerprint_key);
+                    if (it != hw.measurements.devices.end()) {
+                        const auto mit = it->second.matmul.find("q4_K");
+                        if (mit != it->second.matmul.end() && mit->second.bytes_per_s > 1e9) {
+                            ref_bw = mit->second.bytes_per_s;
+                            break;
+                        }
+                    }
+                }
+            }
+            const double active_frac = (inv.n_expert > 0 && inv.n_expert_used > 0)
+                ? std::min(1.0, (double) inv.n_expert_used / (double) inv.n_expert + 0.04) : 1.0;
+            const double active_bytes = (double) inv.trunk_elements() * active_frac * (4.5 / 8.0);
+            shared_ref_gen = std::max(500.0, (active_bytes / ref_bw) * 1e6 + 2000.0);
+        }
+        if (opts.target_pp_tps > 0.0) {
+            shared_ref_pp = 1e6 / opts.target_pp_tps;
+        } else {
+            shared_ref_pp = std::max(50.0, shared_ref_gen / 16.0);
         }
     }
 
@@ -1264,59 +1476,145 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
         uint32_t  ub = 512;
         size_t    mp_idx = 0;
     };
-    std::vector<solve_job> jobs;
-    jobs.reserve(active_kv_opts.size() * opts.ubatch_opts.size() * mtp_plans.size());
-    for (const auto & [tk, tv] : active_kv_opts) {
-        for (const uint32_t ub : opts.ubatch_opts) {
-            for (size_t mi = 0; mi < mtp_plans.size(); ++mi) {
-                jobs.push_back({ tk, tv, ub, mi });
+
+    auto score_result = [&](const quant_advisor_solve_result & r) -> double {
+        if (!r.ok) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const double q_score = r.recipe.predicted_metrics.mean_kld
+            + opts.p95_kld_penalty * r.slack_p95
+            + opts.top1_drop_penalty * r.slack_top1;
+        if (opts.mode == QUANT_ADVISOR_MODE_ELASTIC) {
+            return r.pred_obj;
+        }
+        if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
+            return r.recipe.predicted_request_us * 1e-6 + 1e-3 * q_score;
+        }
+        if (opts.mode == QUANT_ADVISOR_MODE_WEIGHTED) {
+            return q_score + opts.time_weight * (r.recipe.predicted_request_us * 1e-6);
+        }
+        return q_score + 1e-9 * (r.recipe.predicted_request_us * 1e-6);
+    };
+
+    auto run_job_wave = [&](const std::vector<solve_job> & wave) -> std::vector<quant_advisor_solve_result> {
+        std::vector<quant_advisor_solve_result> out(wave.size());
+        const size_t n_workers = (wave.size() > 1)
+            ? std::min<size_t>(wave.size(), std::min<size_t>(12, (size_t) detect_solver_cpus()))
+            : 1;
+        if (n_workers <= 1) {
+            for (size_t ji = 0; ji < wave.size(); ++ji) {
+                const auto & j  = wave[ji];
+                const auto & mp = mtp_plans[j.mp_idx];
+                out[ji] = solve_single_key(
+                    inv, sens, hw, opts, j.tk, j.tv, j.ub,
+                    mp.use_mtp, mp.mtp_type, mp.mtp_depth,
+                    mp.has_stats ? &mp.stats : nullptr,
+                    mp.mtp_accept, mp.mtp_decay, anchor, /*highs_threads=*/0,
+                    shared_kld_scale, shared_ref_gen, shared_ref_pp);
+            }
+        } else {
+            // Run independent (kv, ubatch, mtp_plan) MILP candidates in parallel across dedicated workers.
+            // Each fresh worker thread owns an isolated thread-local HiGHS executor pinned to threads=1
+            // so there is zero thread oversubscription or scheduler contention, and reduction stays 100% deterministic.
+            std::atomic<size_t> next_idx{ 0 };
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers);
+            for (size_t w = 0; w < n_workers; ++w) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        const size_t ji = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (ji >= wave.size()) {
+                            break;
+                        }
+                        const auto & j  = wave[ji];
+                        const auto & mp = mtp_plans[j.mp_idx];
+                        out[ji] = solve_single_key(
+                            inv, sens, hw, opts, j.tk, j.tv, j.ub,
+                            mp.use_mtp, mp.mtp_type, mp.mtp_depth,
+                            mp.has_stats ? &mp.stats : nullptr,
+                            mp.mtp_accept, mp.mtp_decay, anchor, /*highs_threads=*/1,
+                            shared_kld_scale, shared_ref_gen, shared_ref_pp);
+                    }
+                });
+            }
+            for (auto & th : workers) {
+                th.join();
             }
         }
-    }
+        return out;
+    };
 
     const auto t_wall0 = std::chrono::steady_clock::now();
-    std::vector<quant_advisor_solve_result> results(jobs.size());
-    const size_t n_workers = (jobs.size() > 1)
-        ? std::min<size_t>(jobs.size(), std::min<size_t>(8, (size_t) detect_solver_cpus()))
-        : 1;
+    std::vector<quant_advisor_solve_result> results;
+    size_t total_jobs_run = 0;
 
-    if (n_workers <= 1) {
-        for (size_t ji = 0; ji < jobs.size(); ++ji) {
-            const auto & j  = jobs[ji];
-            const auto & mp = mtp_plans[j.mp_idx];
-            results[ji] = solve_single_key(
-                inv, sens, hw, opts, j.tk, j.tv, j.ub,
-                mp.use_mtp, mp.mtp_type, mp.mtp_depth,
-                mp.has_stats ? &mp.stats : nullptr,
-                mp.mtp_accept, mp.mtp_decay, anchor, /*highs_threads=*/0);
+    // 2-stage outer search when both ubatch_opts and (kv x mtp) have multiple options:
+    // Stage 1 evaluates all (kv, mtp_plan) candidates at an anchor ubatch (2048 if present, else median).
+    // Stage 2 evaluates all remaining ubatch values (including 512..4096) on the top 2 winning plans.
+    // This cuts 28-job 4-wave sweeps down to ~8-10 jobs in 2 parallel waves with full ubatch coverage.
+    const bool use_two_stage = (opts.ubatch_opts.size() > 1 && (active_kv_opts.size() * mtp_plans.size()) > 2);
+    if (use_two_stage) {
+        uint32_t anchor_ub = opts.ubatch_opts[opts.ubatch_opts.size() / 2];
+        for (const uint32_t ub : opts.ubatch_opts) {
+            if (ub == 2048u) { anchor_ub = ub; break; }
         }
+        std::vector<solve_job> wave1;
+        for (const auto & [tk, tv] : active_kv_opts) {
+            for (size_t mi = 0; mi < mtp_plans.size(); ++mi) {
+                wave1.push_back({ tk, tv, anchor_ub, mi });
+            }
+        }
+        auto res1 = run_job_wave(wave1);
+        total_jobs_run += wave1.size();
+
+        // Rank Stage 1 plans by objective and carry the top 2 into Stage 2 ubatch sweep
+        std::vector<std::pair<double, size_t>> ranked;
+        for (size_t i = 0; i < res1.size(); ++i) {
+            if (res1[i].ok) {
+                ranked.emplace_back(score_result(res1[i]), i);
+            }
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
+            return a.first < b.first;
+        });
+
+        std::vector<size_t> carry;
+        for (size_t k = 0; k < ranked.size() && carry.size() < 2; ++k) {
+            carry.push_back(ranked[k].second);
+        }
+        // If Stage 1 failed at anchor_ub (e.g. tight VRAM needed smaller ubatch=512), fall back to all plans
+        if (carry.empty()) {
+            for (size_t i = 0; i < wave1.size(); ++i) {
+                carry.push_back(i);
+            }
+        }
+
+        std::vector<solve_job> wave2;
+        for (const size_t idx : carry) {
+            const auto & j0 = wave1[idx];
+            for (const uint32_t ub : opts.ubatch_opts) {
+                if (ub == anchor_ub) { continue; }
+                wave2.push_back({ j0.tk, j0.tv, ub, j0.mp_idx });
+            }
+        }
+        auto res2 = wave2.empty() ? std::vector<quant_advisor_solve_result>{} : run_job_wave(wave2);
+        total_jobs_run += wave2.size();
+
+        results.reserve(res1.size() + res2.size());
+        for (auto & r : res1) { results.push_back(std::move(r)); }
+        for (auto & r : res2) { results.push_back(std::move(r)); }
     } else {
-        // Run independent (kv, ubatch, mtp_plan) MILP candidates in parallel across dedicated workers.
-        // Each fresh worker thread owns an isolated thread-local HiGHS executor pinned to threads=1
-        // so there is zero thread oversubscription or scheduler contention, and reduction stays 100% deterministic.
-        std::atomic<size_t> next_idx{ 0 };
-        std::vector<std::thread> workers;
-        workers.reserve(n_workers);
-        for (size_t w = 0; w < n_workers; ++w) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    const size_t ji = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (ji >= jobs.size()) {
-                        break;
-                    }
-                    const auto & j  = jobs[ji];
-                    const auto & mp = mtp_plans[j.mp_idx];
-                    results[ji] = solve_single_key(
-                        inv, sens, hw, opts, j.tk, j.tv, j.ub,
-                        mp.use_mtp, mp.mtp_type, mp.mtp_depth,
-                        mp.has_stats ? &mp.stats : nullptr,
-                        mp.mtp_accept, mp.mtp_decay, anchor, /*highs_threads=*/1);
+        std::vector<solve_job> jobs;
+        jobs.reserve(active_kv_opts.size() * opts.ubatch_opts.size() * mtp_plans.size());
+        for (const auto & [tk, tv] : active_kv_opts) {
+            for (const uint32_t ub : opts.ubatch_opts) {
+                for (size_t mi = 0; mi < mtp_plans.size(); ++mi) {
+                    jobs.push_back({ tk, tv, ub, mi });
                 }
-            });
+            }
         }
-        for (auto & th : workers) {
-            th.join();
-        }
+        total_jobs_run = jobs.size();
+        results = run_job_wave(jobs);
     }
 
     // Deterministic reduction in canonical job order
@@ -1328,24 +1626,134 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
             }
             continue;
         }
-        const double q_score = r.recipe.predicted_metrics.mean_kld
-            + opts.p95_kld_penalty * r.slack_p95
-            + opts.top1_drop_penalty * r.slack_top1;
-        double obj = q_score + 1e-9 * (r.recipe.predicted_request_us * 1e-6);
-        if (opts.mode == QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD) {
-            obj = r.recipe.predicted_request_us * 1e-6 + 1e-3 * q_score;
-        } else if (opts.mode == QUANT_ADVISOR_MODE_WEIGHTED) {
-            obj = q_score + opts.time_weight * (r.recipe.predicted_request_us * 1e-6);
-        }
+        const double obj = score_result(r);
         if (obj < best_obj) {
             best_obj = obj;
             best     = std::move(r);
         }
     }
-    if (best.ok && jobs.size() > 1) {
+    if (best.ok && total_jobs_run > 1) {
         best.solve_time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
     }
     return best;
+}
+
+bool quant_advisor_apply_solve_preset(const std::string & preset, quant_advisor_solve_options & opts) {
+    opts.mode = QUANT_ADVISOR_MODE_ELASTIC;
+    if (preset == "absolute-max-quality" || preset == "max-quality" || preset == "max_quality") {
+        opts.e_gen = 0.05; opts.e_pp = 0.01;
+        return true;
+    }
+    if (preset == "quality") {
+        opts.e_gen = 0.20; opts.e_pp = 0.05;
+        return true;
+    }
+    if (preset == "balanced") {
+        opts.e_gen = 0.50; opts.e_pp = 0.12;
+        return true;
+    }
+    if (preset == "fast") {
+        opts.e_gen = 1.20; opts.e_pp = 0.25;
+        return true;
+    }
+    if (preset == "max-speed" || preset == "max_speed") {
+        opts.e_gen = 3.00; opts.e_pp = 0.50;
+        return true;
+    }
+    return false;
+}
+
+bool quant_advisor_load_solve_config(const std::string & path, quant_advisor_solve_options & opts, std::string & err) {
+    std::ifstream f(path);
+    if (!f.good()) {
+        err = "cannot open solve config: " + path;
+        return false;
+    }
+    try {
+        const nlohmann::json j = nlohmann::json::parse(f);
+        if (j.contains("preset") && !j["preset"].get<std::string>().empty()) {
+            quant_advisor_apply_solve_preset(j["preset"].get<std::string>(), opts);
+        }
+        if (j.contains("mode")) {
+            const std::string m = j["mode"].get<std::string>();
+            if (m == "elastic") { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; }
+            else if (m == "min_kld") { opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; }
+            else if (m == "min_time") { opts.mode = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD; }
+            else if (m == "weighted") { opts.mode = QUANT_ADVISOR_MODE_WEIGHTED; }
+        }
+        if (j.contains("workload"))              { opts.workload = j["workload"].get<std::string>(); }
+        if (j.contains("n_ctx"))                 { opts.n_ctx = j["n_ctx"].get<uint32_t>(); }
+        if (j.contains("n_slots"))               { opts.n_slots = j["n_slots"].get<uint32_t>(); }
+        if (j.contains("ubatch_opts"))           { opts.ubatch_opts = j["ubatch_opts"].get<std::vector<uint32_t>>(); }
+        if (j.contains("allow_mtp"))             { opts.allow_mtp = j["allow_mtp"].get<bool>(); }
+        if (j.contains("max_mtp_depth"))         { opts.max_mtp_depth = j["max_mtp_depth"].get<uint32_t>(); }
+        if (j.contains("pin_mtp_depth"))         { opts.pin_mtp_depth = j["pin_mtp_depth"].get<uint32_t>(); }
+        if (j.contains("pin_mtp_type"))          { opts.pin_mtp_type = j["pin_mtp_type"].get<std::string>(); }
+        if (j.contains("ladder")) {
+            opts.ladder.clear();
+            for (const auto & s : j["ladder"].get<std::vector<std::string>>()) {
+                const ggml_type t = quant_advisor_parse_type(s);
+                if (t != GGML_TYPE_COUNT) { opts.ladder.push_back(t); }
+            }
+        }
+        if (j.contains("kv_opts")) {
+            opts.kv_opts.clear();
+            for (const auto & kv : j["kv_opts"]) {
+                ggml_type tk = GGML_TYPE_COUNT, tv = GGML_TYPE_COUNT;
+                if (kv.is_string()) {
+                    const std::string s = kv.get<std::string>();
+                    const size_t colon = s.find(':');
+                    if (colon == std::string::npos) {
+                        tk = tv = quant_advisor_parse_type(s);
+                    } else {
+                        tk = quant_advisor_parse_type(s.substr(0, colon));
+                        tv = quant_advisor_parse_type(s.substr(colon + 1));
+                    }
+                } else if (kv.is_array() && kv.size() >= 2) {
+                    tk = quant_advisor_parse_type(kv.at(0).get<std::string>());
+                    tv = quant_advisor_parse_type(kv.at(1).get<std::string>());
+                }
+                if (tk != GGML_TYPE_COUNT && tv != GGML_TYPE_COUNT) { opts.kv_opts.emplace_back(tk, tv); }
+            }
+        }
+        if (j.contains("e_gen"))                 { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; opts.e_gen = j["e_gen"].get<double>(); }
+        if (j.contains("e_pp"))                  { opts.e_pp = j["e_pp"].get<double>(); }
+        if (j.contains("target_gen_tps"))        { opts.target_gen_tps = j["target_gen_tps"].get<double>(); }
+        if (j.contains("target_pp_tps"))         { opts.target_pp_tps = j["target_pp_tps"].get<double>(); }
+        if (j.contains("hard_speed_floor"))      { opts.hard_speed_floor = j["hard_speed_floor"].get<bool>(); }
+        if (j.contains("soft_speed_knee"))       { opts.soft_speed_knee = j["soft_speed_knee"].get<double>(); }
+        if (j.contains("beta_slow_1"))           { opts.beta_slow_1 = j["beta_slow_1"].get<double>(); }
+        if (j.contains("beta_slow_2"))           { opts.beta_slow_2 = j["beta_slow_2"].get<double>(); }
+        if (j.contains("vram_headroom_frac"))    { opts.vram_headroom_frac = j["vram_headroom_frac"].get<double>(); }
+        if (j.contains("vram_headroom_penalty")) { opts.vram_headroom_penalty = j["vram_headroom_penalty"].get<double>(); }
+        if (j.contains("free_gpu_bonus"))        { opts.free_gpu_bonus = j["free_gpu_bonus"].get<double>(); }
+        if (j.contains("max_band_kld_thresh"))   { opts.max_band_kld_thresh = j["max_band_kld_thresh"].get<double>(); }
+        if (j.contains("max_band_kld_penalty"))  { opts.max_band_kld_penalty = j["max_band_kld_penalty"].get<double>(); }
+        if (j.contains("kld_scale_override"))    { opts.kld_scale_override = j["kld_scale_override"].get<double>(); }
+        if (j.contains("p95_kld_threshold"))     { opts.p95_kld_threshold = j["p95_kld_threshold"].get<double>(); }
+        if (j.contains("p95_kld_penalty"))       { opts.p95_kld_penalty = j["p95_kld_penalty"].get<double>(); }
+        if (j.contains("top1_drop_threshold"))   { opts.top1_drop_threshold = j["top1_drop_threshold"].get<double>(); }
+        if (j.contains("top1_drop_penalty"))     { opts.top1_drop_penalty = j["top1_drop_penalty"].get<double>(); }
+        if (j.contains("corpus_weights"))        { opts.corpus_weights = j["corpus_weights"].get<std::map<std::string, double>>(); }
+        if (j.contains("role_min_quant"))        { opts.role_min_quant = j["role_min_quant"].get<std::map<std::string, std::string>>(); }
+        if (j.contains("mainline_compat"))       { opts.mainline_compat = j["mainline_compat"].get<bool>(); }
+        if (j.contains("allow_old"))             { opts.allow_old = j["allow_old"].get<bool>(); }
+        if (j.contains("allow_per_dev_op_offload")) { opts.allow_per_dev_op_offload = j["allow_per_dev_op_offload"].get<bool>(); }
+        if (j.contains("allow_load_mode"))       { opts.allow_load_mode = j["allow_load_mode"].get<bool>(); }
+        if (j.contains("allowed_gpus"))          { opts.allowed_gpus = j["allowed_gpus"].get<std::vector<std::string>>(); }
+        if (j.contains("gpu_only"))              { opts.gpu_only = j["gpu_only"].get<bool>(); }
+        if (j.contains("reserve_ram_gib"))       { opts.reserve_ram_gib = j["reserve_ram_gib"].get<double>(); }
+        if (j.contains("reserve_vram_gib"))      { opts.reserve_vram_gib = j["reserve_vram_gib"].get<double>(); }
+        if (j.contains("per_gpu_reserve_gib"))   { opts.per_gpu_reserve_gib = j["per_gpu_reserve_gib"].get<std::map<std::string, double>>(); }
+        if (j.contains("time_limit_s"))          { opts.time_limit_s = j["time_limit_s"].get<double>(); }
+        if (j.contains("mip_rel_gap"))           { opts.mip_rel_gap = j["mip_rel_gap"].get<double>(); }
+        if (j.contains("min_gen_tps"))           { opts.min_gen_tps = j["min_gen_tps"].get<double>(); }
+        if (j.contains("output_gguf_hint"))      { opts.output_gguf_hint = j["output_gguf_hint"].get<std::string>(); }
+        return true;
+    } catch (const std::exception & e) {
+        err = std::string("failed to parse solve config ") + path + ": " + e.what();
+        return false;
+    }
 }
 
 std::vector<quant_advisor_solve_result> quant_advisor_solve_pareto(const quant_advisor_inventory & inv,
@@ -1355,6 +1763,26 @@ std::vector<quant_advisor_solve_result> quant_advisor_solve_pareto(const quant_a
                                                                    int n_points) {
     std::vector<quant_advisor_solve_result> out;
     const int n = std::max(2, n_points);
+
+    if (opts.mode == QUANT_ADVISOR_MODE_ELASTIC) {
+        const double log_lo = std::log(0.03);
+        const double log_hi = std::log(2.50);
+        const double pp_ratio = opts.e_gen > 1e-6 ? std::clamp(opts.e_pp / opts.e_gen, 0.0, 1.0) : 0.25;
+        std::set<std::string> seen;
+        for (int i = 0; i < n; ++i) {
+            const double frac = (n == 1) ? 0.0 : (double) i / (double) (n - 1);
+            quant_advisor_solve_options oi = opts;
+            oi.e_gen = std::exp(log_lo + frac * (log_hi - log_lo));
+            oi.e_pp  = oi.e_gen * pp_ratio;
+            oi.target_gen_tps = 0.0;
+            oi.target_pp_tps  = 0.0;
+            auto ri = quant_advisor_solve(inv, sens, hw, oi);
+            if (ri.ok && seen.insert(ri.recipe.hash() + "|" + std::to_string((int) ri.recipe.predicted_gen_tps)).second) {
+                out.push_back(std::move(ri));
+            }
+        }
+        return out;
+    }
 
     quant_advisor_solve_options o_qual = opts;
     o_qual.mode          = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
