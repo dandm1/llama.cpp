@@ -1444,6 +1444,9 @@ bool quant_advisor_eval_session::init_from_loaded(std::unique_ptr<quant_advisor_
     has_imatrix = has_imat;
     ref_corpora = std::move(captured_refs);
     stream_model = std::move(loaded_stream);
+    if (!source_path.empty()) {
+        stream_model->src_ref = &source;
+    }
     model        = stream_model->model;
     active_guard.replace_owned_buffer = [sm = stream_model.get()](ggml_backend_buffer_t old_buf, ggml_backend_buffer_t new_buf) {
         return sm->replace_standalone_buffer(old_buf, new_buf);
@@ -3936,6 +3939,14 @@ bool quant_advisor_calibrate(const quant_advisor_calibrate_options & opts,
 
     scoped_quiet_llama_log quiet_log;
 
+#ifndef _WIN32
+    setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+    if (bopts.pack_chunks != 1) {
+        setenv("LLAMA_NO_PIPELINE_PARALLEL", "1", 0);
+    }
+#endif
+    ggml_backend_load_all();
+
     quant_advisor_source_index src;
     if (!src.open(bopts.source_path, err, bopts.source_opts)) {
         return false;
@@ -4012,7 +4023,6 @@ bool quant_advisor_calibrate(const quant_advisor_calibrate_options & opts,
             return false;
         }
     }
-    src.close(); // release initial bridge before eval_session opens its own
 
     const int eff_cpus = detect_effective_cpus();
     const int nt = bopts.n_threads > 0 ? bopts.n_threads : ((bopts.n_gpu_layers != 0) ? std::min(eff_cpus, 8) : std::max(1, eff_cpus - 1));
@@ -4300,6 +4310,10 @@ bool quant_advisor_calibrate(const quant_advisor_calibrate_options & opts,
         out.anchors.push_back(std::move(a));
         anchor = &out.anchors.back();
     }
+
+    // Release initial source bridge now that all stream passes using `src` are done,
+    // before eval_session opens its own source index (and re-binds stream_model->src_ref).
+    src.close();
 
     quant_advisor_eval_session sess;
     if (!sess.init_from_loaded(std::move(stream), bopts.source_path, bopts.source_opts,
