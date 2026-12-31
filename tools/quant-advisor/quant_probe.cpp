@@ -86,6 +86,12 @@ struct scoped_quiet_llama_log {
         if (level == GGML_LOG_LEVEL_DEBUG) {
             return;
         }
+        if (level == GGML_LOG_LEVEL_WARN) {
+            if (std::strstr(text, "llama_kv_cache_dsa_iswa: using full-size SWA cache") != nullptr ||
+                std::strstr(text, "resolve_fused_ops:") != nullptr) {
+                return;
+            }
+        }
         if (level == GGML_LOG_LEVEL_INFO || level == GGML_LOG_LEVEL_CONT) {
             if (std::strstr(text, "llama_kv_cache") != nullptr ||
                 std::strstr(text, "sched_reserve:") != nullptr ||
@@ -670,21 +676,17 @@ bool quant_advisor_run_adaptive_ladder(
     const double eff_total = std::max(total_model_bytes, 1.0);
     const double eff_abpw  = std::max(anchor_bpw, 1.0);
 
-    // Step 0: probe top smooth rung (e.g. Q6_K)
+    // Step 0: probe top smooth rung (e.g. Q6_K).
+    // Never early-stop on the anchor -> Q6_K step alone: on deep MoE/DSA/looped models,
+    // any perturbation off the bit-exact anchor trajectory can flip discrete router/top-k
+    // choices and add a constant butterfly floor at Q6_K even with zero perplexity loss.
+    // Consecutive-rung slope checks starting at skel_idxs[1] (Q6_K -> Q3_K) cancel that
+    // floor and measure genuine quantization degradation.
     if (!probe_one(smooth[skel_idxs[0]])) {
         return false;
     }
     size_t reached_idx = skel_idxs[0];
     bool stopped = false;
-    {
-        const double b0 = quant_advisor_type_bpw(smooth[reached_idx]);
-        const double dbf = (group_ref_bytes * std::max(0.0, eff_abpw - b0) / eff_abpw) / eff_total;
-        const double y0  = std::max(0.0, measured_map[smooth[reached_idx]].overall.mean_kld);
-        if (dbf > 0.0 && y0 >= cfg.min_dkld && (y0 / dbf) > cfg.max_slope) {
-            stopped = true;
-            out.stop_type = smooth[reached_idx];
-        }
-    }
 
     // Walk remaining skeleton rungs: bisect [prev, curr] FIRST, then check local consecutive-rung slopes
     for (size_t si = 1; si < skel_idxs.size() && !stopped; ++si) {

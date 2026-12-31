@@ -1375,6 +1375,45 @@ void test_adaptive_bisection_floor_and_q2k() {
         CHECK(res.deltas[GGML_TYPE_IQ2_XS].overall.mean_kld > res.deltas[GGML_TYPE_IQ2_S].overall.mean_kld);
     }
 
+    // Case 2b: Constant MoE/DSA router butterfly floor at q6_K (+0.034) with gentle real q6_K -> q3_K slope
+    // Must NOT trip slope stop @ q6_K; must walk q3_K -> iq2_s and capture true quantization curvature!
+    {
+        std::map<ggml_type, double> butterfly = {
+            { GGML_TYPE_Q6_K,    0.0340 },
+            { GGML_TYPE_Q5_K,    0.0343 },
+            { GGML_TYPE_Q4_K,    0.0350 },
+            { GGML_TYPE_IQ4_NL,  0.0351 },
+            { GGML_TYPE_IQ4_XS,  0.0356 },
+            { GGML_TYPE_Q3_K,    0.0390 },
+            { GGML_TYPE_IQ3_XXS, 0.0440 },
+            { GGML_TYPE_Q2_K,    0.0820 },
+            { GGML_TYPE_IQ2_S,   0.0680 },
+            { GGML_TYPE_IQ2_XS,  0.0810 },
+            { GGML_TYPE_IQ1_M,   0.1350 },
+        };
+        quant_advisor_adaptive_config cfg;
+        cfg.enabled      = true;
+        cfg.bisect_tol   = 0.0020;
+        cfg.max_slope    = 0.50;
+        cfg.min_dkld     = 0.0005;
+        cfg.rd_alpha     = 1.75;
+        cfg.floor_anchor = true;
+
+        quant_advisor_adaptive_result res;
+        std::string err;
+        auto probe = [&](ggml_type q, quant_advisor_metrics & out_d, std::string &) {
+            const double k = butterfly.at(q);
+            out_d = make_m(k, k * 1.1, k * 0.9);
+            return true;
+        };
+        CHECK(quant_advisor_run_adaptive_ladder(ladder11, 10.0, 100.0, 8.50, cfg, probe, res, err));
+        CHECK(res.stop_type != GGML_TYPE_Q6_K);
+        CHECK(res.measured.count(GGML_TYPE_Q3_K) == 1);
+        CHECK(res.measured.count(GGML_TYPE_IQ2_S) == 1);
+        CHECK(res.deltas.size() == ladder11.size());
+        CHECK(std::abs(res.deltas[GGML_TYPE_Q3_K].overall.mean_kld - 0.0390) < 1e-9);
+    }
+
     // Case 3: Schema JSON round-trip of `interpolated` flag
     {
         quant_advisor_sensitivity s;
