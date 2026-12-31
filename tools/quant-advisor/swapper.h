@@ -73,6 +73,14 @@ struct quant_advisor_source_index {
     // Cache full raw native bytes (MXFP8/BF16/F16/F32) of a band's tensors in host RAM
     // so multi-quant sweeps read NVMe once per band instead of once per quant type.
     bool cache_native_tensors(const std::vector<std::string> & names, size_t max_bytes, std::string & err) const;
+    // Thread-safe helper for async background prefetch of the next band into an external map
+    // (never mutates `native_cache`; bridge I/O is synchronized via bridge->mu).
+    bool read_native_tensors_into(const std::vector<std::string> & names,
+                                  size_t max_bytes,
+                                  std::map<std::string, native_cache_entry> & out_map,
+                                  size_t & out_bytes,
+                                  std::string & err) const;
+    void install_native_cache(std::map<std::string, native_cache_entry> && staged, size_t staged_bytes) const;
     void clear_native_cache() const;
     const native_cache_entry * find_native_cache(const std::string & name) const;
 

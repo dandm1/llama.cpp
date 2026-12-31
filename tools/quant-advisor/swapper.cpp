@@ -268,10 +268,13 @@ const quant_advisor_source_index::native_cache_entry * quant_advisor_source_inde
     return it != native_cache.end() ? &it->second : nullptr;
 }
 
-bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::string> & names,
-                                                      size_t max_bytes,
-                                                      std::string & err) const {
-    clear_native_cache();
+bool quant_advisor_source_index::read_native_tensors_into(const std::vector<std::string> & names,
+                                                          size_t max_bytes,
+                                                          std::map<std::string, native_cache_entry> & out_map,
+                                                          size_t & out_bytes,
+                                                          std::string & err) const {
+    out_map.clear();
+    out_bytes = 0;
     if (max_bytes == 0) {
         return true;
     }
@@ -292,7 +295,8 @@ bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::str
         const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((1024ull * 1024 * 1024) / std::max<size_t>(1, (size_t) st->ne[0] * 4u)));
         if (total_rows <= slice_rows) {
             if (!read_rows_native(name, 0, total_rows, e.fmt, e.data, e.scales, err)) {
-                clear_native_cache();
+                out_map.clear();
+                out_bytes = 0;
                 return false;
             }
             if (idx + 1 < names.size()) {
@@ -305,7 +309,8 @@ bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::str
                 const int64_t nr = std::min(slice_rows, total_rows - r0);
                 int pfmt = 0;
                 if (!read_rows_native(name, r0, nr, pfmt, part_d, part_s, err)) {
-                    clear_native_cache();
+                    out_map.clear();
+                    out_bytes = 0;
                     return false;
                 }
                 if (r0 == 0) {
@@ -326,13 +331,31 @@ bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::str
             }
         }
         const size_t entry_bytes = e.data.size() + e.scales.size();
-        if (native_cache_bytes + entry_bytes > max_bytes) {
+        if (out_bytes + entry_bytes > max_bytes) {
             // Budget reached; stop caching remaining tensors without failing
             break;
         }
-        native_cache_bytes += entry_bytes;
-        native_cache[name] = std::move(e);
+        out_bytes += entry_bytes;
+        out_map[name] = std::move(e);
     }
+    return true;
+}
+
+void quant_advisor_source_index::install_native_cache(std::map<std::string, native_cache_entry> && staged, size_t staged_bytes) const {
+    native_cache       = std::move(staged);
+    native_cache_bytes = staged_bytes;
+}
+
+bool quant_advisor_source_index::cache_native_tensors(const std::vector<std::string> & names,
+                                                      size_t max_bytes,
+                                                      std::string & err) const {
+    clear_native_cache();
+    std::map<std::string, native_cache_entry> staged;
+    size_t staged_bytes = 0;
+    if (!read_native_tensors_into(names, max_bytes, staged, staged_bytes, err)) {
+        return false;
+    }
+    install_native_cache(std::move(staged), staged_bytes);
     return true;
 }
 

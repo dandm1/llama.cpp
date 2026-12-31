@@ -91,6 +91,23 @@ struct quant_advisor_eval_session {
               bool load_mtp = false,
               llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER);
 
+    // Adopt an already-loaded zero-disk stream_model + blended imatrix + captured ref_corpora
+    // (used by single-load `calibrate` to avoid reloading 740 GiB between baseline and profile).
+    bool init_from_loaded(std::unique_ptr<quant_advisor_stream_model> loaded_stream,
+                          const std::string & source_path,
+                          const quant_advisor_source_options & source_opts,
+                          quant_advisor_blended_imatrix && blended_imat,
+                          bool has_imat,
+                          std::vector<quant_advisor_ref_corpus> && captured_refs,
+                          int32_t n_ctx,
+                          int32_t n_batch,
+                          int     n_threads_in,
+                          int     n_quant_threads_in,
+                          int     pack_chunks,
+                          bool    op_offload,
+                          llama_split_mode split_mode,
+                          std::string & err);
+
     // Evaluate the currently loaded model (no swaps) against the reference logits
     bool evaluate_current(quant_advisor_metrics & out, std::string & err);
 
@@ -163,6 +180,7 @@ struct quant_advisor_profile_options {
     double rd_alpha             = 1.75;   // rate-distortion exponent (2^(-rd_alpha * bpw))
     bool   floor_anchor         = true;   // probe lowest ladder rung after early-stop so skipped rungs stay bracketed
     bool   joint_ffn_probe      = true;   // joint gate+up+down probing + 2-point gu_share split
+    bool   pool_byte_cap        = true;   // pool <min_full_probe_share groups into role buckets (embd_out/attn/shared_ffn)
 };
 
 // Pure adaptive-ladder & joint-FFN attribution helpers (directly unit-testable)
@@ -219,6 +237,12 @@ std::vector<std::vector<size_t>> quant_advisor_partition_windows(
     ggml_type bg_type,
     size_t budget_bytes);
 
+// Pooled byte-cap role bucketing & proportional byte-share attribution (unit-testable)
+std::string quant_advisor_byte_cap_pool_name(const quant_advisor_group_desc & g);
+std::vector<quant_advisor_metrics> quant_advisor_distribute_pooled_delta(
+    const quant_advisor_metrics & pooled_delta,
+    const std::vector<size_t> & group_bytes);
+
 bool quant_advisor_profile(const quant_advisor_profile_options & opts,
                            quant_advisor_sensitivity & out,
                            std::string & err);
@@ -257,6 +281,21 @@ struct quant_advisor_baseline_options {
 };
 
 bool quant_advisor_run_baseline(const quant_advisor_baseline_options & opts, std::string & err);
+
+// Unified single-load calibration: loads the model ONCE into VRAM (including MTP),
+// collects all domain + long_ctx imatrices, blends them in memory, captures ref_probe.bin
+// using the exact same eval context/pack (0.000000 base KLD floor), and immediately runs
+// Sim D sensitivity probing + KV sweep + MTP sweep with zero model reload.
+struct quant_advisor_calibrate_options {
+    quant_advisor_baseline_options baseline;
+    quant_advisor_profile_options  profile;
+    double                         long_imatrix_weight = 1.0; // weight of long_ctx.imatrix in balanced blend
+    std::string                    blended_imatrix_name = "imatrix_balanced.gguf";
+};
+
+bool quant_advisor_calibrate(const quant_advisor_calibrate_options & opts,
+                             quant_advisor_sensitivity & out,
+                             std::string & err);
 
 // Read-only whole-model GGUF evaluation against saved reference logits or a reference GGUF
 struct quant_advisor_eval_gguf_options {

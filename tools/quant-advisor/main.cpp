@@ -34,6 +34,7 @@ void print_help() {
         "Modular 4-stage hardware-aware dynamic quantization + placement advisor:\n"
         "  inspect        Export quant-invariant inventory.json from any GGUF header\n"
         "  baseline       Zero-disk high-precision (auto/BF16/F16/F32/Q8_0) imatrix + ref_logits capture\n"
+        "  calibrate      Single-load end-to-end calibration: baseline + blend + Sim D profile + KV + MTP\n"
         "  blend-imatrix  Algebraically blend per-corpus .imatrix GGUFs with custom weights (<1s)\n"
         "  bench          Benchmark target machine GPUs+CPU across the quant ladder (no weights needed)\n"
         "  profile        Measure Tier-0 MSE + multi-corpus KLD/p95/Top-1/PPL sensitivities via hot-swap\n"
@@ -133,6 +134,84 @@ int cmd_baseline(int argc, char ** argv) {
         return 1;
     }
     std::printf("Zero-disk baseline complete in %s\n", opts.out_dir.c_str());
+    return 0;
+}
+
+int cmd_calibrate(int argc, char ** argv) {
+    quant_advisor_calibrate_options opts;
+    opts.baseline.pack_chunks = 0; // auto
+    opts.profile.pack_chunks  = 0; // auto
+    opts.profile.skip_mse     = true;
+    int imat_chunks = 16, probe_chunks = 2;
+    std::string imat_spec, probe_spec;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            std::printf(
+                "usage: llama-quant-advisor calibrate --source <safetensors_dir|model.gguf> --out-dir <dir>\n"
+                "         [--baseline-type auto|bf16|f16|f32|q8_0] [--band 8]\n"
+                "         [--imatrix-corpora poetry=p.txt,...] [--imatrix-ctx 512] [--imatrix-chunks 16]\n"
+                "         [--long-imatrix long.txt] [--long-ctx 4096] [--long-chunks 12] [--long-weight 1.0]\n"
+                "         [--probe-corpora poetry=p.txt,...] [--probe-ctx 512] [--probe-chunks 2]\n"
+                "         [--ladder ...] [--pack-chunks auto] [--parse-special] [--ngl 999] [--force]\n"
+                "         [--min-full-probe-share 0.005] [--no-pool-byte-cap] [--no-kv-probe] [--no-mtp-probe]\n"
+                "         [-o sensitivity_base.json]\n");
+            return 0;
+        } else if (a == "--source" && i + 1 < argc)              { opts.baseline.source_path = argv[++i]; }
+        else if (a == "--out-dir" && i + 1 < argc)               { opts.baseline.out_dir = argv[++i]; }
+        else if ((a == "-o" || a == "--out") && i + 1 < argc)    { opts.profile.sensitivity_path = argv[++i]; }
+        else if (a == "--baseline-type" && i + 1 < argc)         { opts.baseline.baseline_type = argv[++i]; }
+        else if (a == "--band" && i + 1 < argc)                  { opts.baseline.layer_band_size = std::stoi(argv[++i]); }
+        else if (a == "--imatrix-corpora" && i + 1 < argc)       { imat_spec = argv[++i]; }
+        else if (a == "--imatrix-ctx" && i + 1 < argc)           { opts.baseline.imatrix_ctx = std::stoi(argv[++i]); }
+        else if (a == "--imatrix-chunks" && i + 1 < argc)        { imat_chunks = std::stoi(argv[++i]); }
+        else if (a == "--long-imatrix" && i + 1 < argc)          { opts.baseline.long_imatrix_path = argv[++i]; }
+        else if (a == "--long-ctx" && i + 1 < argc)              { opts.baseline.long_ctx = std::stoi(argv[++i]); }
+        else if (a == "--long-chunks" && i + 1 < argc)           { opts.baseline.long_imatrix_chunks = std::stoi(argv[++i]); }
+        else if (a == "--long-weight" && i + 1 < argc)           { opts.long_imatrix_weight = std::stod(argv[++i]); }
+        else if (a == "--probe-corpora" && i + 1 < argc)         { probe_spec = argv[++i]; }
+        else if (a == "--probe-ctx" && i + 1 < argc)             { opts.baseline.probe_ctx = std::stoi(argv[++i]); opts.profile.n_ctx = opts.baseline.probe_ctx; opts.profile.n_batch = opts.baseline.probe_ctx; }
+        else if (a == "--probe-chunks" && i + 1 < argc)          { probe_chunks = std::stoi(argv[++i]); }
+        else if (a == "--ladder" && i + 1 < argc)                { opts.profile.ladder = quant_advisor_parse_ladder(argv[++i]); }
+        else if (a == "--anchor" && i + 1 < argc)                { opts.profile.anchor_name = argv[++i]; }
+        else if (a == "--pack-chunks" && i + 1 < argc)           { const std::string v = argv[++i]; const int p = (v == "auto" || v == "AUTO") ? 0 : std::stoi(v); opts.baseline.pack_chunks = p; opts.profile.pack_chunks = p; }
+        else if (a == "--split-mode" && i + 1 < argc)            { const std::string v = argv[++i]; const auto sm = (v == "row") ? LLAMA_SPLIT_MODE_ROW : LLAMA_SPLIT_MODE_LAYER; opts.baseline.split_mode = sm; opts.profile.split_mode = sm; }
+        else if (a == "--ngl" && i + 1 < argc)                   { opts.baseline.n_gpu_layers = std::stoi(argv[++i]); opts.profile.n_gpu_layers = opts.baseline.n_gpu_layers; }
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc){ opts.baseline.n_threads = std::stoi(argv[++i]); opts.profile.n_threads = opts.baseline.n_threads; }
+        else if (a == "--quant-threads" && i + 1 < argc)         { opts.baseline.n_quant_threads = std::stoi(argv[++i]); opts.profile.n_quant_threads = opts.baseline.n_quant_threads; }
+        else if (a == "--ram-reserve-gib" && i + 1 < argc)       { opts.baseline.ram_reserve_gib = std::stod(argv[++i]); }
+        else if (a == "--vram-reserve-gib" && i + 1 < argc)      { opts.baseline.vram_reserve_gib = std::stod(argv[++i]); }
+        else if (a == "--no-op-offload")                         { opts.baseline.op_offload = false; opts.profile.op_offload = false; }
+        else if (a == "--parse-special")                         { opts.baseline.parse_special = true; opts.profile.parse_special = true; }
+        else if (a == "--force")                                 { opts.baseline.force_rerun = true; }
+        else if (a == "--python" && i + 1 < argc)                { opts.baseline.source_opts.python_bin = argv[++i]; opts.profile.source_opts.python_bin = opts.baseline.source_opts.python_bin; }
+        else if (a == "--no-merge-shared")                       { opts.baseline.source_opts.no_merge_shared = true; opts.profile.source_opts.no_merge_shared = true; }
+        else if (a == "--lora" && i + 1 < argc)                  { opts.baseline.source_opts.lora_path = argv[++i]; opts.profile.source_opts.lora_path = opts.baseline.source_opts.lora_path; }
+        else if (a == "--lora-scale" && i + 1 < argc)            { opts.baseline.source_opts.lora_scale = std::stof(argv[++i]); opts.profile.source_opts.lora_scale = opts.baseline.source_opts.lora_scale; }
+        else if (a == "--no-kv-probe")                           { opts.profile.probe_kv = false; }
+        else if (a == "--no-mtp-probe")                          { opts.profile.probe_mtp = false; }
+        else if (a == "--mtp-max-depth" && i + 1 < argc)         { opts.profile.mtp_max_depth = std::stoi(argv[++i]); }
+        else if (a == "--mtp-rollout-toks" && i + 1 < argc)      { opts.profile.mtp_rollout_toks = std::stoi(argv[++i]); }
+        else if (a == "--min-full-probe-share" && i + 1 < argc)  { opts.profile.min_full_probe_share = std::stod(argv[++i]); }
+        else if (a == "--no-pool-byte-cap")                      { opts.profile.pool_byte_cap = false; }
+        else if (a == "--no-adaptive-bisection")                 { opts.profile.adaptive_bisection = false; }
+        else if (a == "--bisect-tol" && i + 1 < argc)            { opts.profile.bisect_tol = std::stod(argv[++i]); }
+        else if (a == "--max-probe-slope" && i + 1 < argc)       { opts.profile.max_probe_slope = std::stod(argv[++i]); }
+        else if (a == "--no-floor-anchor")                       { opts.profile.floor_anchor = false; }
+        else if (a == "--no-joint-ffn")                          { opts.profile.joint_ffn_probe = false; }
+    }
+    if (!imat_spec.empty())  { opts.baseline.imatrix_corpora = quant_advisor_parse_corpora(imat_spec, imat_chunks); }
+    if (!probe_spec.empty()) { opts.baseline.probe_corpora   = quant_advisor_parse_corpora(probe_spec, probe_chunks); }
+
+    quant_advisor_sensitivity sens;
+    std::string err;
+    if (!quant_advisor_calibrate(opts, sens, err)) {
+        std::fprintf(stderr, "calibrate failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("Single-load calibration complete in %s (%zu anchors, %zu kv entries, %zu mtp entries)\n",
+        opts.baseline.out_dir.c_str(), sens.anchors.size(), sens.kv_entries.size(), sens.mtp_entries.size());
     return 0;
 }
 
@@ -309,6 +388,7 @@ int cmd_profile(int argc, char ** argv) {
         else if (a == "--max-probe-slope" && i + 1 < argc) { opts.max_probe_slope = std::stod(argv[++i]); }
         else if (a == "--no-floor-anchor")             { opts.floor_anchor = false; }
         else if (a == "--no-joint-ffn")                { opts.joint_ffn_probe = false; }
+        else if (a == "--no-pool-byte-cap")            { opts.pool_byte_cap = false; }
     }
     if (opts.work_model_path.empty()) {
         opts.work_model_path = opts.source_gguf_path;
@@ -700,6 +780,7 @@ int main(int argc, char ** argv) {
     if (cmd == "-h" || cmd == "--help") { print_help(); return 0; }
     if (cmd == "inspect")       { return cmd_inspect(argc, argv); }
     if (cmd == "baseline")      { return cmd_baseline(argc, argv); }
+    if (cmd == "calibrate")     { return cmd_calibrate(argc, argv); }
     if (cmd == "blend-imatrix") { return cmd_blend_imatrix(argc, argv); }
     if (cmd == "bench")         { return cmd_bench(argc, argv); }
     if (cmd == "profile")       { return cmd_profile(argc, argv); }

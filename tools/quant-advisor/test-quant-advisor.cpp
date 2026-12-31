@@ -1609,6 +1609,36 @@ void test_elastic_gpu_exclusion_mainline_and_solve_config() {
         rf.recipe.predicted_metrics.mean_kld, rf.recipe.predicted_gen_tps, active_gpus);
 }
 
+void test_pooled_byte_cap_bucketing_and_attribution() {
+    quant_advisor_group_desc g_out;  g_out.id  = "G_output";
+    quant_advisor_group_desc g_emb;  g_emb.id  = "G_token_embd";
+    quant_advisor_group_desc g_attn; g_attn.id = "L09_16_attn";
+    quant_advisor_group_desc g_ffn;  g_ffn.id  = "L09_16_ffn_down";
+    CHECK(quant_advisor_byte_cap_pool_name(g_out)  == "embd_out");
+    CHECK(quant_advisor_byte_cap_pool_name(g_emb)  == "embd_out");
+    CHECK(quant_advisor_byte_cap_pool_name(g_attn) == "attn");
+    CHECK(quant_advisor_byte_cap_pool_name(g_ffn)  == "shared_ffn");
+
+    quant_advisor_metrics pooled;
+    pooled.overall.mean_kld  = 0.010;
+    pooled.overall.p95_kld   = 0.040;
+    pooled.overall.top1_drop = 0.020;
+    pooled.by_corpus["code"].mean_kld   = 0.012;
+    pooled.by_corpus["poetry"].mean_kld = 0.008;
+
+    const std::vector<size_t> bytes = { 100, 300, 600 };
+    const auto shares = quant_advisor_distribute_pooled_delta(pooled, bytes);
+    CHECK(shares.size() == 3);
+    CHECK(std::abs(shares[0].overall.mean_kld - 0.001) < 1e-9);
+    CHECK(std::abs(shares[1].overall.mean_kld - 0.003) < 1e-9);
+    CHECK(std::abs(shares[2].overall.mean_kld - 0.006) < 1e-9);
+    const double sum_code = shares[0].by_corpus.at("code").mean_kld
+                          + shares[1].by_corpus.at("code").mean_kld
+                          + shares[2].by_corpus.at("code").mean_kld;
+    CHECK(std::abs(sum_code - 0.012) < 1e-9);
+    std::printf("[PASS] test_pooled_byte_cap_bucketing_and_attribution\n");
+}
+
 } // namespace
 
 int main() {
@@ -1629,6 +1659,7 @@ int main() {
     test_adaptive_bisection_floor_and_q2k();
     test_joint_ffn_two_point_split();
     test_elastic_gpu_exclusion_mainline_and_solve_config();
+    test_pooled_byte_cap_bucketing_and_attribution();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
