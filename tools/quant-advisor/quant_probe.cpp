@@ -644,7 +644,24 @@ bool quant_advisor_run_adaptive_ladder(
         return true;
     };
 
-    auto eval_clean_curve = [&](size_t idx_end) -> std::vector<double> {
+    auto clean_y_for = [&](ggml_type q, const std::string & corpus) -> double {
+        auto raw_v = [&](const quant_advisor_metrics & mm) -> double {
+            if (corpus.empty()) {
+                return mm.overall.mean_kld;
+            }
+            const auto cit = mm.by_corpus.find(corpus);
+            return cit != mm.by_corpus.end() ? cit->second.mean_kld : mm.overall.mean_kld;
+        };
+        double min_v = 0.0;
+        for (const auto & [_, mm] : measured_map) {
+            min_v = std::min(min_v, raw_v(mm));
+        }
+        const double sh = -min_v;
+        const auto it = measured_map.find(q);
+        return it != measured_map.end() ? std::max(0.0, raw_v(it->second) + sh) : 0.0;
+    };
+
+    auto eval_clean_curve_for = [&](size_t idx_end, const std::string & corpus) -> std::vector<double> {
         std::vector<size_t> m_idxs;
         for (size_t i = 0; i <= idx_end; ++i) {
             if (measured_map.find(smooth[i]) != measured_map.end()) {
@@ -654,7 +671,7 @@ bool quant_advisor_run_adaptive_ladder(
         std::vector<double> est(idx_end + 1, 0.0);
         for (size_t i = 0; i <= idx_end; ++i) {
             if (measured_map.find(smooth[i]) != measured_map.end()) {
-                est[i] = clean_y(smooth[i]);
+                est[i] = clean_y_for(smooth[i], corpus);
             } else {
                 size_t lo_i = m_idxs.front();
                 size_t hi_i = m_idxs.back();
@@ -667,7 +684,7 @@ bool quant_advisor_run_adaptive_ladder(
                     quant_advisor_type_bpw(smooth[lo_i]),
                     quant_advisor_type_bpw(smooth[hi_i]),
                     cfg.rd_alpha);
-                est[i] = clean_y(smooth[lo_i]) + w * (clean_y(smooth[hi_i]) - clean_y(smooth[lo_i]));
+                est[i] = clean_y_for(smooth[lo_i], corpus) + w * (clean_y_for(smooth[hi_i], corpus) - clean_y_for(smooth[lo_i], corpus));
             }
         }
         return est;
@@ -688,7 +705,14 @@ bool quant_advisor_run_adaptive_ladder(
     size_t reached_idx = skel_idxs[0];
     bool stopped = false;
 
-    // Walk remaining skeleton rungs: bisect [prev, curr] FIRST, then check local consecutive-rung slopes
+    std::vector<std::string> domain_keys;
+    for (const auto & [clab, _] : measured_map[smooth[skel_idxs[0]]].by_corpus) {
+        domain_keys.push_back(clab);
+    }
+
+    // Walk remaining skeleton rungs: bisect [prev, curr] FIRST, then check local consecutive-rung slopes.
+    // Multi-domain early-stop rule: require EVERY domain's slope to exceed max_slope (min across domains)
+    // so a single high-entropy/noisy domain (e.g. poetry) never starves resilient domains (e.g. code/reasoning).
     for (size_t si = 1; si < skel_idxs.size() && !stopped; ++si) {
         const size_t prev_idx = skel_idxs[si - 1];
         const size_t curr_idx = skel_idxs[si];
@@ -699,7 +723,15 @@ bool quant_advisor_run_adaptive_ladder(
             return false;
         }
         reached_idx = curr_idx;
-        const auto est = eval_clean_curve(curr_idx);
+        std::vector<std::vector<double>> domain_curves;
+        if (!domain_keys.empty()) {
+            domain_curves.reserve(domain_keys.size());
+            for (const auto & clab : domain_keys) {
+                domain_curves.push_back(eval_clean_curve_for(curr_idx, clab));
+            }
+        } else {
+            domain_curves.push_back(eval_clean_curve_for(curr_idx, ""));
+        }
         for (size_t j = prev_idx + 1; j <= curr_idx; ++j) {
             const double b_cur = quant_advisor_type_bpw(smooth[j]);
             // Use a minimum 0.30 bpw finite-difference baseline so near-identical bpw pairs
@@ -710,11 +742,19 @@ bool quant_advisor_run_adaptive_ladder(
             }
             const double b_prev = quant_advisor_type_bpw(smooth[p]);
             const double dbf    = (group_ref_bytes * std::max(0.0, b_prev - b_cur) / eff_abpw) / eff_total;
-            const double dk     = est[j] - est[p];
-            if (dbf > 0.0 && dk >= cfg.min_dkld && (dk / dbf) > cfg.max_slope) {
-                stopped = true;
-                out.stop_type = smooth[j];
-                break;
+            if (dbf > 0.0) {
+                double min_dk    = std::numeric_limits<double>::infinity();
+                double min_slope = std::numeric_limits<double>::infinity();
+                for (const auto & est : domain_curves) {
+                    const double dk = est[j] - est[p];
+                    min_dk    = std::min(min_dk, dk);
+                    min_slope = std::min(min_slope, dk / dbf);
+                }
+                if (min_dk >= cfg.min_dkld && min_slope > cfg.max_slope) {
+                    stopped = true;
+                    out.stop_type = smooth[j];
+                    break;
+                }
             }
         }
     }

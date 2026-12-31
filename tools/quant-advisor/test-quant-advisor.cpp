@@ -1414,6 +1414,46 @@ void test_adaptive_bisection_floor_and_q2k() {
         CHECK(std::abs(res.deltas[GGML_TYPE_Q3_K].overall.mean_kld - 0.0390) < 1e-9);
     }
 
+    // Case 2c: Divergent domains — poetry explodes at q3_K (making overall slope > max_slope),
+    // while code stays gentle until iq2_s. Min-domain rule must keep probing through iq2_s!
+    {
+        std::map<ggml_type, std::pair<double, double>> dom = { // { poetry, code }
+            { GGML_TYPE_Q6_K,    { 0.0300, 0.0020 } },
+            { GGML_TYPE_Q5_K,    { 0.0350, 0.0024 } },
+            { GGML_TYPE_Q4_K,    { 0.0450, 0.0030 } },
+            { GGML_TYPE_IQ4_NL,  { 0.0460, 0.0031 } },
+            { GGML_TYPE_IQ4_XS,  { 0.0500, 0.0035 } },
+            { GGML_TYPE_Q3_K,    { 0.1400, 0.0055 } }, // poetry slope >> 0.50 (overall >> 0.50), code slope ~0.21 < 0.50
+            { GGML_TYPE_IQ3_XXS, { 0.1750, 0.0075 } },
+            { GGML_TYPE_Q2_K,    { 0.2800, 0.0450 } },
+            { GGML_TYPE_IQ2_S,   { 0.2400, 0.0320 } }, // NOW code slope also > 0.50 -> clean stop here!
+            { GGML_TYPE_IQ2_XS,  { 0.2700, 0.0480 } },
+            { GGML_TYPE_IQ1_M,   { 0.3800, 0.0950 } },
+        };
+        quant_advisor_adaptive_config cfg;
+        cfg.enabled      = true;
+        cfg.bisect_tol   = 0.0020;
+        cfg.max_slope    = 0.50;
+        cfg.min_dkld     = 0.0005;
+        cfg.rd_alpha     = 1.75;
+        cfg.floor_anchor = true;
+
+        quant_advisor_adaptive_result res;
+        std::string err;
+        auto probe = [&](ggml_type q, quant_advisor_metrics & out_d, std::string &) {
+            const auto [po, co] = dom.at(q);
+            out_d = make_m(0.5 * (po + co), po, co);
+            return true;
+        };
+        CHECK(quant_advisor_run_adaptive_ladder(ladder11, 10.0, 100.0, 8.50, cfg, probe, res, err));
+        // Must NOT have stopped at q3_K despite poetry & overall blowing past max_slope
+        CHECK(res.measured.count(GGML_TYPE_IQ2_S) == 1);
+        CHECK(res.stop_type == GGML_TYPE_IQ2_S);
+        // Must still probe floor anchor iq1_m and direct q2_K
+        CHECK(res.measured.count(GGML_TYPE_IQ1_M) == 1);
+        CHECK(res.measured.count(GGML_TYPE_Q2_K) == 1);
+    }
+
     // Case 3: Schema JSON round-trip of `interpolated` flag
     {
         quant_advisor_sensitivity s;
