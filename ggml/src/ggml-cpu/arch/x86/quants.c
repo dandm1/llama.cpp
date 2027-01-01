@@ -315,6 +315,15 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         __m256 v3 = _mm256_loadu_ps( x + 24 );
         x += 32;
 
+        // Propagate NaN instead of letting vmaxps drop it when finite lanes follow.
+        const __m256 nan01 = _mm256_or_ps(_mm256_cmp_ps(v0, v0, _CMP_UNORD_Q), _mm256_cmp_ps(v1, v1, _CMP_UNORD_Q));
+        const __m256 nan23 = _mm256_or_ps(_mm256_cmp_ps(v2, v2, _CMP_UNORD_Q), _mm256_cmp_ps(v3, v3, _CMP_UNORD_Q));
+        if (__builtin_expect(_mm256_movemask_ps(_mm256_or_ps(nan01, nan23)) != 0, 0)) {
+            y[i].d = GGML_CPU_FP32_TO_FP16(NAN);
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
+
         // Compute max(abs(e)) for the block
         const __m256 signBit = _mm256_set1_ps( -0.0f );
         __m256 maxAbs = _mm256_andnot_ps( signBit, v0 );

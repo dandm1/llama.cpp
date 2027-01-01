@@ -293,28 +293,32 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 
     float amax = fabsf(vals[0]);
-    float sum  = vals[0];
 #pragma unroll
     for (int l = 1; l < int(sizeof(int)); ++l) {
         amax = fmaxf(amax, fabsf(vals[l]));
-        sum += vals[l];
     }
 #pragma unroll
     for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
-        sum +=             ggml_cuda_shfl_xor(sum,  mask, 32);
     }
 
     const float d = amax / 127;
     int q32 = 0;
     int8_t * q8 = (int8_t *) &q32;
+    int sumi = 0;
 
     if (d != 0.0f) {
 #pragma unroll
         for (int l = 0; l < int(sizeof(int)); ++l) {
             q8[l] = roundf(vals[l] / d);
+            sumi += q8[l];
         }
     }
+#pragma unroll
+    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
+        sumi += ggml_cuda_shfl_xor(sumi, mask, 32);
+    }
+    const float sum = d * sumi;
 
     yq32[threadIdx.x] = q32;
     if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
