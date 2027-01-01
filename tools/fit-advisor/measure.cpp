@@ -16,6 +16,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
 
@@ -97,16 +99,27 @@ void fill_random(ggml_tensor * t, std::mt19937 & rng) {
             imatrix.assign(n_per_row, 1.0f);
             im = imatrix.data();
         }
-        ggml_quantize_chunk(t->type, data.data(), blk.data(), 0, nrows_blk, n_per_row, im);
+        {
+            static std::mutex quant_mtx;
+            std::lock_guard<std::mutex> lk(quant_mtx);
+            ggml_quantize_chunk(t->type, data.data(), blk.data(), 0, nrows_blk, n_per_row, im);
+        }
     } else {
         GGML_ABORT("unsupported tensor type for fill_random: %s", ggml_type_name(t->type));
     }
 
-    std::vector<uint8_t> buf(ggml_nbytes(t));
-    for (size_t off = 0; off < buf.size(); off += blk_bytes) {
-        std::memcpy(buf.data() + off, blk.data(), std::min(blk_bytes, buf.size() - off));
+    // Stream in <=16 MiB tiles so multi-GiB MoE stacks never require a second multi-GiB host buffer
+    const size_t total_bytes = ggml_nbytes(t);
+    const size_t tile_target = std::max<size_t>(blk_bytes, 16ull * 1024 * 1024);
+    const size_t tile_bytes  = std::min<size_t>(total_bytes, (tile_target / blk_bytes) * blk_bytes);
+    std::vector<uint8_t> tile(tile_bytes);
+    for (size_t off = 0; off < tile.size(); off += blk_bytes) {
+        std::memcpy(tile.data() + off, blk.data(), std::min(blk_bytes, tile.size() - off));
     }
-    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+    for (size_t off = 0; off < total_bytes; off += tile.size()) {
+        const size_t chunk = std::min(tile.size(), total_bytes - off);
+        ggml_backend_tensor_set(t, tile.data(), off, chunk);
+    }
 }
 
 void fill_zero(ggml_tensor * t) {
@@ -206,28 +219,148 @@ bench_result bench_graph(ggml_backend_t backend, const std::function<ggml_tensor
     return res;
 }
 
-// weight matmul: src0 [k, m] of the weight type times src1 [k, n] f32
-bench_result bench_matmul(ggml_backend_t backend, ggml_type type, int64_t k, int64_t m, int64_t n) {
-    return bench_graph(backend, [&](ggml_context * ctx) {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
-        ggml_set_name(w, "w");
+// Allocate and fill a matmul weight tensor w [k, m] ONCE, then time every batch size in `batches`
+// without re-allocating or re-uploading w across batch points.
+std::map<int, bench_result> bench_matmul_batches(ggml_backend_t backend, ggml_type type, int64_t k, int64_t m, const std::vector<int> & batches) {
+    std::map<int, bench_result> results;
+    if (batches.empty()) {
+        return results;
+    }
+
+    ggml_init_params wip = { ggml_tensor_overhead() * 16, nullptr, true };
+    ggml_context * wctx = ggml_init(wip);
+    ggml_tensor * w = ggml_new_tensor_2d(wctx, type, k, m);
+    ggml_set_name(w, "w");
+    ggml_tensor * s = ggml_needs_scale(type) ? ggml_new_tensor_1d(wctx, GGML_TYPE_F32, 1) : nullptr;
+    if (s) {
+        ggml_set_name(s, "s");
+    }
+
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+    if (wbuf == nullptr) {
+        for (const int n : batches) {
+            bench_result r;
+            r.reason = "failed to allocate weight tensor";
+            results[n] = r;
+        }
+        ggml_free(wctx);
+        return results;
+    }
+
+    std::mt19937 rng(42);
+    fill_random(w, rng);
+    if (s) {
+        fill_random(s, rng);
+    }
+
+    for (const int n : batches) {
+        if (results.count(n)) {
+            continue;
+        }
+        bench_result res;
+        ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(256, false), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
-        if (ggml_needs_scale(type)) {
-            // FP8 and NVFP4 weights carry a scale, and the op that applies it is the one the model's graph issues
-            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-            ggml_set_name(s, "s");
-            return ggml_mul_mat_ext(ctx, w, x, s, nullptr);
+        ggml_tensor * out = s ? ggml_mul_mat_ext(ctx, w, x, s, nullptr) : ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+        ggml_build_forward_expand(gf, out);
+
+        bool supported = true;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (!ggml_backend_supports_op(backend, node)) {
+                res.reason = std::string("op not supported: ") + ggml_op_desc(node);
+                supported = false;
+                break;
+            }
         }
-        return ggml_mul_mat(ctx, w, x);
-    }, {});
+        if (!supported) {
+            ggml_free(ctx);
+            results[n] = res;
+            continue;
+        }
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (buf == nullptr) {
+            res.reason = "failed to allocate activations";
+            ggml_free(ctx);
+            results[n] = res;
+            continue;
+        }
+        fill_random(x, rng);
+
+        bool ok = true;
+        for (int i = 0; i < 2; i++) {
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                res.reason = "graph compute failed";
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ggml_backend_synchronize(backend);
+            int64_t total_us = 0;
+            int n_runs = 0;
+            while (n_runs < 3 || total_us < 150000) {
+                const int64_t t0 = ggml_time_us();
+                ggml_backend_graph_compute(backend, gf);
+                ggml_backend_synchronize(backend);
+                total_us += ggml_time_us() - t0;
+                n_runs++;
+                if (n_runs >= 1000) {
+                    break;
+                }
+            }
+            res.supported  = true;
+            res.us_per_run = (double) total_us / n_runs;
+            res.n_runs     = n_runs;
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        results[n] = res;
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    return results;
 }
 
-// expert matmul as the MoE layers issue it: weights [k, m, n_expert], activations [k, 1, n_tokens], ids [n_used, n_tokens]
-// with distinct random experts per token, so the routing, gather and sort work is part of the measurement. the routing
-// is drawn again before every run: the model routes every token of every layer differently, so a fixed choice would
-// serve the touched experts from cache and overstate the rate several times over on a CPU
-bench_result bench_mul_mat_id(ggml_backend_t backend, ggml_type type, int64_t k, int64_t m, int n_expert, int n_used, int n_tokens) {
+// Allocate and fill the MoE expert weight stack w [k, m, n_expert] ONCE, then time all requested
+// batch sizes with fresh per-run random expert routing (eliminating 8x multi-GiB uploads/fills).
+std::map<int, bench_result> bench_mul_mat_id_batches(ggml_backend_t backend, ggml_type type, int64_t k, int64_t m,
+                                                     int n_expert, int n_used, const std::vector<int> & batches) {
+    std::map<int, bench_result> results;
+    if (batches.empty()) {
+        return results;
+    }
+
+    ggml_init_params wip = { ggml_tensor_overhead() * 16, nullptr, true };
+    ggml_context * wctx = ggml_init(wip);
+    ggml_tensor * w = ggml_new_tensor_3d(wctx, type, k, m, n_expert);
+    ggml_set_name(w, "w");
+    ggml_tensor * s = ggml_needs_scale(type) ? ggml_new_tensor_1d(wctx, GGML_TYPE_F32, 1) : nullptr;
+    if (s) {
+        ggml_set_name(s, "s");
+    }
+
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+    if (wbuf == nullptr) {
+        for (const int b : batches) {
+            bench_result r;
+            r.reason = "failed to allocate expert stack";
+            results[b] = r;
+        }
+        ggml_free(wctx);
+        return results;
+    }
+
+    std::mt19937 rng(42);
+    fill_random(w, rng);
+    if (s) {
+        fill_random(s, rng);
+    }
+
     std::mt19937 rng_ids(7);
     auto draw_ids = [&](ggml_tensor * t) {
         std::vector<int32_t> ids((size_t) ggml_nelements(t));
@@ -236,7 +369,7 @@ bench_result bench_mul_mat_id(ggml_backend_t backend, ggml_type type, int64_t k,
             for (int e = 0; e < n_expert; e++) {
                 perm[e] = e;
             }
-            for (int j = 0; j < n_used; j++) { // partial Fisher-Yates: n_used distinct experts
+            for (int j = 0; j < n_used; j++) {
                 const int r = j + (int) (rng_ids() % (uint32_t) (n_expert - j));
                 std::swap(perm[j], perm[r]);
                 ids[(size_t) tok * n_used + j] = perm[j];
@@ -244,28 +377,84 @@ bench_result bench_mul_mat_id(ggml_backend_t backend, ggml_type type, int64_t k,
         }
         ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
     };
-    return bench_graph(backend, [&](ggml_context * ctx) {
-        ggml_tensor * w = ggml_new_tensor_3d(ctx, type, k, m, n_expert);
-        ggml_set_name(w, "w");
+
+    for (const int n_tokens : batches) {
+        if (results.count(n_tokens)) {
+            continue;
+        }
+        bench_result res;
+        ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(256, false), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n_tokens);
         ggml_set_name(x, "x");
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
         ggml_set_name(ids, "ids");
-        if (ggml_needs_scale(type)) {
-            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-            ggml_set_name(s, "s");
-            return ggml_mul_mat_id_ext(ctx, w, x, ids, s, nullptr);
+        ggml_tensor * out = s ? ggml_mul_mat_id_ext(ctx, w, x, ids, s, nullptr) : ggml_mul_mat_id(ctx, w, x, ids);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+        ggml_build_forward_expand(gf, out);
+
+        bool supported = true;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (!ggml_backend_supports_op(backend, node)) {
+                res.reason = std::string("op not supported: ") + ggml_op_desc(node);
+                supported = false;
+                break;
+            }
         }
-        return ggml_mul_mat_id(ctx, w, x, ids);
-    }, {}, 150.0, 3, [&](ggml_tensor * t, std::mt19937 &) {
-        if (t->type != GGML_TYPE_I32) {
-            return false;
+        if (!supported) {
+            ggml_free(ctx);
+            results[n_tokens] = res;
+            continue;
         }
-        draw_ids(t);
-        return true;
-    }, [&](ggml_context * ctx) {
-        draw_ids(ggml_get_tensor(ctx, "ids"));
-    });
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (buf == nullptr) {
+            res.reason = "failed to allocate activations";
+            ggml_free(ctx);
+            results[n_tokens] = res;
+            continue;
+        }
+        fill_random(x, rng);
+        draw_ids(ids);
+
+        bool ok = true;
+        for (int i = 0; i < 2; i++) {
+            draw_ids(ids);
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                res.reason = "graph compute failed";
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ggml_backend_synchronize(backend);
+            int64_t total_us = 0;
+            int n_runs = 0;
+            while (n_runs < 3 || total_us < 150000) {
+                draw_ids(ids);
+                ggml_backend_synchronize(backend);
+                const int64_t t0 = ggml_time_us();
+                ggml_backend_graph_compute(backend, gf);
+                ggml_backend_synchronize(backend);
+                total_us += ggml_time_us() - t0;
+                n_runs++;
+                if (n_runs >= 1000) {
+                    break;
+                }
+            }
+            res.supported  = true;
+            res.us_per_run = (double) total_us / n_runs;
+            res.n_runs     = n_runs;
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        results[n_tokens] = res;
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    return results;
 }
 
 // attention over a KV cache of n_kv entries, with flash attention or through the explicit path
@@ -382,26 +571,33 @@ fit_advisor_device_measurements fit_advisor_measure_device(ggml_backend_dev_t de
         fit_advisor_matmul_rate r;
         r.n_batch_pp = opts.n_batch_pp;
         const size_t  row_bytes = ggml_row_size(type, k);
-        const int64_t m1 = (int64_t) (bytes_small / row_bytes);
-        const int64_t m2 = (int64_t) (bytes_large / row_bytes);
+        const int64_t m1 = std::max<int64_t>(64, ((int64_t) (bytes_small / row_bytes)) & ~int64_t(63));
+        const int64_t m2 = std::max<int64_t>(64, ((int64_t) (bytes_large / row_bytes)) & ~int64_t(63));
         r.bytes_small = row_bytes * m1;
         r.bytes_large = row_bytes * m2;
         LOG_INF("%s:   matmul %-6s measuring (%zu and %zu MiB weights, batch 1 and %d) ...\n", __func__,
             ggml_type_name(type), r.bytes_small / (1024 * 1024), r.bytes_large / (1024 * 1024), opts.n_batch_pp);
         const int64_t t_type0 = ggml_time_us();
 
-        const bench_result b1 = bench_matmul(backend, type, k, m1, 1);
-        const bench_result b2 = bench_matmul(backend, type, k, m2, 1);
-        const bench_result b4 = bench_matmul(backend, type, k, m2, 4);
-        const bench_result bp = bench_matmul(backend, type, k, m1, opts.n_batch_pp);
-        // the rest of the curve: the large weight below the prompt batch, the small one at it
+        const auto small_res = bench_matmul_batches(backend, type, k, m1, { 1, opts.n_batch_pp });
+        std::vector<int> large_batches = { 1, 4 };
+        for (const int b : opts.batches) {
+            if (b > 0 && b < opts.n_batch_pp && std::find(large_batches.begin(), large_batches.end(), b) == large_batches.end()) {
+                large_batches.push_back(b);
+            }
+        }
+        const auto large_res = bench_matmul_batches(backend, type, k, m2, large_batches);
+        const bench_result b1 = small_res.at(1);
+        const bench_result bp = small_res.at(opts.n_batch_pp);
+        const bench_result b2 = large_res.at(1);
+        const bench_result b4 = large_res.at(4);
         for (const int b : opts.batches) {
             if (b == 1 || b == 4 || b >= opts.n_batch_pp) {
                 continue;
             }
-            const bench_result bb = bench_matmul(backend, type, k, m2, b);
-            if (bb.supported) {
-                r.points[b] = bb.us_per_run * 1e-6 / (double) r.bytes_large;
+            const auto bit = large_res.find(b);
+            if (bit != large_res.end() && bit->second.supported) {
+                r.points[b] = bit->second.us_per_run * 1e-6 / (double) r.bytes_large;
             }
         }
         if (!b1.supported || !b2.supported) {
@@ -462,15 +658,19 @@ fit_advisor_device_measurements fit_advisor_measure_device(ggml_backend_dev_t de
                 ggml_type_name(type), r.n_expert, r.k, r.m, r.n_expert_used, r.bytes_total / (1024 * 1024), batches.size());
             const int64_t t_moe0 = ggml_time_us();
             std::string reason;
+            std::vector<int> active_batches;
             for (const int b : batches) {
-                if (b > opts.n_batch_pp) {
-                    continue;
+                if (b <= opts.n_batch_pp) {
+                    active_batches.push_back(b);
                 }
-                const bench_result br = bench_mul_mat_id(backend, type, r.k, r.m, r.n_expert, r.n_expert_used, b);
-                if (br.supported) {
-                    r.points[b] = br.us_per_run * 1e-6 / (double) r.bytes_total;
-                } else {
-                    reason = br.reason;
+            }
+            const auto moe_res = bench_mul_mat_id_batches(backend, type, r.k, r.m, r.n_expert, r.n_expert_used, active_batches);
+            for (const int b : active_batches) {
+                const auto it_r = moe_res.find(b);
+                if (it_r != moe_res.end() && it_r->second.supported) {
+                    r.points[b] = it_r->second.us_per_run * 1e-6 / (double) r.bytes_total;
+                } else if (it_r != moe_res.end()) {
+                    reason = it_r->second.reason;
                 }
             }
             r.supported = r.points.count(1) > 0;
@@ -936,7 +1136,7 @@ const fit_advisor_device_measurements & fit_advisor_measurements::ensure(ggml_ba
                 todo.kv_types.push_back(type);
             }
         }
-        todo.measure_copy = have.copy.h2d_gb_s <= 0 || (have.copy.h2d_pinned_gb_s <= 0 && ggml_backend_dev_host_buffer_type(dev) != nullptr);
+        todo.measure_copy = opts.measure_copy && (have.copy.h2d_gb_s <= 0 || (have.copy.h2d_pinned_gb_s <= 0 && ggml_backend_dev_host_buffer_type(dev) != nullptr));
         const bool need_launch = have.launch_us <= 0;
         if (have.runtime_overhead_bytes < 0) {
             // the runtime overhead is the memory the whole kernel set leaves behind, so measure everything again

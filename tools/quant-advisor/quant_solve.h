@@ -25,6 +25,8 @@ struct quant_advisor_solve_options {
 
     uint32_t                      n_ctx       = 8192;
     uint32_t                      n_slots     = 1;
+    uint32_t                      concurrency = 0;      // 0 = same as n_slots; 1..n_slots = avg active slots (duty cycle)
+    double                        slot_duty_cycle = 1.0; // used when concurrency == 0 (e.g. 0.5 -> half of n_slots active)
     std::vector<uint32_t>         ubatch_opts   = { 512, 2048, 4096 };
     bool                          allow_mtp     = true;
     uint32_t                      max_mtp_depth = 5;    // max speculative draft depth d=1..max_mtp_depth to evaluate
@@ -87,6 +89,7 @@ struct quant_advisor_solve_options {
     // Hosting coexistence constraints (play nicely with other processes / shared workstations)
     std::vector<std::string>      allowed_gpus;          // empty = all GPUs; e.g. {"0","1"} or {"CUDA0","CUDA2"} or {"none"}
     bool                          gpu_only         = false; // true = disallow CPU offload for all compute layers & KV (only token_embd/PLE may reside on CPU)
+    bool                          ple_mmap         = false; // true = treat CPU-pinned per_layer_token_embd (Engram/PLE) as lazy NVMe-mmap (128 MiB RAM working set)
     double                        reserve_ram_gib  = 0.0; // extra CPU RAM (GiB) kept strictly free for OS / other processes
     double                        reserve_vram_gib = 0.0; // extra per-GPU VRAM (GiB) kept free (e.g. for display / desktop apps)
     std::map<std::string, double> per_gpu_reserve_gib;    // per-card extra VRAM reserve (e.g. {"CUDA0": 6.0})

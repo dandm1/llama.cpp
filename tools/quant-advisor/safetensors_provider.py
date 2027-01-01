@@ -181,12 +181,238 @@ def _eval_lazy_no_cache(obj: Any, touched_ranges: dict[Path, list[tuple[int, int
         shared_memo.clear()
 
 
+# Bit-exact ggml block_mxfp4 (17B per 32 elems: 1B UE8M0 scale + 16B packed E2M1 nibbles) -> float32 decoder
+_MXFP4_KVALUES = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float32)
+_E8M0_U32 = np.empty(256, dtype=np.uint32)
+_E8M0_U32[0] = 0x00200000
+_E8M0_U32[1] = 0x00400000
+_E8M0_U32[2:] = (np.arange(2, 256, dtype=np.uint32) - 1) << 23
+_E8M0_HALF_LUT = _E8M0_U32.view(np.float32)
+
+
+def is_streamed_bytes(obj: Any) -> bool:
+    """Detect DeepSeek-V4.1 _StreamedBytes (callable _chunks + tofile)."""
+    return callable(getattr(obj, "_chunks", None)) and hasattr(obj, "tofile")
+
+
+def decode_mxfp4_u8_to_f32(raw_u8: np.ndarray, ne0: int) -> np.ndarray:
+    """Vectorized bit-exact equivalent of ggml's dequantize_row_mxfp4."""
+    if ne0 % 32 != 0:
+        raise ValueError(f"MXFP4 ne0={ne0} not divisible by 32")
+    nb_per_row = ne0 // 32
+    row_bytes = nb_per_row * 17
+    flat = np.ascontiguousarray(raw_u8, dtype=np.uint8).reshape(-1)
+    if flat.size % row_bytes != 0:
+        raise ValueError(f"MXFP4 byte buffer size {flat.size} is not a multiple of row_bytes={row_bytes}")
+    n_rows = flat.size // row_bytes
+    blocks = flat.reshape(n_rows, nb_per_row, 17)
+    d = _E8M0_HALF_LUT[blocks[:, :, 0]][..., None]
+    qs = blocks[:, :, 1:]
+    lo = _MXFP4_KVALUES[qs & 0x0F]
+    hi = _MXFP4_KVALUES[qs >> 4]
+    out = np.empty((n_rows, nb_per_row, 32), dtype=np.float32)
+    out[:, :, :16] = lo * d
+    out[:, :, 16:] = hi * d
+    return out.reshape(n_rows, ne0)
+
+
+def decode_streamed_chunk_to_f32(chunk_u8: np.ndarray, src_dtype: Any, ne0: int) -> np.ndarray:
+    """Decode one uint8 byte chunk yielded by _StreamedBytes._chunks() to (n_rows, ne0) float32."""
+    import gguf
+
+    raw = np.ascontiguousarray(chunk_u8, dtype=np.uint8).reshape(-1)
+    if src_dtype == gguf.GGMLQuantizationType.MXFP4:
+        return decode_mxfp4_u8_to_f32(raw, ne0)
+    if src_dtype == gguf.GGMLQuantizationType.BF16:
+        u16 = raw.view(np.uint16)
+        return torch.from_numpy(u16).view(torch.bfloat16).float().numpy().reshape(-1, ne0)
+    if src_dtype == gguf.GGMLQuantizationType.F16:
+        return raw.view(np.float16).astype(np.float32).reshape(-1, ne0)
+    if src_dtype == gguf.GGMLQuantizationType.F32:
+        return raw.view(np.float32).reshape(-1, ne0)
+    raise ValueError(f"Unsupported _StreamedBytes raw_dtype: {src_dtype}")
+
+
+def _closure_vars(fn: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    code = getattr(fn, "__code__", None)
+    closure = getattr(fn, "__closure__", None)
+    if code is not None and closure is not None:
+        for var, cell in zip(code.co_freevars, closure):
+            try:
+                out[var] = cell.cell_contents
+            except ValueError:
+                pass
+    return out
+
+
+def read_streamed_bytes_f32(name: str, ti: Any, row0: int, nr: int) -> np.ndarray:
+    """Read rows [row0, row0+nr) from a _StreamedBytes tensor without materializing the full tensor.
+    Supports direct O(nr) shard seeking for DeepSeek-V4.1 Engram tables and MXFP4 expert stacks."""
+    import gguf
+
+    sb = ti.tensor
+    ne0 = int(ti.shape[-1])
+    want_end = row0 + nr
+    if nr <= 0:
+        return np.empty((0, ne0), dtype=np.float32)
+
+    cvars = _closure_vars(sb._chunks)
+
+    # Fast path A: DeepSeek-V4.1 Engram table: parts = [(wn, sn, rows, wpart, spart), ...]
+    parts = cvars.get("parts")
+    if (
+        isinstance(parts, list)
+        and parts
+        and isinstance(parts[0], tuple)
+        and len(parts[0]) == 5
+        and isinstance(parts[0][3], Path)
+    ):
+        from safetensors import safe_open
+
+        out = np.empty((nr, ne0), dtype=np.float32)
+        cur_row = 0
+        dst_pos = 0
+        for wn, sn, p_rows, wpart, spart in parts:
+            p_end = cur_row + int(p_rows)
+            if p_end > row0 and cur_row < want_end:
+                loc0 = max(0, row0 - cur_row)
+                loc1 = min(int(p_rows), want_end - cur_row)
+                take = loc1 - loc0
+                with safe_open(wpart, framework="pt") as fw, safe_open(spart, framework="pt") as fs:
+                    q = fw.get_slice(wn)[loc0:loc1].view(torch.uint8).reshape(-1, 32)
+                    e = fs.get_slice(sn)[loc0:loc1].view(torch.uint8).reshape(-1, 1)
+                    v = (q.view(torch.float8_e4m3fn).float() * torch.exp2(e.float() - 127.0)).reshape(take, ne0)
+                    out[dst_pos : dst_pos + take] = v.numpy()
+                dst_pos += take
+            cur_row = p_end
+            if dst_pos >= nr:
+                break
+        if dst_pos != nr:
+            raise RuntimeError(f"_StreamedBytes Engram {name}: got {dst_pos} rows, expected {nr}")
+        return out
+
+    # Fast path B: DeepSeek-V4.1 MXFP4 expert stack: pairs = [(w_fn, s_fn), ...], self.repack_mxfp4_blocks
+    pairs = cvars.get("pairs")
+    owner = cvars.get("self")
+    if (
+        ti.dtype == gguf.GGMLQuantizationType.MXFP4
+        and isinstance(pairs, list)
+        and pairs
+        and owner is not None
+        and hasattr(owner, "repack_mxfp4_blocks")
+        and len(ti.shape) >= 3
+    ):
+        from conversion.base import LazyTorchTensor
+
+        rows_per_exp = int(ti.shape[-2])
+        e0 = row0 // rows_per_exp
+        e1 = (want_end - 1) // rows_per_exp
+        out = np.empty((nr, ne0), dtype=np.float32)
+        dst_pos = 0
+        for ei in range(e0, e1 + 1):
+            w_fn, s_fn = pairs[ei]
+            packed = owner.repack_mxfp4_blocks(LazyTorchTensor.to_eager(w_fn()), LazyTorchTensor.to_eager(s_fn()))
+            exp_f32 = decode_mxfp4_u8_to_f32(packed, ne0)
+            exp_start = ei * rows_per_exp
+            ov0 = max(row0, exp_start)
+            ov1 = min(want_end, exp_start + rows_per_exp)
+            take = ov1 - ov0
+            out[dst_pos : dst_pos + take] = exp_f32[ov0 - exp_start : ov1 - exp_start]
+            dst_pos += take
+        if dst_pos != nr:
+            raise RuntimeError(f"_StreamedBytes MXFP4 {name}: got {dst_pos} rows, expected {nr}")
+        return out
+
+    # Generic streaming fallback: iterate chunks sequentially and copy overlapping rows
+    out = np.empty((nr, ne0), dtype=np.float32)
+    cur_row = 0
+    dst_pos = 0
+    for chunk in sb._chunks():
+        ch_f32 = decode_streamed_chunk_to_f32(chunk, ti.dtype, ne0)
+        c_rows = int(ch_f32.shape[0])
+        c_end = cur_row + c_rows
+        if c_end > row0 and cur_row < want_end:
+            ov0 = max(row0, cur_row)
+            ov1 = min(want_end, c_end)
+            take = ov1 - ov0
+            out[dst_pos : dst_pos + take] = ch_f32[ov0 - cur_row : ov1 - cur_row]
+            dst_pos += take
+        cur_row = c_end
+        if dst_pos >= nr:
+            break
+    if dst_pos != nr:
+        raise RuntimeError(f"_StreamedBytes {name}: got {dst_pos} rows, expected {nr}")
+    return out
+
+
+def read_streamed_bytes_sparse_rows_f32(name: str, ti: Any, row_indices: np.ndarray) -> np.ndarray:
+    """Gather arbitrary sparse row indices from a _StreamedBytes tensor (e.g. DeepSeek-V4.1 Engram)."""
+    ne0 = int(ti.shape[-1])
+    idxs = np.asarray(row_indices, dtype=np.int64).reshape(-1)
+    n_req = int(idxs.size)
+    if n_req == 0:
+        return np.empty((0, ne0), dtype=np.float32)
+    out = np.empty((n_req, ne0), dtype=np.float32)
+    cvars = _closure_vars(ti.tensor._chunks)
+    parts = cvars.get("parts")
+    if (
+        isinstance(parts, list)
+        and parts
+        and isinstance(parts[0], tuple)
+        and len(parts[0]) == 5
+        and isinstance(parts[0][3], Path)
+    ):
+        from safetensors import safe_open
+
+        cur_row = 0
+        for wn, sn, p_rows, wpart, spart in parts:
+            p_end = cur_row + int(p_rows)
+            mask = (idxs >= cur_row) & (idxs < p_end)
+            if np.any(mask):
+                pos = np.nonzero(mask)[0]
+                loc = idxs[pos] - cur_row
+                uniq_loc, inv = np.unique(loc, return_inverse=True)
+                with safe_open(wpart, framework="pt") as fw, safe_open(spart, framework="pt") as fs:
+                    ws, ss = fw.get_slice(wn), fs.get_slice(sn)
+                    # Gather unique rows from slice (safetensors slice supports single int/slice; batch contiguous spans)
+                    uniq_f32 = np.empty((uniq_loc.size, ne0), dtype=np.float32)
+                    k = 0
+                    while k < uniq_loc.size:
+                        r_start = int(uniq_loc[k])
+                        k_end = k + 1
+                        while k_end < uniq_loc.size and int(uniq_loc[k_end]) == r_start + (k_end - k):
+                            k_end += 1
+                        r_stop = r_start + (k_end - k)
+                        q = ws[r_start:r_stop].view(torch.uint8).reshape(-1, 32)
+                        e = ss[r_start:r_stop].view(torch.uint8).reshape(-1, 1)
+                        v = (q.view(torch.float8_e4m3fn).float() * torch.exp2(e.float() - 127.0)).reshape(r_stop - r_start, ne0)
+                        uniq_f32[k:k_end] = v.numpy()
+                        k = k_end
+                out[pos] = uniq_f32[inv]
+            cur_row = p_end
+        return out
+
+    # Fallback: read min..max span if small, else per-row
+    rmin = int(idxs.min())
+    rmax = int(idxs.max())
+    if (rmax - rmin + 1) <= max(4096, n_req * 4):
+        span = read_streamed_bytes_f32(name, ti, rmin, rmax - rmin + 1)
+        return np.ascontiguousarray(span[idxs - rmin], dtype=np.float32)
+    for i, r in enumerate(idxs):
+        out[i] = read_streamed_bytes_f32(name, ti, int(r), 1)[0]
+    return out
+
+
 def materialize_f32(ti: Any) -> np.ndarray:
     import gguf
 
     touched_ranges: dict[Path, list[tuple[int, int]]] = {}
     arr = ti.tensor
     try:
+        if is_streamed_bytes(arr):
+            total_rows = int(np.prod(ti.shape[:-1])) if len(ti.shape) > 1 else 1
+            return read_streamed_bytes_f32(getattr(ti, "name", "streamed"), ti, 0, total_rows)
         if isinstance(arr, gguf.LazyChunkedTensor):
             parts = []
             for load_chunk in arr._chunks:
@@ -456,6 +682,7 @@ def main() -> int:
                 if (
                     pti is not None
                     and not isinstance(pti.tensor, gguf.LazyChunkedTensor)
+                    and not is_streamed_bytes(pti.tensor)
                     and pname != cached_name
                     and pname != cached_native_name
                     and pname != prefetch_name
@@ -550,6 +777,12 @@ def main() -> int:
                         del w_arr, s_arr
                         if cur_b >= TRIM_THRESHOLD_BYTES:
                             _malloc_trim()
+                elif is_streamed_bytes(ti.tensor):
+                    view = read_streamed_bytes_f32(name, ti, row0, nr)
+                    mv = memoryview(view).cast("B")
+                    _send_native_payload(QA_CUDA_SRC_F32, mv, b"")
+                    mv.release()
+                    del view
                 elif isinstance(ti.tensor, gguf.LazyChunkedTensor):
                     # Stream only the requested [row0, row0+nr) slice without loading all shards into RAM!
                     view = _read_lazy_chunked_f32(name, ti.tensor, row0, nr)
@@ -610,6 +843,15 @@ def main() -> int:
                 stdout_buf.flush()
                 continue
             try:
+                if is_streamed_bytes(ti.tensor):
+                    view = read_streamed_bytes_f32(name, ti, row0, nr)
+                    raw = memoryview(view).cast("B")
+                    _write_all_pipe(struct.pack("<Q", len(raw)))
+                    _write_all_pipe(raw)
+                    stdout_buf.flush()
+                    raw.release()
+                    del view
+                    continue
                 if isinstance(ti.tensor, gguf.LazyChunkedTensor):
                     view = _read_lazy_chunked_f32(name, ti.tensor, row0, nr)
                     raw = memoryview(view).cast("B")
@@ -654,6 +896,44 @@ def main() -> int:
                 stdout_buf.flush()
             except Exception as exc:
                 sys.stderr.write(f"safetensors_provider: error reading {name}: {exc}\n")
+                stdout_buf.write(struct.pack("<Q", 0))
+                stdout_buf.flush()
+            continue
+
+        if line.startswith("GET_ROWS "):
+            parts = line.split()
+            if len(parts) != 3:
+                sys.stderr.write(f"safetensors_provider: invalid GET_ROWS command: {line}\n")
+                stdout_buf.write(struct.pack("<Q", 0))
+                stdout_buf.flush()
+                continue
+            name = parts[1]
+            n_idx = int(parts[2])
+            idx_bytes = stdin_buf.read(n_idx * 8) if n_idx > 0 else b""
+            ti = lazy_map.get(name)
+            if ti is None or len(idx_bytes) != n_idx * 8:
+                sys.stderr.write(f"safetensors_provider: invalid GET_ROWS payload for {name}\n")
+                stdout_buf.write(struct.pack("<Q", 0))
+                stdout_buf.flush()
+                continue
+            try:
+                idxs = np.frombuffer(idx_bytes, dtype=np.int64)
+                if is_streamed_bytes(ti.tensor):
+                    view = read_streamed_bytes_sparse_rows_f32(name, ti, idxs)
+                else:
+                    if cached_name != name or cached_f32 is None:
+                        cached_f32 = materialize_f32(ti)
+                        cached_name = name
+                    ne0 = int(cached_f32.shape[-1])
+                    view = np.ascontiguousarray(cached_f32.reshape(-1, ne0)[idxs], dtype=np.float32)
+                raw = memoryview(view).cast("B")
+                _write_all_pipe(struct.pack("<Q", len(raw)))
+                _write_all_pipe(raw)
+                stdout_buf.flush()
+                raw.release()
+                del view
+            except Exception as exc:
+                sys.stderr.write(f"safetensors_provider: error reading sparse rows {name}: {exc}\n")
                 stdout_buf.write(struct.pack("<Q", 0))
                 stdout_buf.flush()
             continue

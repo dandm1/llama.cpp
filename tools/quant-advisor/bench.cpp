@@ -6,6 +6,7 @@
 #include "log.h"
 #include "probe.h"
 
+#include <algorithm>
 #include <ctime>
 #include <filesystem>
 #include <unistd.h>
@@ -62,12 +63,17 @@ bool quant_advisor_bench(const quant_advisor_bench_options & opts,
         has_inv = true;
     }
 
-    const std::vector<ggml_type> ladder = opts.ladder.empty() ? quant_advisor_default_ladder() : opts.ladder;
+    std::vector<ggml_type> ladder = opts.ladder.empty() ? quant_advisor_default_ladder() : opts.ladder;
+    if (std::find(ladder.begin(), ladder.end(), GGML_TYPE_MXFP4) == ladder.end()) {
+        ladder.push_back(GGML_TYPE_MXFP4);
+    }
 
     fit_advisor_measure_options mopts;
     mopts.weight_types = ladder;
     mopts.kv_types     = opts.kv_types;
-    mopts.batches      = opts.batches;
+    mopts.batches      = opts.batches.empty()
+        ? std::vector<int>{ 1, 2, 4, 6, 8, 16, 64, 512 }
+        : opts.batches;
     mopts.n_batch_pp   = opts.n_batch_pp;
     mopts.n_threads    = opts.n_threads;
     mopts.measure_copy = true;
@@ -86,18 +92,18 @@ bool quant_advisor_bench(const quant_advisor_bench_options & opts,
             mopts.moe_m         = (int64_t) inv.n_ff_exp;
         }
     } else {
-        // Model-agnostic default: measure compact MoE (e64x8, 2048x1024) + hd128 in pass 1,
-        // then frontier MoE (e256x8, 6144x2048) + hd256 in pass 2 so `solve` can interpolate
-        // smoothly across any dense or MoE architecture without re-benching per model!
+        // Model-agnostic default: measure 3 canonical MoE expert sizes so `solve` interpolates
+        // accurately across small-expert (Qwen4 2048x512), medium-expert (DeepSeek-V4.1 5120x2304),
+        // and large-expert (GLM-5.2/5.4 6144x2048) models without cross-geometry extrapolation error.
         mopts.head_size     = 128;
         mopts.head_size_v   = 128;
         mopts.n_head        = 32;
         mopts.n_head_kv     = 8;
         mopts.moe_types     = ladder;
-        mopts.n_expert      = 64;
+        mopts.n_expert      = 256;
         mopts.n_expert_used = 8;
         mopts.moe_k         = 2048;
-        mopts.moe_m         = 1024;
+        mopts.moe_m         = 512;
     }
 
     // Enumerate all GPU / accelerator devices first, then CPU last (matching fit-advisor convention)
@@ -146,15 +152,23 @@ bool quant_advisor_bench(const quant_advisor_bench_options & opts,
 
         const auto & meas = out.measurements.ensure(dev, mopts, opts.force);
         if (!has_inv) {
-            // Pass 2 (incremental, force=false): append frontier large-MoE + hd256 attention
-            fit_advisor_measure_options mopts_large = mopts;
-            mopts_large.weight_types.clear();
-            mopts_large.measure_copy  = false;
-            mopts_large.head_size     = 256;
-            mopts_large.head_size_v   = 256;
-            mopts_large.n_head        = 24;
-            mopts_large.n_head_kv     = 4;
-            mopts_large.moe_types     = ladder;
+            // Pass 2 (incremental, force=false): medium DeepSeek-V4.1-class MoE (e384x6, 5120x2304) + hd256
+            fit_advisor_measure_options mopts_med = mopts;
+            mopts_med.weight_types.clear();
+            mopts_med.measure_copy  = false;
+            mopts_med.head_size     = 256;
+            mopts_med.head_size_v   = 256;
+            mopts_med.n_head        = 24;
+            mopts_med.n_head_kv     = 4;
+            mopts_med.moe_types     = ladder;
+            mopts_med.n_expert      = 384;
+            mopts_med.n_expert_used = 6;
+            mopts_med.moe_k         = 5120;
+            mopts_med.moe_m         = 2304;
+            (void) out.measurements.ensure(dev, mopts_med, /*force=*/false);
+
+            // Pass 3 (incremental, force=false): frontier large-MoE (e256x8, 6144x2048)
+            fit_advisor_measure_options mopts_large = mopts_med;
             mopts_large.n_expert      = 256;
             mopts_large.n_expert_used = 8;
             mopts_large.moe_k         = 6144;

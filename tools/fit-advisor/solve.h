@@ -83,6 +83,7 @@ struct fit_advisor_placement_unit {
     uint32_t layer          = 0;
     int      home_block     = -1;    // >= 0: home block index; < 0: global unit (no layer home excursion)
     bool     allow_cpu_only = false; // true for token_embd/PLE GET_ROWS allowed on CPU even under gpu_only
+    bool     force_cpu_only = false; // true for CPU-pinned Engram/PLE tables (never placed on GPU)
     size_t   max_bytes_ref  = 0;     // reference max tensor bytes for copy_share sizing
     size_t   act_bytes_ver  = 0;     // activation bytes moved on excursion during verification/gen
     size_t   act_bytes_pp   = 0;     // activation bytes moved on excursion during prefill
@@ -96,6 +97,7 @@ struct fit_advisor_quant_unit {
     int  placement_unit = -1;          // >= 0: shares device x[placement_unit, k]
     int  block_idx      = -1;          // >= 0 (when placement_unit < 0): follows home block y[block_idx, k]
     bool allow_cpu_only = false;
+    bool force_cpu_only = false;
     bool is_mtp         = false;
     bool is_token_embd  = false;       // row lookup (1/n_vocab per token), not a dense matmul
     std::vector<fit_advisor_quant_option> options; // size == 1 -> fixed quant (pure fit-advisor)

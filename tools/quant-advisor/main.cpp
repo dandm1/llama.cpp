@@ -480,6 +480,7 @@ int cmd_solve(int argc, char ** argv) {
         else if (a == "--no-mtp")                          { opts.allow_mtp = false; }
         else if (a == "--mtp-max-depth" && i + 1 < argc)   { opts.max_mtp_depth = (uint32_t) std::stoul(argv[++i]); }
         else if (a == "--gpu-only" || a == "--no-cpu-offload") { opts.gpu_only = true; }
+        else if (a == "--ple-mmap" || a == "--engram-mmap")    { opts.ple_mmap = true; }
         else if (a == "--gpus" && i + 1 < argc)            { opts.allowed_gpus = parse_csv_list(argv[++i]); }
         else if (a == "--reserve-ram-gib" && i + 1 < argc) { opts.reserve_ram_gib = std::stod(argv[++i]); }
         else if (a == "--reserve-vram-gib" && i + 1 < argc){ opts.reserve_vram_gib = std::stod(argv[++i]); }
@@ -545,8 +546,8 @@ int cmd_solve(int argc, char ** argv) {
         std::ofstream f(out_ini);
         f << res.recipe.server_ini;
     }
-    std::printf("Solved in %.2fs (%s): %.2f GiB (%.2f bpw), est %.2f gen tok/s, pred KLD=%.5f (slacks: p95=%.4f, top1=%.4f)\n",
-        res.solve_time_s, res.optimal ? "optimal" : "feasible",
+    std::printf("Solved in %.2fs (%s, obj=%.6f): %.2f GiB (%.2f bpw), est %.2f gen tok/s, pred KLD=%.5f (slacks: p95=%.4f, top1=%.4f)\n",
+        res.solve_time_s, res.optimal ? "optimal" : "feasible", res.pred_obj,
         (double) res.recipe.predicted_bytes / (1024.0 * 1024.0 * 1024.0),
         res.recipe.predicted_bpw, res.recipe.predicted_gen_tps,
         res.recipe.predicted_metrics.mean_kld, res.slack_p95, res.slack_top1);
@@ -607,6 +608,7 @@ int cmd_verify(int argc, char ** argv) {
         else if (a == "--verify-mem-gib" && i + 1 < argc){ opts.verify_mem_gib = std::stod(argv[++i]); }
         else if (a == "--gpus" && i + 1 < argc)          { opts.solve_opts.allowed_gpus = parse_csv_list(argv[++i]); }
         else if (a == "--gpu-only" || a == "--no-cpu-offload") { opts.solve_opts.gpu_only = true; }
+        else if (a == "--ple-mmap" || a == "--engram-mmap")    { opts.solve_opts.ple_mmap = true; }
         else if (a == "--no-mtp")                        { opts.solve_opts.allow_mtp = false; }
         else if (a == "--mtp-max-depth" && i + 1 < argc) { opts.solve_opts.max_mtp_depth = (uint32_t) std::stoul(argv[++i]); }
         else if (a == "--reserve-ram-gib" && i + 1 < argc) { opts.solve_opts.reserve_ram_gib = std::stod(argv[++i]); }

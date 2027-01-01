@@ -30,6 +30,13 @@ ggml_type quant_advisor_effective_type(const int64_t ne[4], bool quantizable, gg
 // exact byte size for a tensor of shape ne[4] at type q
 size_t quant_advisor_tensor_nbytes(const int64_t ne[4], ggml_type type);
 
+// native sub-8-bit precision ceiling for a group (e.g. GGML_TYPE_MXFP4 when all quantizable tensors
+// in the group ship natively as MXFP4 in the source checkpoint); returns GGML_TYPE_COUNT if uncapped.
+struct quant_advisor_inventory;
+struct quant_advisor_group_desc;
+ggml_type quant_advisor_group_native_ceiling(const quant_advisor_inventory & inv,
+                                             const quant_advisor_group_desc & g);
+
 // classify a tensor's fine-grained architectural role (for coupled functional block grouping)
 std::string quant_advisor_classify_role(const std::string & name, fit_advisor_tensor_kind kind);
 

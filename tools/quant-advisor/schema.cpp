@@ -210,7 +210,33 @@ size_t quant_advisor_tensor_nbytes(const int64_t ne[4], ggml_type type) {
     return ggml_row_size(type, ne[0]) * (size_t) nrows;
 }
 
+ggml_type quant_advisor_group_native_ceiling(const quant_advisor_inventory & inv,
+                                             const quant_advisor_group_desc & g) {
+    ggml_type common = GGML_TYPE_COUNT;
+    for (const size_t ti : g.tensor_indices) {
+        if (ti >= inv.tensors.size()) {
+            continue;
+        }
+        const auto & td = inv.tensors[ti];
+        if (!td.quantizable) {
+            continue;
+        }
+        // Treat native sub-8-bit quantized source weights (e.g. MXFP4 routed experts in DeepSeek-V4.1)
+        // as a hard lossless ceiling so neither probe nor solve wastes bits/time up-quantizing them.
+        if (td.fixed_type != GGML_TYPE_MXFP4) {
+            return GGML_TYPE_COUNT;
+        }
+        if (common == GGML_TYPE_COUNT) {
+            common = td.fixed_type;
+        } else if (common != td.fixed_type) {
+            return GGML_TYPE_COUNT;
+        }
+    }
+    return common;
+}
+
 std::string quant_advisor_classify_role(const std::string & name, fit_advisor_tensor_kind kind) {
+    if (name.find("per_layer_token_embd") != std::string::npos) { return "per_layer_token_embd"; }
     if (kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD) { return "token_embd"; }
     if (kind == FIT_ADVISOR_TENSOR_OUTPUT)     { return "output"; }
     if (kind == FIT_ADVISOR_TENSOR_GLOBAL)     { return "global"; }
@@ -528,7 +554,7 @@ void quant_advisor_inventory::build_default_groups(int layer_band_size) {
         if (!any_quantizable || bk.role == "router" || bk.role == "norm" || bk.role == "global" || bk.role == "layer_other") {
             g.pinned      = true;
             g.pinned_type = any_quantizable ? GGML_TYPE_Q8_0 : tensors[idxs.front()].fixed_type;
-        } else if (bk.role == "token_embd" || bk.role == "output") {
+        } else if (bk.role == "token_embd" || bk.role == "per_layer_token_embd" || bk.role == "output") {
             g.pinned      = false; // allow high-precision choices (e.g. Q6_K/Q8_0) or pinning via CLI
             g.pinned_type = GGML_TYPE_Q6_K;
         }

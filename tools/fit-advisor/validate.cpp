@@ -499,9 +499,9 @@ fit_advisor_validate_result fit_advisor_validate(const common_params & params, c
         }
         if (decode_ok && ctx_mtp) {
             // the draft context takes the token and the trunk's hidden row for it; the values do not matter to the kernels
-            // the row is as wide as the draft context's state input, which is the model's output width: wider than
-            // n_embd where the trunk carries several residual streams (qwen4exp)
-            const int32_t n_embd = llama_model_n_embd_out(llama_get_model(ctx_mtp));
+            // the row is as wide as the draft context's state input (n_embd_nextn): wider than n_embd where the trunk
+            // carries several residual streams (qwen4exp, deepseek4)
+            const int32_t n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_mtp));
             const std::vector<float> h_state((size_t) n_embd, 0.01f);
             common_batch bd(ctx_mtp);
             std::vector<double> ts;

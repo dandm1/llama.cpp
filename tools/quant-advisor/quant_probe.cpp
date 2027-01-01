@@ -1910,9 +1910,18 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
         for (const size_t ti : g.tensor_indices) {
             const auto & td = inv.tensors[ti];
             if (!td.quantizable) { continue; }
+            // Never bulk-cache giant Engram / per_layer_token_embd tables in host RAM
+            if (td.name.find("per_layer_token_embd") != std::string::npos) {
+                return;
+            }
             tnames.push_back(td.name);
-            // Conservative upper bound (~2 B/elem for BF16/F16; ~1.03 B/elem for MXFP8)
-            est_raw_bytes += (size_t) td.n_elements() * 2u;
+            est_raw_bytes += (td.fixed_type == GGML_TYPE_MXFP4)
+                ? quant_advisor_tensor_nbytes(td.ne, td.fixed_type)
+                : (size_t) td.n_elements() * 2u;
+        }
+        constexpr size_t max_raw_cache = 32ull * 1024 * 1024 * 1024;
+        if (est_raw_bytes > max_raw_cache) {
+            return;
         }
         size_t max_swap_bytes = 0;
         for (const ggml_type q : ladder) {
@@ -2072,9 +2081,12 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
             for (const size_t gi : win_groups) {
                 const auto & g = inv.groups[gi];
                 win_gids.push_back(g.id);
+                const ggml_type nceil = quant_advisor_group_native_ceiling(inv, g);
+                const ggml_type eff_bg = (nceil != GGML_TYPE_COUNT && quant_advisor_type_bpw(window_bg_type) > quant_advisor_type_bpw(nceil) + 1e-6)
+                    ? nceil : window_bg_type;
                 for (const size_t ti : g.tensor_indices) {
                     if (inv.tensors[ti].quantizable) {
-                        win_ov[inv.tensors[ti].name] = window_bg_type;
+                        win_ov[inv.tensors[ti].name] = eff_bg;
                     }
                 }
             }
@@ -2135,7 +2147,11 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
                 }
                 sum_single_kld += std::max(0.0, m_anchor_in_win.overall.mean_kld - win_base_m.overall.mean_kld);
 
+                const ggml_type g_native_ceil = quant_advisor_group_native_ceiling(inv, g);
                 for (const ggml_type q : ladder) {
+                    if (g_native_ceil != GGML_TYPE_COUNT && quant_advisor_type_bpw(q) > quant_advisor_type_bpw(g_native_ceil) + 1e-6) {
+                        continue;
+                    }
                     if (const auto * existing = anchor->find(g.id, q); existing && existing->kld_probed) {
                         continue;
                     }
@@ -2216,6 +2232,7 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
 
         // Compute total trunk reference bytes for byte-share cap & marginal-slope denominators
         std::vector<ggml_type> group_anchor_type(inv.groups.size(), GGML_TYPE_COUNT);
+        std::vector<ggml_type> group_native_ceil(inv.groups.size(), GGML_TYPE_COUNT);
         std::vector<size_t>    group_ref_bytes(inv.groups.size(), 0);
         double total_trunk_bytes = 0.0;
         for (size_t gi = 0; gi < inv.groups.size(); ++gi) {
@@ -2223,10 +2240,15 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
             if (g.layer_begin >= (int32_t) inv.n_layer) {
                 continue;
             }
+            const ggml_type nceil = quant_advisor_group_native_ceiling(inv, g);
+            group_native_ceil[gi] = nceil;
             const auto it_bt = anchor->base_group_types.find(g.id);
-            const ggml_type at = it_bt != anchor->base_group_types.end()
+            ggml_type at = it_bt != anchor->base_group_types.end()
                 ? quant_advisor_parse_type(it_bt->second)
-                : (g.pinned ? g.pinned_type : GGML_TYPE_Q8_0);
+                : (g.pinned ? g.pinned_type : (nceil != GGML_TYPE_COUNT ? nceil : GGML_TYPE_Q8_0));
+            if (nceil != GGML_TYPE_COUNT && quant_advisor_type_bpw(at) > quant_advisor_type_bpw(nceil) + 1e-6) {
+                at = nceil;
+            }
             group_anchor_type[gi] = at;
             group_ref_bytes[gi]   = inv.group_bytes(g, at);
             total_trunk_bytes    += (double) group_ref_bytes[gi];
@@ -2332,11 +2354,23 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
                 for (const size_t ti : g.tensor_indices) {
                     const auto & td = inv.tensors[ti];
                     if (!td.quantizable) { continue; }
+                    if (td.name.find("per_layer_token_embd") != std::string::npos) {
+                        tnames.clear();
+                        est_raw_bytes = 0;
+                        max_swap_bytes = 0;
+                        return;
+                    }
                     tnames.push_back(td.name);
-                    est_raw_bytes += (size_t) td.n_elements() * 2u;
+                    est_raw_bytes += (td.fixed_type == GGML_TYPE_MXFP4)
+                        ? quant_advisor_tensor_nbytes(td.ne, td.fixed_type)
+                        : (size_t) td.n_elements() * 2u;
                 }
                 size_t gmax = 0;
+                const ggml_type nceil = group_native_ceil[gi];
                 for (const ggml_type q : ladder) {
+                    if (nceil != GGML_TYPE_COUNT && quant_advisor_type_bpw(q) > quant_advisor_type_bpw(nceil) + 1e-6) {
+                        continue;
+                    }
                     gmax = std::max(gmax, inv.group_bytes(g, q));
                 }
                 max_swap_bytes += gmax;
@@ -2431,10 +2465,13 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
             return true;
         };
 
-        auto non_anchor_ladder_desc = [&](ggml_type g_anchor_t) {
+        auto non_anchor_ladder_desc = [&](ggml_type g_anchor_t, ggml_type native_ceil = GGML_TYPE_COUNT) {
             std::vector<ggml_type> out_l;
+            const double ceil_bpw = native_ceil != GGML_TYPE_COUNT ? quant_advisor_type_bpw(native_ceil) : 1e9;
             for (const ggml_type q : ladder) {
-                if (q != g_anchor_t && std::find(out_l.begin(), out_l.end(), q) == out_l.end()) {
+                if (q != g_anchor_t &&
+                    quant_advisor_type_bpw(q) <= ceil_bpw + 1e-6 &&
+                    std::find(out_l.begin(), out_l.end(), q) == out_l.end()) {
                     out_l.push_back(q);
                 }
             }
@@ -2469,8 +2506,9 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
                     continue;
                 }
                 const ggml_type g_anchor_t = group_anchor_type[gi];
-                const auto non_anchor = non_anchor_ladder_desc(g_anchor_t);
-                if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end()) {
+                const ggml_type g_nceil    = group_native_ceil[gi];
+                const auto non_anchor = non_anchor_ladder_desc(g_anchor_t, g_nceil);
+                if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end() || g_anchor_t == g_nceil) {
                     if (const auto * ex = anchor->find(g.id, g_anchor_t); !ex || !ex->kld_probed) {
                         upsert_probe(g, g_anchor_t, zero_delta, false);
                     }
@@ -2519,10 +2557,11 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
                 continue;
             }
             const ggml_type g_anchor_t = group_anchor_type[gi];
-            const auto non_anchor = non_anchor_ladder_desc(g_anchor_t);
+            const ggml_type g_nceil    = group_native_ceil[gi];
+            const auto non_anchor = non_anchor_ladder_desc(g_anchor_t, g_nceil);
 
-            // Always ensure anchor rung entry (delta=0) is recorded if anchor type is in ladder
-            if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end()) {
+            // Always ensure anchor rung entry (delta=0) is recorded if anchor type is in ladder or native ceiling
+            if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end() || g_anchor_t == g_nceil) {
                 if (const auto * ex = anchor->find(g.id, g_anchor_t); !ex || !ex->kld_probed) {
                     upsert_probe(g, g_anchor_t, zero_delta, false);
                 }
@@ -2629,7 +2668,7 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
             const auto & [pg_gu, pg_dn] = joint_pairs[pidx];
             const auto & gg = inv.groups[pg_gu];
             const auto & gd = inv.groups[pg_dn];
-            const auto na = non_anchor_ladder_desc(group_anchor_type[pg_gu]);
+            const auto na = non_anchor_ladder_desc(group_anchor_type[pg_gu], group_native_ceil[pg_gu]);
             if (na.empty()) { return false; }
             for (const ggml_type q : na) {
                 const auto * eg = anchor->find(gg.id, q);
@@ -2681,9 +2720,10 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
             const auto & g_gu = inv.groups[gi_gu];
             const auto & g_dn = inv.groups[gi_dn];
             const ggml_type g_anchor_t = group_anchor_type[gi_gu];
-            const auto non_anchor = non_anchor_ladder_desc(g_anchor_t);
+            const ggml_type g_nceil    = group_native_ceil[gi_gu];
+            const auto non_anchor = non_anchor_ladder_desc(g_anchor_t, g_nceil);
 
-            if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end()) {
+            if (std::find(ladder.begin(), ladder.end(), g_anchor_t) != ladder.end() || g_anchor_t == g_nceil) {
                 if (const auto * ex = anchor->find(g_gu.id, g_anchor_t); !ex || !ex->kld_probed) {
                     upsert_probe(g_gu, g_anchor_t, zero_delta, false);
                 }

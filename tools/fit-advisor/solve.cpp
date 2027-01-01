@@ -1340,6 +1340,9 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                 if (is_cpu && (!cpu_allowed_global || (enforce_gpu_only && !qu.allow_cpu_only))) {
                     continue;
                 }
+                if (!is_cpu && qu.force_cpu_only && cpu_allowed_global) {
+                    continue;
+                }
                 const int home_for_cost = is_cpu ? ref_cpu_home : dev_of(k);
                 double g_us = 0.0, r_us = 0.0;
                 eval_unit_cost(qu, opt, k, home_for_cost, g_us, r_us);
@@ -1360,6 +1363,9 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
         for (size_t k = 0; k < nk; k++) {
             const bool is_cpu = (k == nd);
             if (is_cpu && (!cpu_allowed_global || (enforce_gpu_only && !qu.allow_cpu_only))) {
+                continue;
+            }
+            if (!is_cpu && qu.force_cpu_only && cpu_allowed_global) {
                 continue;
             }
             const int home_for_cost = is_cpu ? ref_cpu_home : dev_of(k);
@@ -1542,6 +1548,11 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
     for (size_t p = 0; p < np; p++) {
         if (!cpu_allowed_global || (enforce_gpu_only && !in.placement_units[p].allow_cpu_only)) {
             lp.col_upper_[col_x(p, nd)] = 0.0;
+        }
+        if (in.placement_units[p].force_cpu_only && cpu_allowed_global) {
+            for (size_t d = 0; d < nd; d++) {
+                lp.col_upper_[col_x(p, d)] = 0.0;
+            }
         }
     }
 
@@ -2470,7 +2481,8 @@ fit_advisor_quant_solve_result fit_advisor_solve_quant_placement(const fit_advis
                     p_bytes += (int64_t) in.quant_units[u].options[u_qi[u]].bytes;
                 }
                 bool placed = false;
-                if (!(pu.allow_cpu_only && cpu_allowed_global && p_bytes > (int64_t) (512 * UNIT))) {
+                if (!(pu.force_cpu_only && cpu_allowed_global) &&
+                    !(pu.allow_cpu_only && cpu_allowed_global && p_bytes > (int64_t) (512 * UNIT))) {
                     for (const size_t d : pu_gpu_order) {
                         const double cs_est = (has_l[d] && cpu_allowed_global && !enforce_gpu_only && in.compute_copies[d] > 0) ? 1.0 : c_share[d];
                         if (used_b[d] + p_bytes + gpu_overhead(d, has_l[d], true, cs_est) <= in.budget[d]) {

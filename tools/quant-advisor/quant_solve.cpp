@@ -112,13 +112,15 @@ std::vector<double> pava_nonincreasing(const std::vector<double> & vals) {
 std::vector<double> clean_monotone_metric_curve(const std::vector<ggml_type> & sorted_types,
                                                 const std::vector<double> & raw_vals,
                                                 bool high_prec_anchor,
-                                                double tie_slope_per_bpw) {
+                                                double tie_slope_per_bpw,
+                                                ggml_type native_ceil = GGML_TYPE_COUNT) {
     if (raw_vals.size() <= 1) {
         return raw_vals;
     }
     const ggml_type top_q = sorted_types.back();
     const double    top_v = raw_vals.back();
-    if (high_prec_anchor && is_high_prec_type(top_q) && std::abs(top_v) < 1e-12) {
+    const bool top_is_ceiling = is_high_prec_type(top_q) || (native_ceil != GGML_TYPE_COUNT && top_q == native_ceil);
+    if (high_prec_anchor && top_is_ceiling && std::abs(top_v) < 1e-12) {
         std::vector<double> pert(raw_vals.begin(), raw_vals.end() - 1);
         const double min_pert = *std::min_element(pert.begin(), pert.end());
         if (min_pert < 0.0) {
@@ -142,7 +144,8 @@ std::vector<double> clean_monotone_metric_curve(const std::vector<ggml_type> & s
 group_quality_cost lookup_group_quality(const quant_advisor_anchor * anchor,
                                         const quant_advisor_group_desc & g,
                                         ggml_type q,
-                                        const std::map<std::string, double> & corpus_weights) {
+                                        const std::map<std::string, double> & corpus_weights,
+                                        ggml_type native_ceil = GGML_TYPE_COUNT) {
     group_quality_cost out;
     if (g.pinned) {
         return out;
@@ -161,6 +164,9 @@ group_quality_cost lookup_group_quality(const quant_advisor_anchor * anchor,
             out.top1_drop = std::min(1.0, std::sqrt(std::max(0.0, pe->imatrix_mse)) * 0.2);
             return out;
         }
+    }
+    if (native_ceil != GGML_TYPE_COUNT && q == native_ceil) {
+        return out; // lossless passthrough at native quantized precision (e.g. MXFP4)
     }
     // Conservative monotonic fallback based on effective bits per weight
     const double bpw = type_bpw(q);
@@ -181,9 +187,10 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
         const std::vector<ggml_type> & q_choices,
         const std::map<std::string, double> & corpus_weights) {
     std::map<ggml_type, group_quality_cost> out;
+    const ggml_type native_ceil = quant_advisor_group_native_ceiling(inv, g);
     if (g.pinned || !anchor) {
         for (const ggml_type q : q_choices) {
-            out[q] = lookup_group_quality(anchor, g, q, corpus_weights);
+            out[q] = lookup_group_quality(anchor, g, q, corpus_weights, native_ceil);
         }
         return out;
     }
@@ -198,13 +205,16 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
     std::vector<entry_ref> probed;
     for (const auto & pe : anchor->entries) {
         if (pe.group_id == g.id && pe.kld_probed) {
+            if (native_ceil != GGML_TYPE_COUNT && type_bpw(pe.type) > type_bpw(native_ceil) + 1e-6) {
+                continue;
+            }
             const size_t b = pe.bytes > 0 ? pe.bytes : inv.group_bytes(g, pe.type);
             probed.push_back({ pe.type, b, &pe });
         }
     }
     if (probed.size() <= 1) {
         for (const ggml_type q : q_choices) {
-            out[q] = lookup_group_quality(anchor, g, q, corpus_weights);
+            out[q] = lookup_group_quality(anchor, g, q, corpus_weights, native_ceil);
         }
         return out;
     }
@@ -213,7 +223,7 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
         return type_bpw(a.type) < type_bpw(b.type);
     });
 
-    const bool high_prec_anchor = (anchor->base_bpw >= 7.5);
+    const bool high_prec_anchor = (anchor->base_bpw >= 7.5 || anchor->base_metrics.overall.mean_kld < 1e-3 || native_ceil != GGML_TYPE_COUNT);
     std::vector<ggml_type> sorted_types;
     sorted_types.reserve(probed.size());
     for (const auto & e : probed) {
@@ -264,9 +274,9 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
                 r_p95[i]  = cm.p95_kld;
                 r_top1[i] = cm.top1_drop;
             }
-            const auto c_mean = clean_monotone_metric_curve(sorted_types, r_mean, high_prec_anchor, 5e-5);
-            const auto c_p95  = clean_monotone_metric_curve(sorted_types, r_p95,  high_prec_anchor, 0.0);
-            const auto c_top1 = clean_monotone_metric_curve(sorted_types, r_top1, high_prec_anchor, 0.0);
+            const auto c_mean = clean_monotone_metric_curve(sorted_types, r_mean, high_prec_anchor, 5e-5, native_ceil);
+            const auto c_p95  = clean_monotone_metric_curve(sorted_types, r_p95,  high_prec_anchor, 0.0,  native_ceil);
+            const auto c_top1 = clean_monotone_metric_curve(sorted_types, r_top1, high_prec_anchor, 0.0,  native_ceil);
             for (size_t i = 0; i < probed.size(); ++i) {
                 cleaned[i].mean_kld  += nw * c_mean[i];
                 cleaned[i].p95_kld   += nw * c_p95[i];
@@ -282,9 +292,9 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
             r_p95[i]  = probed[i].pe->delta.overall.p95_kld;
             r_top1[i] = probed[i].pe->delta.overall.top1_drop;
         }
-        const auto c_mean = clean_monotone_metric_curve(sorted_types, r_mean, high_prec_anchor, 5e-5);
-        const auto c_p95  = clean_monotone_metric_curve(sorted_types, r_p95,  high_prec_anchor, 0.0);
-        const auto c_top1 = clean_monotone_metric_curve(sorted_types, r_top1, high_prec_anchor, 0.0);
+        const auto c_mean = clean_monotone_metric_curve(sorted_types, r_mean, high_prec_anchor, 5e-5, native_ceil);
+        const auto c_p95  = clean_monotone_metric_curve(sorted_types, r_p95,  high_prec_anchor, 0.0,  native_ceil);
+        const auto c_top1 = clean_monotone_metric_curve(sorted_types, r_top1, high_prec_anchor, 0.0,  native_ceil);
         for (size_t i = 0; i < probed.size(); ++i) {
             cleaned[i].mean_kld  = c_mean[i];
             cleaned[i].p95_kld   = c_p95[i];
@@ -301,7 +311,7 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
         if (it != by_type.end()) {
             out[q] = it->second;
         } else {
-            out[q] = lookup_group_quality(anchor, g, q, corpus_weights);
+            out[q] = lookup_group_quality(anchor, g, q, corpus_weights, native_ceil);
         }
     }
     return out;
@@ -447,12 +457,27 @@ std::string format_unified_server_ini(const fit_advisor_inventory & inv_fa,
     common_params p;
     p.cache_type_k = rec.kv_type_k;
     p.cache_type_v = rec.kv_type_v;
+    bool has_ple = false;
+    for (const auto & t : inv_fa.tensors) {
+        if (t.name.find("per_layer_token_embd") != std::string::npos) {
+            has_ple = true;
+            break;
+        }
+    }
+    if (opts.ple_mmap && has_ple) {
+        p.load_mode = LLAMA_LOAD_MODE_MMAP;
+    }
     fit_advisor_emit_compat compat;
     compat.mainline_compat          = opts.mainline_compat;
     compat.allow_old                = opts.allow_old;
     compat.allow_per_dev_op_offload = opts.allow_per_dev_op_offload;
     compat.allow_load_mode          = opts.allow_load_mode;
     auto pt = fit_advisor_passthrough(p, cand, compat);
+    if (opts.ple_mmap && has_ple) {
+        pt.erase(std::remove_if(pt.begin(), pt.end(), [](const fit_advisor_passthrough_option & o) {
+            return o.env == "LLAMA_ARG_MMAP" && o.value == "false";
+        }), pt.end());
+    }
 
     // Append explicit allowed GPUs when coexistence subset was requested
     if (!opts.allowed_gpus.empty()) {
@@ -567,7 +592,16 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     // Unified workload (with empirical multi-depth MTP acceptance curve!)
     fit_advisor_workload wl = fit_advisor_workload::preset(opts.workload);
     wl.n_ubatch    = ubatch;
-    wl.concurrency = std::max<uint32_t>(1u, opts.n_slots);
+    {
+        const uint32_t slots = std::max<uint32_t>(1u, opts.n_slots);
+        uint32_t eff_conc = slots;
+        if (opts.concurrency > 0) {
+            eff_conc = std::min(opts.concurrency, slots);
+        } else if (opts.slot_duty_cycle > 0.0 && opts.slot_duty_cycle < 0.999) {
+            eff_conc = std::max<uint32_t>(1u, std::min(slots, (uint32_t) std::llround((double) slots * opts.slot_duty_cycle)));
+        }
+        wl.concurrency = std::max<uint32_t>(1u, eff_conc);
+    }
     wl.use_mtp     = use_mtp;
     wl.mtp_draft_n = use_mtp ? std::max<uint32_t>(1u, mtp_depth_in) : 0u;
     wl.mtp_accept  = mtp_accept_fallback;
@@ -697,6 +731,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         }
 
         // Determine candidate quant ladder for this group
+        const ggml_type native_ceil = quant_advisor_group_native_ceiling(inv, g);
         std::vector<ggml_type> q_choices;
         if (g.pinned) {
             q_choices.push_back(g.pinned_type);
@@ -713,6 +748,29 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             if (q_choices.empty()) {
                 q_choices = ladder;
             }
+        }
+
+        // Enforce native precision ceiling (e.g. MXFP4 routed experts in DeepSeek-V4.1):
+        // never up-quantize above native source precision, and always include native_ceil as the lossless top rung.
+        if (!g.pinned && !is_mtp_group && native_ceil != GGML_TYPE_COUNT) {
+            const double ceil_bpw = type_bpw(native_ceil);
+            std::vector<ggml_type> capped;
+            bool has_ceil = false;
+            for (const ggml_type q : q_choices) {
+                if (type_bpw(q) <= ceil_bpw + 1e-6) {
+                    capped.push_back(q);
+                    if (q == native_ceil) {
+                        has_ceil = true;
+                    }
+                }
+            }
+            if (!has_ceil) {
+                capped.push_back(native_ceil);
+            }
+            std::stable_sort(capped.begin(), capped.end(), [](ggml_type a, ggml_type b) {
+                return type_bpw(a) < type_bpw(b);
+            });
+            q_choices = std::move(capped);
         }
 
         // Optional per-role minimum quant floors (e.g. attn >= q6_K, output >= q6_K, ffn_exps_down >= q3_K)
@@ -776,6 +834,14 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                 ? (double) sub_elems / (double) total_group_elems
                 : 1.0 / (double) std::max<size_t>(1, by_layer.size());
 
+            bool is_ple_unit = false;
+            for (const size_t ti : t_indices) {
+                if (ti < inv.tensors.size() && inv.tensors[ti].name.find("per_layer_token_embd") != std::string::npos) {
+                    is_ple_unit = true;
+                    break;
+                }
+            }
+
             fit_advisor_quant_unit qu;
             qu.id              = (by_layer.size() == 1) ? g.id : ("L" + std::to_string(layer_id) + "_" + g.role);
             qu.parent_group_id = g.id;
@@ -783,6 +849,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             qu.is_mtp          = is_mtp_group;
             qu.is_token_embd   = (g.kind == FIT_ADVISOR_TENSOR_TOKEN_EMBD);
             qu.allow_cpu_only  = qu.is_token_embd;
+            qu.force_cpu_only  = is_ple_unit;
 
             if (g.kind == FIT_ADVISOR_TENSOR_FFN_EXPS && layer_id >= 0 && exp_pu_by_layer.count((uint32_t) layer_id)) {
                 qu.placement_unit = exp_pu_by_layer[(uint32_t) layer_id];
@@ -792,6 +859,7 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                 pu.layer          = n_layer_all;
                 pu.home_block     = -1;
                 pu.allow_cpu_only = true;
+                pu.force_cpu_only = is_ple_unit;
                 qu.placement_unit = (int) placement_units.size();
                 placement_units.push_back(pu);
             } else if (layer_id >= 0 && layer_id < (int32_t) inv.n_layer) {
@@ -805,19 +873,26 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
 
             for (const ggml_type q : q_choices) {
                 size_t sub_bytes = 0;
+                size_t milp_bytes = 0;
                 for (const size_t ti : t_indices) {
                     const auto & td = inv.tensors[ti];
                     const ggml_type eff = quant_advisor_effective_type(td.ne, td.quantizable, td.fixed_type, q);
-                    sub_bytes += quant_advisor_tensor_nbytes(td.ne, eff);
+                    const size_t tb = quant_advisor_tensor_nbytes(td.ne, eff);
+                    sub_bytes += tb;
+                    if (opts.ple_mmap && td.name.find("per_layer_token_embd") != std::string::npos) {
+                        milp_bytes += std::min<size_t>(tb, 128ull * MB);
+                    } else {
+                        milp_bytes += tb;
+                    }
                 }
                 group_quality_cost qc;
                 if (!is_mtp_group) {
                     const auto qit = cleaned_q.find(q);
-                    qc = (qit != cleaned_q.end()) ? qit->second : lookup_group_quality(anchor, g, q, opts.corpus_weights);
+                    qc = (qit != cleaned_q.end()) ? qit->second : lookup_group_quality(anchor, g, q, opts.corpus_weights, native_ceil);
                 }
                 fit_advisor_quant_option opt;
                 opt.type         = q;
-                opt.bytes        = sub_bytes;
+                opt.bytes        = milp_bytes;
                 opt.mean_kld     = qc.mean_kld  * elem_frac;
                 opt.p95_kld      = qc.p95_kld   * elem_frac;
                 opt.top1_drop    = qc.top1_drop * elem_frac;
@@ -1075,9 +1150,20 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         }
     }
 
+    // Compute true on-disk GGUF bytes across all active tensors (preserving full Engram/PLE size even when --ple-mmap caps MILP RAM!)
+    const fit_advisor_inventory inv_chosen = to_fit_inventory(inv, &rec.tensor_types);
+    size_t disk_total_bytes = 0;
+    for (const auto & t : inv_chosen.tensors) {
+        if (!use_mtp && t.layer >= (int32_t) inv.n_layer) {
+            continue;
+        }
+        disk_total_bytes += t.nbytes;
+    }
+    const size_t reported_total_bytes = disk_total_bytes > 0 ? disk_total_bytes : sol.total_bytes;
+
     const int64_t active_elems = use_mtp ? inv.total_elements() : inv.trunk_elements();
-    rec.predicted_bytes        = sol.total_bytes;
-    rec.predicted_bpw          = active_elems > 0 ? (8.0 * (double) sol.total_bytes / (double) active_elems) : 0.0;
+    rec.predicted_bytes        = reported_total_bytes;
+    rec.predicted_bpw          = active_elems > 0 ? (8.0 * (double) reported_total_bytes / (double) active_elems) : 0.0;
     rec.predicted_request_us   = sol.pred_req_us;
     rec.predicted_gen_tps      = sol.pred_gen_tps;
     rec.predicted_prompt_tps   = sol.pred_prompt_tps;
@@ -1086,7 +1172,6 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     rec.predicted_metrics.top1_drop = sol.pred_top1;
 
     // Emit unified server INI directly from sol.alloc via fit-advisor's emit.cpp!
-    const fit_advisor_inventory inv_chosen = to_fit_inventory(inv, &rec.tensor_types);
     const int64_t host_ram_total = cpu_dev ? cpu_dev->total_memory : 0;
     rec.quantize_cmd = build_quantize_cmd(rec, opts);
     rec.server_ini   = format_unified_server_ini(inv_chosen, device_bufts, sol.alloc, sol.host_bytes, host_ram_total, rec, opts);
@@ -1718,6 +1803,8 @@ bool quant_advisor_load_solve_config(const std::string & path, quant_advisor_sol
         if (j.contains("workload"))              { opts.workload = j["workload"].get<std::string>(); }
         if (j.contains("n_ctx"))                 { opts.n_ctx = j["n_ctx"].get<uint32_t>(); }
         if (j.contains("n_slots"))               { opts.n_slots = j["n_slots"].get<uint32_t>(); }
+        if (j.contains("concurrency"))           { opts.concurrency = j["concurrency"].get<uint32_t>(); }
+        if (j.contains("slot_duty_cycle"))       { opts.slot_duty_cycle = j["slot_duty_cycle"].get<double>(); }
         if (j.contains("ubatch_opts"))           { opts.ubatch_opts = j["ubatch_opts"].get<std::vector<uint32_t>>(); }
         if (j.contains("allow_mtp"))             { opts.allow_mtp = j["allow_mtp"].get<bool>(); }
         if (j.contains("max_mtp_depth"))         { opts.max_mtp_depth = j["max_mtp_depth"].get<uint32_t>(); }
@@ -1776,6 +1863,7 @@ bool quant_advisor_load_solve_config(const std::string & path, quant_advisor_sol
         if (j.contains("allow_load_mode"))       { opts.allow_load_mode = j["allow_load_mode"].get<bool>(); }
         if (j.contains("allowed_gpus"))          { opts.allowed_gpus = j["allowed_gpus"].get<std::vector<std::string>>(); }
         if (j.contains("gpu_only"))              { opts.gpu_only = j["gpu_only"].get<bool>(); }
+        if (j.contains("ple_mmap"))              { opts.ple_mmap = j["ple_mmap"].get<bool>(); }
         if (j.contains("reserve_ram_gib"))       { opts.reserve_ram_gib = j["reserve_ram_gib"].get<double>(); }
         if (j.contains("reserve_vram_gib"))      { opts.reserve_vram_gib = j["reserve_vram_gib"].get<double>(); }
         if (j.contains("per_gpu_reserve_gib"))   { opts.per_gpu_reserve_gib = j["per_gpu_reserve_gib"].get<std::map<std::string, double>>(); }
