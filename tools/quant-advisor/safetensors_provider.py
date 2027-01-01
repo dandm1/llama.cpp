@@ -246,6 +246,66 @@ def _closure_vars(fn: Any) -> dict[str, Any]:
     return out
 
 
+def read_streamed_mxfp4_raw(name: str, ti: Any, row0: int, nr: int) -> np.ndarray:
+    """Read raw ggml block_mxfp4 bytes for rows [row0, row0+nr) without decoding to FP32."""
+    ne0 = int(ti.shape[-1])
+    row_bytes = (ne0 // 32) * 17
+    want_end = row0 + nr
+    if nr <= 0:
+        return np.empty(0, dtype=np.uint8)
+    sb = ti.tensor
+    cvars = _closure_vars(sb._chunks)
+    pairs = cvars.get("pairs")
+    owner = cvars.get("self")
+    if (
+        isinstance(pairs, list)
+        and pairs
+        and owner is not None
+        and hasattr(owner, "repack_mxfp4_blocks")
+        and len(ti.shape) >= 3
+    ):
+        from conversion.base import LazyTorchTensor
+
+        rows_per_exp = int(ti.shape[-2])
+        e0 = row0 // rows_per_exp
+        e1 = (want_end - 1) // rows_per_exp
+        out = np.empty((nr, row_bytes), dtype=np.uint8)
+        dst_pos = 0
+        for ei in range(e0, e1 + 1):
+            w_fn, s_fn = pairs[ei]
+            packed = owner.repack_mxfp4_blocks(LazyTorchTensor.to_eager(w_fn()), LazyTorchTensor.to_eager(s_fn()))
+            packed_2d = np.ascontiguousarray(packed, dtype=np.uint8).reshape(rows_per_exp, row_bytes)
+            exp_start = ei * rows_per_exp
+            ov0 = max(row0, exp_start)
+            ov1 = min(want_end, exp_start + rows_per_exp)
+            take = ov1 - ov0
+            out[dst_pos : dst_pos + take] = packed_2d[ov0 - exp_start : ov1 - exp_start]
+            dst_pos += take
+        if dst_pos != nr:
+            raise RuntimeError(f"_StreamedBytes raw MXFP4 {name}: got {dst_pos} rows, expected {nr}")
+        return out.reshape(-1)
+
+    out = np.empty((nr, row_bytes), dtype=np.uint8)
+    cur_row = 0
+    dst_pos = 0
+    for chunk in sb._chunks():
+        ch_u8 = np.ascontiguousarray(chunk, dtype=np.uint8).reshape(-1, row_bytes)
+        c_rows = int(ch_u8.shape[0])
+        c_end = cur_row + c_rows
+        if c_end > row0 and cur_row < want_end:
+            ov0 = max(row0, cur_row)
+            ov1 = min(want_end, c_end)
+            take = ov1 - ov0
+            out[dst_pos : dst_pos + take] = ch_u8[ov0 - cur_row : ov1 - cur_row]
+            dst_pos += take
+        cur_row = c_end
+        if dst_pos >= nr:
+            break
+    if dst_pos != nr:
+        raise RuntimeError(f"_StreamedBytes raw MXFP4 {name}: got {dst_pos} rows, expected {nr}")
+    return out.reshape(-1)
+
+
 def read_streamed_bytes_f32(name: str, ti: Any, row0: int, nr: int) -> np.ndarray:
     """Read rows [row0, row0+nr) from a _StreamedBytes tensor without materializing the full tensor.
     Supports direct O(nr) shard seeking for DeepSeek-V4.1 Engram tables and MXFP4 expert stacks."""
@@ -470,8 +530,10 @@ def main() -> int:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from cuda_quant_bridge import (
+        QA_CUDA_SRC_BF16,
         QA_CUDA_SRC_F32,
         QA_CUDA_SRC_FP8_BLOCK128,
+        QA_CUDA_SRC_MXFP4,
         QA_CUDA_SRC_MXFP8,
         NativeSource,
         extract_native_source,
@@ -778,11 +840,25 @@ def main() -> int:
                         if cur_b >= TRIM_THRESHOLD_BYTES:
                             _malloc_trim()
                 elif is_streamed_bytes(ti.tensor):
-                    view = read_streamed_bytes_f32(name, ti, row0, nr)
-                    mv = memoryview(view).cast("B")
-                    _send_native_payload(QA_CUDA_SRC_F32, mv, b"")
-                    mv.release()
-                    del view
+                    if ti.dtype == gguf.GGMLQuantizationType.MXFP4:
+                        raw_u8 = read_streamed_mxfp4_raw(name, ti, row0, nr)
+                        mv = memoryview(raw_u8).cast("B")
+                        _send_native_payload(QA_CUDA_SRC_MXFP4, mv, b"")
+                        mv.release()
+                        del raw_u8
+                    elif ti.dtype == gguf.GGMLQuantizationType.BF16:
+                        view_f32 = read_streamed_bytes_f32(name, ti, row0, nr)
+                        view_bf16 = torch.from_numpy(view_f32).to(torch.bfloat16).view(torch.uint8).numpy().reshape(-1)
+                        mv = memoryview(view_bf16).cast("B")
+                        _send_native_payload(QA_CUDA_SRC_BF16, mv, b"")
+                        mv.release()
+                        del view_f32, view_bf16
+                    else:
+                        view = read_streamed_bytes_f32(name, ti, row0, nr)
+                        mv = memoryview(view).cast("B")
+                        _send_native_payload(QA_CUDA_SRC_F32, mv, b"")
+                        mv.release()
+                        del view
                 elif isinstance(ti.tensor, gguf.LazyChunkedTensor):
                     # Stream only the requested [row0, row0+nr) slice without loading all shards into RAM!
                     view = _read_lazy_chunked_f32(name, ti.tensor, row0, nr)

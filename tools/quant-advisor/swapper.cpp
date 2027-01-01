@@ -587,12 +587,13 @@ bool quant_advisor_source_index::read_rows_f32(const std::string & name, int64_t
     if (const auto cit = native_cache.find(name); cit != native_cache.end() && cit->second.n_rows > 0) {
         const auto & ce = cit->second;
         if (row0 >= 0 && row0 + nr <= ce.n_rows &&
-            (ce.fmt == QA_CUDA_SRC_F32 || ce.fmt == QA_CUDA_SRC_BF16 || ce.fmt == QA_CUDA_SRC_F16)) {
+            (ce.fmt == QA_CUDA_SRC_F32 || ce.fmt == QA_CUDA_SRC_BF16 || ce.fmt == QA_CUDA_SRC_F16 || ce.fmt == QA_CUDA_SRC_MXFP4)) {
             const size_t row_b = ce.data.size() / (size_t) ce.n_rows;
             const uint8_t * ptr = ce.data.data() + (size_t) row0 * row_b;
-            const ggml_type src_t = ce.fmt == QA_CUDA_SRC_BF16 ? GGML_TYPE_BF16
-                                  : ce.fmt == QA_CUDA_SRC_F16  ? GGML_TYPE_F16
-                                                               : GGML_TYPE_F32;
+            const ggml_type src_t = ce.fmt == QA_CUDA_SRC_BF16  ? GGML_TYPE_BF16
+                                  : ce.fmt == QA_CUDA_SRC_F16   ? GGML_TYPE_F16
+                                  : ce.fmt == QA_CUDA_SRC_MXFP4 ? GGML_TYPE_MXFP4
+                                                                : GGML_TYPE_F32;
             dequantize_to_f32(src_t, ptr, f32_out.data(), ne);
             return true;
         }
@@ -728,8 +729,8 @@ bool quant_advisor_source_index::read_rows_native(const std::string & name,
 #endif
     }
 
-    // Direct GGUF native fast path for F32 / BF16 / F16 (avoids CPU dequantization!)
-    if (st->type == GGML_TYPE_F32 || st->type == GGML_TYPE_BF16 || st->type == GGML_TYPE_F16) {
+    // Direct GGUF native fast path for F32 / BF16 / F16 / MXFP4 (avoids CPU dequantization!)
+    if (st->type == GGML_TYPE_F32 || st->type == GGML_TYPE_BF16 || st->type == GGML_TYPE_F16 || st->type == GGML_TYPE_MXFP4) {
         std::ifstream fin(st->path, std::ios::binary);
         if (!fin) {
             err = "cannot open source shard: " + st->path;
@@ -739,9 +740,10 @@ bool quant_advisor_source_index::read_rows_native(const std::string & name,
             err = "failed reading native rows of " + name + " from " + st->path;
             return false;
         }
-        fmt_out = (st->type == GGML_TYPE_BF16) ? QA_CUDA_SRC_BF16
-                : (st->type == GGML_TYPE_F16)  ? QA_CUDA_SRC_F16
-                                               : QA_CUDA_SRC_F32;
+        fmt_out = (st->type == GGML_TYPE_BF16)  ? QA_CUDA_SRC_BF16
+                : (st->type == GGML_TYPE_F16)   ? QA_CUDA_SRC_F16
+                : (st->type == GGML_TYPE_MXFP4) ? QA_CUDA_SRC_MXFP4
+                                                : QA_CUDA_SRC_F32;
         return true;
     }
 
@@ -1022,6 +1024,20 @@ bool restore_saved_entry(quant_advisor_saved_tensor & sv,
     if (!sv.tensor) {
         return true;
     }
+    if (sv.sparse_rows) {
+        const size_t row_bytes = ggml_row_size(sv.tensor->type, sv.tensor->ne[0]);
+        uint8_t * dst_base = (uint8_t *) sv.tensor->data;
+        if (dst_base && sv.sparse_orig_bytes.size() == sv.sparse_row_ids.size() * row_bytes) {
+            for (size_t k = 0; k < sv.sparse_row_ids.size(); ++k) {
+                std::memcpy(dst_base + (size_t) sv.sparse_row_ids[k] * row_bytes,
+                            sv.sparse_orig_bytes.data() + k * row_bytes,
+                            row_bytes);
+            }
+        }
+        sv.sparse_row_ids.clear();
+        sv.sparse_orig_bytes.clear();
+        return true;
+    }
     if (sv.in_place) {
         if (source) {
             const auto * st = source->find(sv.src_name);
@@ -1096,7 +1112,8 @@ bool swap_single_tensor(const llama_model * model,
                         const std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> & replace_owned_buffer,
                         quant_advisor_swap_scratch & scratch,
                         const std::string & prefetch_next = "",
-                        std::map<ggml_tensor *, quant_advisor_saved_tensor> * carried_evictions = nullptr) {
+                        std::map<ggml_tensor *, quant_advisor_saved_tensor> * carried_evictions = nullptr,
+                        const std::vector<int64_t> * sparse_rows_ptr = nullptr) {
     const auto * st = src.find(name);
     if (!st) {
         err = "swapper: source tensor missing in index: " + name;
@@ -1112,6 +1129,94 @@ bool swap_single_tensor(const llama_model * model,
     const int64_t n_rows          = st->ne[1] * st->ne[2] * st->ne[3];
     const size_t  q_row_bytes     = ggml_row_size(eff_type, n_per_row);
     const size_t  q_total_bytes   = q_row_bytes * (size_t) n_rows;
+
+    // Sparse active-row in-place fake-quant fast path for giant host-RAM lookup tables (e.g. 195 GiB Engram PLE):
+    // quantizes and patches ONLY the exact active rows touched by the probe tokens (~10-50k rows vs 768M rows),
+    // reducing swap RAM from ~300 GiB to ~12 MiB and swap latency from minutes to ~20 ms.
+    const bool force_sparse = (std::getenv("QA_FORCE_SPARSE_PLE") != nullptr && std::atoi(std::getenv("QA_FORCE_SPARSE_PLE")) != 0);
+    if (sparse_rows_ptr && !sparse_rows_ptr->empty() && copies.size() == 1 &&
+        (q_total_bytes > (256ull * 1024 * 1024) || force_sparse)) {
+        ggml_tensor * t = copies[0];
+        const bool host_ok = t && t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+        const bool type_ok = host_ok && (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_BF16 ||
+                                         t->type == GGML_TYPE_F16  || t->type == GGML_TYPE_F32);
+        if (type_ok) {
+            std::vector<int64_t> active;
+            active.reserve(sparse_rows_ptr->size());
+            for (int64_t r : *sparse_rows_ptr) {
+                if (r >= 0 && r < n_rows) {
+                    active.push_back(r);
+                }
+            }
+            if (!active.empty()) {
+                const size_t orig_row_bytes = ggml_row_size(t->type, n_per_row);
+                const size_t K = active.size();
+                uint8_t * base = (uint8_t *) t->data;
+
+                quant_advisor_saved_tensor sv;
+                sv.tensor      = t;
+                sv.in_place    = true;
+                sv.sparse_rows = true;
+                sv.src_name    = name;
+                sv.sparse_row_ids = std::move(active);
+                sv.sparse_orig_bytes.resize(K * orig_row_bytes);
+
+                std::vector<float> f32_rows(K * (size_t) n_per_row);
+                for (size_t k = 0; k < K; ++k) {
+                    const uint8_t * src_row = base + (size_t) sv.sparse_row_ids[k] * orig_row_bytes;
+                    std::memcpy(sv.sparse_orig_bytes.data() + k * orig_row_bytes, src_row, orig_row_bytes);
+                    dequantize_to_f32(t->type, src_row, f32_rows.data() + k * (size_t) n_per_row, n_per_row);
+                }
+
+                std::vector<uint8_t> q_rows(K * q_row_bytes);
+                if (eff_type == GGML_TYPE_F32 || eff_type == GGML_TYPE_BF16 || eff_type == GGML_TYPE_F16) {
+                    convert_from_f32(eff_type, f32_rows.data(), q_rows.data(), (int64_t) K * n_per_row);
+                } else {
+                    ggml_quantize_init(eff_type);
+                    const std::vector<float> ones((size_t) n_per_row, 1.0f);
+                    const int64_t r_per_job = std::max<int64_t>(1, ((int64_t) K + nt - 1) / std::max(1, nt));
+                    const int n_jobs = (int) (((int64_t) K + r_per_job - 1) / r_per_job);
+                    parallel_for_range(n_jobs, nt, [&](int j) {
+                        const int64_t r0 = (int64_t) j * r_per_job;
+                        const int64_t r1 = std::min<int64_t>((int64_t) K, r0 + r_per_job);
+                        if (r0 < r1) {
+                            ggml_quantize_chunk(eff_type, f32_rows.data(), q_rows.data(), r0 * n_per_row, r1 - r0, n_per_row, ones.data());
+                        }
+                    });
+                }
+
+                dequantize_to_f32(eff_type, q_rows.data(), f32_rows.data(), (int64_t) K * n_per_row);
+
+                std::vector<uint8_t> re_rows(K * orig_row_bytes);
+                if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) {
+                    convert_from_f32(t->type, f32_rows.data(), re_rows.data(), (int64_t) K * n_per_row);
+                } else {
+                    ggml_quantize_init(t->type);
+                    const std::vector<float> ones((size_t) n_per_row, 1.0f);
+                    const int64_t r_per_job = std::max<int64_t>(1, ((int64_t) K + nt - 1) / std::max(1, nt));
+                    const int n_jobs = (int) (((int64_t) K + r_per_job - 1) / r_per_job);
+                    parallel_for_range(n_jobs, nt, [&](int j) {
+                        const int64_t r0 = (int64_t) j * r_per_job;
+                        const int64_t r1 = std::min<int64_t>((int64_t) K, r0 + r_per_job);
+                        if (r0 < r1) {
+                            ggml_quantize_chunk(t->type, f32_rows.data(), re_rows.data(), r0 * n_per_row, r1 - r0, n_per_row, ones.data());
+                        }
+                    });
+                }
+
+                for (size_t k = 0; k < K; ++k) {
+                    std::memcpy(base + (size_t) sv.sparse_row_ids[k] * orig_row_bytes,
+                                re_rows.data() + k * orig_row_bytes,
+                                orig_row_bytes);
+                }
+                LOG_INF("swapper: sparse-row fake-quant %s -> %s (%zu / %lld active rows, %.1f MiB backup)\n",
+                        name.c_str(), ggml_type_name(eff_type), K, (long long) n_rows,
+                        (double) sv.sparse_orig_bytes.size() / (1024.0 * 1024.0));
+                saved.push_back(std::move(sv));
+                return true;
+            }
+        }
+    }
 
     std::vector<float> imp = imat ? imat->importance_for(name) : std::vector<float>{};
     const int64_t n_experts = std::max<int64_t>(1, st->ne[2] * st->ne[3]);
@@ -1130,7 +1235,33 @@ bool swap_single_tensor(const llama_model * model,
 
     // Unquantized float fast path (F32 / BF16 / F16 — supports native float windows & baselines without forcing Q8_0!)
     bool used_cuda = false;
-    if (eff_type == GGML_TYPE_F32 || eff_type == GGML_TYPE_BF16 || eff_type == GGML_TYPE_F16) {
+    if (eff_type == GGML_TYPE_MXFP4) {
+        // Native MXFP4 exact passthrough (avoids decode+re-encode roundtrip when restoring or probing mxfp4 on MXFP4 weights)
+        const auto * cached_nat = src.find_native_cache(name);
+        if (cached_nat && cached_nat->fmt == QA_CUDA_SRC_MXFP4 &&
+            cached_nat->n_rows == n_rows && cached_nat->ne0 == n_per_row &&
+            cached_nat->data.size() >= q_total_bytes) {
+            std::memcpy(quantized_all, cached_nat->data.data(), q_total_bytes);
+            if (!prefetch_next.empty()) {
+                src.prefetch(prefetch_next);
+            }
+            used_cuda = true;
+        } else {
+            int src_fmt = QA_CUDA_SRC_F32;
+            std::vector<uint8_t> & nat_data   = scratch.nat_data;
+            std::vector<uint8_t> & nat_scales = scratch.nat_scales;
+            std::string nat_err;
+            if (src.read_rows_native(name, 0, n_rows, src_fmt, nat_data, nat_scales, nat_err) &&
+                src_fmt == QA_CUDA_SRC_MXFP4 && nat_data.size() >= q_total_bytes) {
+                std::memcpy(quantized_all, nat_data.data(), q_total_bytes);
+                if (!prefetch_next.empty()) {
+                    src.prefetch(prefetch_next);
+                }
+                used_cuda = true;
+            }
+        }
+    }
+    if (!used_cuda && (eff_type == GGML_TYPE_F32 || eff_type == GGML_TYPE_BF16 || eff_type == GGML_TYPE_F16)) {
         int src_fmt = QA_CUDA_SRC_F32;
         std::vector<uint8_t> & nat_data   = scratch.nat_data;
         std::vector<uint8_t> & nat_scales = scratch.nat_scales;
@@ -1166,7 +1297,8 @@ bool swap_single_tensor(const llama_model * model,
     if (!used_cuda && qa_cuda_quant_available() > 0 && qa_cuda_quant_supports_type((int) eff_type)) {
         // Zero-copy fast path when full native tensor is already resident in host-RAM native_cache
         const auto * cached_nat = src.find_native_cache(name);
-        if (cached_nat && cached_nat->n_rows == n_rows && cached_nat->ne0 == n_per_row) {
+        if (cached_nat && cached_nat->fmt != QA_CUDA_SRC_MXFP4 &&
+            cached_nat->n_rows == n_rows && cached_nat->ne0 == n_per_row) {
             const int rc = qa_cuda_quantize_rows(
                 (int) eff_type,
                 cached_nat->fmt,
@@ -1210,11 +1342,35 @@ bool swap_single_tensor(const llama_model * model,
             const int64_t im_exp = imat_ptr ? std::max<int64_t>(1, n_experts - exp0) : 0;
             uint8_t * dst_slice  = quantized_all + (size_t) row0 * q_row_bytes;
 
+            const void    * cuda_src_ptr = nat_data.data();
+            const uint8_t * cuda_scl_ptr = nat_scales.empty() ? nullptr : nat_scales.data();
+            int          cuda_src_fmt = src_fmt;
+            if (src_fmt == QA_CUDA_SRC_MXFP4) {
+                f32_buf.resize((size_t) nr * (size_t) n_per_row);
+                const size_t src_row_bytes = ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+                const int64_t r_per_job = std::max<int64_t>(1, (nr + nt - 1) / std::max(1, nt));
+                const int n_jobs = (int) ((nr + r_per_job - 1) / r_per_job);
+                parallel_for_range(n_jobs, nt, [&](int j) {
+                    const int64_t r0 = (int64_t) j * r_per_job;
+                    const int64_t r1 = std::min(nr, r0 + r_per_job);
+                    if (r0 < r1) {
+                        dequantize_to_f32(
+                            GGML_TYPE_MXFP4,
+                            nat_data.data() + (size_t) r0 * src_row_bytes,
+                            f32_buf.data() + (size_t) r0 * (size_t) n_per_row,
+                            (r1 - r0) * n_per_row);
+                    }
+                });
+                cuda_src_ptr = f32_buf.data();
+                cuda_scl_ptr = nullptr;
+                cuda_src_fmt = QA_CUDA_SRC_F32;
+            }
+
             const int rc = qa_cuda_quantize_rows(
                 (int) eff_type,
-                src_fmt,
-                nat_data.data(),
-                nat_scales.empty() ? nullptr : nat_scales.data(),
+                cuda_src_fmt,
+                cuda_src_ptr,
+                cuda_scl_ptr,
                 dst_slice,
                 nr,
                 n_per_row,
@@ -1491,7 +1647,9 @@ bool quant_advisor_swap_guard::apply(const llama_model * model,
     for (size_t i = 0; i < to_swap.size(); ++i) {
         const auto & [name, eff_type] = to_swap[i];
         const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, replace_owned_buffer, scratch, next_name)) {
+        const auto sit = sparse_active_rows.find(name);
+        const std::vector<int64_t> * srows = (sit != sparse_active_rows.end()) ? &sit->second : nullptr;
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, types_changed, err, replace_owned_buffer, scratch, next_name, nullptr, srows)) {
             restore(err);
             return false;
         }
@@ -1607,8 +1765,10 @@ bool quant_advisor_swap_guard::apply_delta(const llama_model * model,
     for (size_t i = 0; i < to_swap.size(); ++i) {
         const auto & [name, eff_type] = to_swap[i];
         const std::string next_name = (i + 1 < to_swap.size()) ? to_swap[i + 1].first : std::string{};
+        const auto sit = sparse_active_rows.find(name);
+        const std::vector<int64_t> * srows = (sit != sparse_active_rows.end()) ? &sit->second : nullptr;
         bool local_changed = false;
-        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, replace_owned_buffer, scratch, next_name, &carried_evictions)) {
+        if (!swap_single_tensor(model, src, imat, name, eff_type, nt, saved, local_changed, err, replace_owned_buffer, scratch, next_name, &carried_evictions, srows)) {
             for (auto & [_, cev] : carried_evictions) {
                 std::string ce_err;
                 restore_saved_entry(cev, source, replace_owned_buffer, ce_err);

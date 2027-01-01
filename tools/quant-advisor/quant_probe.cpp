@@ -1854,16 +1854,58 @@ static bool quant_advisor_profile_with_session(const quant_advisor_profile_optio
         out.corpora.push_back(rc.label);
     }
 
-    // Record anchor baseline bpw and actual whole-model metrics
+    // Record anchor baseline bpw and actual whole-model metrics.
+    // If the model has a per_layer_token_embd table (e.g. DeepSeek-V4.1 195 GiB Engram),
+    // capture the exact GET_ROWS row indices touched by the probe tokens on this pass so
+    // swap_single_tensor can fake-quantize ONLY those active rows (~12 MiB vs 300 GiB!).
+    std::set<int64_t> ple_rows;
+    bool tracking_ple = false;
+    std::string ple_tensor_name;
+    if (sess.stream_model) {
+        for (const auto & td : inv.tensors) {
+            if (td.quantizable && td.name.find("per_layer_token_embd") != std::string::npos) {
+                ple_tensor_name = td.name;
+                break;
+            }
+        }
+        if (!ple_tensor_name.empty()) {
+            sess.stream_model->ple_row_tracker = &ple_rows;
+            tracking_ple = true;
+            if (!sess.cparams.cb_eval) {
+                if (!sess.rebuild_context(sess.cparams.type_k, sess.cparams.type_v, err)) {
+                    sess.stream_model->ple_row_tracker = nullptr;
+                    return false;
+                }
+            }
+        }
+    }
     if (!sess.evaluate_current(anchor->base_metrics, err)) {
+        if (tracking_ple) {
+            sess.stream_model->ple_row_tracker = nullptr;
+        }
         return false;
+    }
+    if (tracking_ple) {
+        sess.stream_model->ple_row_tracker = nullptr;
+        if (!ple_rows.empty()) {
+            sess.active_guard.sparse_active_rows[ple_tensor_name].assign(ple_rows.begin(), ple_rows.end());
+            LOG_INF("%s: captured %zu unique active GET_ROWS indices for %s\n",
+                    __func__, ple_rows.size(), ple_tensor_name.c_str());
+        }
     }
     size_t anchor_bytes = 0;
     for (const auto & g : inv.groups) {
         ggml_type gtype = g.pinned ? g.pinned_type : GGML_TYPE_F16;
         if (!g.tensor_indices.empty()) {
-            const auto & first_name = inv.tensors[g.tensor_indices.front()].name;
-            const auto copies = llama_quant_get_tensors(sess.model, first_name.c_str());
+            size_t rep_ti = g.tensor_indices.front();
+            for (const size_t ti : g.tensor_indices) {
+                if (inv.tensors[ti].quantizable) {
+                    rep_ti = ti;
+                    break;
+                }
+            }
+            const auto & rep_name = inv.tensors[rep_ti].name;
+            const auto copies = llama_quant_get_tensors(sess.model, rep_name.c_str());
             if (!copies.empty()) {
                 gtype = copies.front()->type;
             }

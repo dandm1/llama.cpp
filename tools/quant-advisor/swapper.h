@@ -134,6 +134,10 @@ struct quant_advisor_saved_tensor {
     bool                       evicted_orig      = false;
     ggml_backend_buffer_type_t evicted_orig_buft = nullptr;
     std::vector<uint8_t>       evicted_orig_bytes;
+    // Sparse active-row in-place fake-quant backup (for giant host-RAM tables like 195 GiB Engram PLE)
+    bool                       sparse_rows = false;
+    std::vector<int64_t>       sparse_row_ids;
+    std::vector<uint8_t>       sparse_orig_bytes;
 };
 
 struct quant_advisor_raw_scratch {
@@ -168,6 +172,8 @@ struct quant_advisor_swap_guard {
     quant_advisor_swap_scratch              scratch;
     // Optional callback into quant_advisor_stream_model::replace_standalone_buffer for VRAM eviction
     std::function<bool(ggml_backend_buffer_t, ggml_backend_buffer_t)> replace_owned_buffer;
+    // Optional active row indices for giant sparse lookup tables (e.g. per_layer_token_embd.weight)
+    std::map<std::string, std::vector<int64_t>> sparse_active_rows;
 
     quant_advisor_swap_guard() = default;
     ~quant_advisor_swap_guard();

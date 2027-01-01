@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -132,6 +133,8 @@ struct quant_advisor_stream_model {
 
     // Optional composed imatrix collector invoked during the same eval callback
     quant_advisor_imatrix_collector *       imatrix_collector = nullptr;
+    // Optional tracker collecting exact GET_ROWS row indices accessed on per_layer_token_embd
+    std::set<int64_t> *                     ple_row_tracker = nullptr;
     std::string                             stream_error;
     int64_t                                 pass_start_us = 0;
     size_t                                  pass_lru_hits = 0;

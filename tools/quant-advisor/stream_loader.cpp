@@ -195,7 +195,7 @@ ggml_type quant_advisor_resolve_baseline_type(const std::string & requested,
             std::vector<uint8_t> d, s;
             std::string ignore;
             if (src.read_rows_native(name, 0, 1, fmt, d, s, ignore)) {
-                if (fmt == QA_CUDA_SRC_MXFP8 || fmt == QA_CUDA_SRC_FP8_BLOCK128) { return GGML_TYPE_Q8_0; }
+                if (fmt == QA_CUDA_SRC_MXFP8 || fmt == QA_CUDA_SRC_FP8_BLOCK128 || fmt == QA_CUDA_SRC_MXFP4) { return GGML_TYPE_Q8_0; }
                 if (fmt == QA_CUDA_SRC_BF16)  { return GGML_TYPE_BF16; }
                 if (fmt == QA_CUDA_SRC_F16)   { return GGML_TYPE_F16;  }
                 if (fmt == QA_CUDA_SRC_F32)   { saw_f32 = true; }
@@ -341,6 +341,43 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
         return true;
     }
 
+    // Fast path 0b: Bit-exact native MXFP4 passthrough (e.g. DeepSeek-V4.1 269 GiB routed experts:
+    // zero FP32 decode, zero CPU re-quantization!)
+    if (target_type == GGML_TYPE_MXFP4) {
+        std::vector<uint8_t> local_nat_data;
+        std::vector<uint8_t> local_nat_scales;
+        std::vector<uint8_t> & nat_data   = scratch_data   ? *scratch_data   : local_nat_data;
+        std::vector<uint8_t> & nat_scales = scratch_scales ? *scratch_scales : local_nat_scales;
+        const int64_t slice_rows = std::max<int64_t>(1, (int64_t) ((512ull * 1024 * 1024) / std::max<size_t>(1, row_bytes)));
+        bool all_native = true;
+        for (int64_t r0 = 0; r0 < n_rows; r0 += slice_rows) {
+            const int64_t nr = std::min(slice_rows, n_rows - r0);
+            int fmt = QA_CUDA_SRC_F32;
+            std::string nat_err;
+            const auto t_r0 = std::chrono::steady_clock::now();
+            const bool ok = src.read_rows_native(name, r0, nr, fmt, nat_data, nat_scales, nat_err);
+            const auto t_r1 = std::chrono::steady_clock::now();
+            if (stats) {
+                stats->read_ipc_sec += std::chrono::duration<double>(t_r1 - t_r0).count();
+            }
+            if (r0 == 0 && !prefetch_next.empty()) {
+                src.prefetch(prefetch_next);
+            }
+            const size_t dst_bytes = (size_t) nr * row_bytes;
+            if (!ok || fmt != QA_CUDA_SRC_MXFP4 || nat_data.size() < dst_bytes) {
+                all_native = false;
+                break;
+            }
+            std::memcpy(out_bytes.data() + (size_t) r0 * row_bytes, nat_data.data(), dst_bytes);
+        }
+        if (all_native) {
+            if (stats) {
+                stats->n_native_fast++;
+            }
+            return true;
+        }
+    }
+
     // Fast path 1: Native CUDA quantization (supports MXFP8/BF16/F16/F32 directly -> Q8_0/Q2_K..Q6_K/IQ4_*)
     std::vector<float> imat_vec;
     const float * imat_ptr = nullptr;
@@ -389,11 +426,32 @@ bool quant_advisor_materialize_tensor(const quant_advisor_source_index & src,
             const int64_t im_exp = imat_ptr ? std::max<int64_t>(1, n_experts - exp0) : 0;
             uint8_t * dst_slice  = out_bytes.data() + (size_t) r0 * row_bytes;
             const auto t_q0 = std::chrono::steady_clock::now();
+            std::vector<float> mxfp4_f32;
+            const void * q_in_ptr = nat_data.data();
+            const uint8_t * q_sc_ptr = nat_scales.empty() ? nullptr : nat_scales.data();
+            int q_in_fmt = src_fmt;
+            if (src_fmt == QA_CUDA_SRC_MXFP4) {
+                const auto * mx_traits = ggml_get_type_traits(GGML_TYPE_MXFP4);
+                const size_t mx_rb = ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+                mxfp4_f32.resize((size_t) nr * (size_t) n_per_row);
+                const int64_t chunk = std::max<int64_t>(1, nr / nt);
+                const int n_jobs = (int) ((nr + chunk - 1) / chunk);
+                parallel_for_sl(n_jobs, nt, [&](int j) {
+                    const int64_t s0 = (int64_t) j * chunk;
+                    const int64_t sn = std::min(chunk, nr - s0);
+                    if (sn > 0 && mx_traits && mx_traits->to_float) {
+                        mx_traits->to_float(nat_data.data() + (size_t) s0 * mx_rb, mxfp4_f32.data() + (size_t) s0 * (size_t) n_per_row, sn * n_per_row);
+                    }
+                });
+                q_in_ptr = mxfp4_f32.data();
+                q_sc_ptr = nullptr;
+                q_in_fmt = QA_CUDA_SRC_F32;
+            }
             const int rc = qa_cuda_quantize_rows(
                 (int) target_type,
-                src_fmt,
-                nat_data.data(),
-                nat_scales.empty() ? nullptr : nat_scales.data(),
+                q_in_fmt,
+                q_in_ptr,
+                q_sc_ptr,
                 dst_slice,
                 nr,
                 n_per_row,
@@ -725,6 +783,84 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         ti.t->data   = ggml_backend_buffer_get_base(buf);
         ggml_backend_buffer_init_tensor(buf, ti.t);
 
+        // Stream giant CPU-resident tables (e.g. DeepSeek-V4.1 195 GiB Q8_0 per_layer_token_embd)
+        // directly into ti.t->data in <=512 MiB row slices so load_out_scratch never doubles RAM usage!
+        const bool is_ple = (ti.name.find("per_layer_token_embd") != std::string::npos);
+        if (is_ple && ggml_backend_buffer_is_host(buf) && ti.nbytes > (256ull * 1024 * 1024)) {
+            const int64_t n_per_row = ti.t->ne[0];
+            const int64_t n_rows    = ti.t->ne[1] * ti.t->ne[2] * ti.t->ne[3];
+            const size_t  row_b     = ggml_row_size(ti.t->type, n_per_row);
+            const int64_t slice_r   = std::max<int64_t>(1, (int64_t) ((512ull * 1024 * 1024) / std::max<size_t>(1, (size_t) n_per_row * 4)));
+            uint8_t * base_dst      = static_cast<uint8_t *>(ti.t->data);
+            const bool can_cuda     = qa_cuda_quant_available() && qa_cuda_quant_supports_type((int) ti.t->type);
+            if (!can_cuda && ggml_is_quantized(ti.t->type)) {
+                ggml_quantize_init(ti.t->type);
+            }
+            const std::vector<float> ones((size_t) n_per_row, 1.0f);
+            std::vector<float> f32_tmp;
+            const auto t_ple0 = std::chrono::steady_clock::now();
+            for (int64_t r0 = 0; r0 < n_rows; r0 += slice_r) {
+                const int64_t nr = std::min(slice_r, n_rows - r0);
+                uint8_t * dst_p  = base_dst + (size_t) r0 * row_b;
+                int src_fmt      = QA_CUDA_SRC_F32;
+                const auto tr0   = std::chrono::steady_clock::now();
+                if (!src_ref->read_rows_native(ti.name, r0, nr, src_fmt, load_nat_data_scratch, load_nat_scales_scratch, err)) {
+                    return false;
+                }
+                load_stats.read_ipc_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+                const auto tq0 = std::chrono::steady_clock::now();
+                bool done = false;
+                if (is_unquantized_float(ti.t->type)) {
+                    const size_t nb = (size_t) nr * row_b;
+                    if (((ti.t->type == GGML_TYPE_BF16 && src_fmt == QA_CUDA_SRC_BF16) ||
+                         (ti.t->type == GGML_TYPE_F16  && src_fmt == QA_CUDA_SRC_F16)  ||
+                         (ti.t->type == GGML_TYPE_F32  && src_fmt == QA_CUDA_SRC_F32)) && load_nat_data_scratch.size() >= nb) {
+                        std::memcpy(dst_p, load_nat_data_scratch.data(), nb);
+                        done = true;
+                    }
+                } else if (can_cuda && src_fmt != QA_CUDA_SRC_MXFP4) {
+                    const int rc = qa_cuda_quantize_rows(
+                        (int) ti.t->type, src_fmt, load_nat_data_scratch.data(),
+                        load_nat_scales_scratch.empty() ? nullptr : load_nat_scales_scratch.data(),
+                        dst_p, nr, n_per_row, nr, nullptr, 0, 256);
+                    if (rc == 0) {
+                        done = true;
+                    }
+                }
+                if (!done) {
+                    if (!src_ref->read_rows_f32(ti.name, r0, nr, f32_tmp, err)) {
+                        return false;
+                    }
+                    if (ti.t->type == GGML_TYPE_F32) {
+                        std::memcpy(dst_p, f32_tmp.data(), (size_t) nr * row_b);
+                    } else if (ti.t->type == GGML_TYPE_BF16) {
+                        ggml_fp32_to_bf16_row(f32_tmp.data(), (ggml_bf16_t *) dst_p, nr * n_per_row);
+                    } else if (ti.t->type == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(f32_tmp.data(), (ggml_fp16_t *) dst_p, nr * n_per_row);
+                    } else {
+                        const int64_t chunk = std::max<int64_t>(1, nr / n_threads);
+                        const int n_jobs = (int) ((nr + chunk - 1) / chunk);
+                        parallel_for_sl(n_jobs, n_threads, [&](int j) {
+                            const int64_t s0 = (int64_t) j * chunk;
+                            const int64_t sn = std::min(chunk, nr - s0);
+                            if (sn > 0) {
+                                ggml_quantize_chunk(ti.t->type, f32_tmp.data(), dst_p, s0 * n_per_row, sn, n_per_row, ones.data());
+                            }
+                        });
+                    }
+                }
+                load_stats.quant_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count();
+                if (((r0 / slice_r) % 32) == 0 || r0 + nr >= n_rows) {
+                    const double el = std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ple0).count());
+                    const double gb = (double) ((size_t) (r0 + nr) * row_b) / (1024.0 * 1024.0 * 1024.0);
+                    LOG_INF("%s: streamed %s %.1f / %.1f GiB directly to CPU RAM (%.2f GiB/s)\n",
+                        __func__, ti.name.c_str(), gb, (double) ti.nbytes / (1024.0 * 1024.0 * 1024.0), gb / el);
+                }
+            }
+            load_stats.n_native_fast++;
+            return true;
+        }
+
         if (!quant_advisor_materialize_tensor(*src_ref, imat_ref, ti.name, ti.t->ne, ti.t->type,
                                               load_out_scratch, err, n_threads, prefetch_next,
                                               &load_nat_data_scratch, &load_nat_scales_scratch, &load_stats)) {
@@ -868,7 +1004,8 @@ bool quant_advisor_stream_model::load(const quant_advisor_stream_options & opts,
         const std::string next_name = (i + 1 < fixed_order.size())
             ? fixed_order[i + 1]->name
             : ((tier != QUANT_ADVISOR_TIER_RING_STREAM && !moe_order.empty()) ? moe_order.front()->name : std::string{});
-        ggml_backend_buffer_type_t buft = pick_buft(ti.nbytes + 256, /*prefer_gpu=*/true);
+        const bool is_ple = (ti.name.find("per_layer_token_embd") != std::string::npos);
+        ggml_backend_buffer_type_t buft = pick_buft(ti.nbytes + 256, /*prefer_gpu=*/!is_ple);
         if (!alloc_and_fill_tensor(ti, buft, next_name)) {
             return false;
         }
@@ -1107,7 +1244,7 @@ bool quant_advisor_stream_model::prepare_decode_pass(std::string & err) {
 }
 
 void quant_advisor_stream_model::attach_eval_callback(llama_context_params & cparams) {
-    if (tier == QUANT_ADVISOR_TIER_RING_STREAM || imatrix_collector != nullptr) {
+    if (tier == QUANT_ADVISOR_TIER_RING_STREAM || imatrix_collector != nullptr || ple_row_tracker != nullptr) {
         cparams.cb_eval           = &quant_advisor_stream_model::eval_callback;
         cparams.cb_eval_user_data = this;
     }
@@ -1127,8 +1264,30 @@ bool quant_advisor_stream_model::on_eval_node(struct ggml_tensor * t, bool ask) 
         }
     }
 
+    bool is_ple_rows = false;
+    if (ple_row_tracker != nullptr && t != nullptr && t->op == GGML_OP_GET_ROWS &&
+        t->src[0] != nullptr && t->src[1] != nullptr) {
+        const std::string wname = strip_tensor_prefix_sl(t->src[0]->name);
+        if (wname.find("per_layer_token_embd") != std::string::npos) {
+            is_ple_rows = true;
+            if (!ask && t->src[1]->type == GGML_TYPE_I32) {
+                const int64_t n_idx = ggml_nelements(t->src[1]);
+                const int64_t n_rows_max = t->src[0]->ne[1] * t->src[0]->ne[2] * t->src[0]->ne[3];
+                if (n_idx > 0 && n_rows_max > 0) {
+                    std::vector<int32_t> idx_buf((size_t) n_idx);
+                    ggml_backend_tensor_get(t->src[1], idx_buf.data(), 0, idx_buf.size() * sizeof(int32_t));
+                    for (int32_t r : idx_buf) {
+                        if (r >= 0 && (int64_t) r < n_rows_max) {
+                            ple_row_tracker->insert((int64_t) r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (tier != QUANT_ADVISOR_TIER_RING_STREAM || moe_visit_order.empty()) {
-        return ask ? want_imat : true;
+        return ask ? (want_imat || is_ple_rows) : true;
     }
 
     // Detect completion of a streamed MoE layer's final op (ffn_down_exps.weight)
@@ -1141,7 +1300,7 @@ bool quant_advisor_stream_model::on_eval_node(struct ggml_tensor * t, bool ask) 
     }
 
     if (ask) {
-        return want_imat || is_layer_end;
+        return want_imat || is_layer_end || is_ple_rows;
     }
 
     if (is_layer_end) {
