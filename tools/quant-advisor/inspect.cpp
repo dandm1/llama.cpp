@@ -239,6 +239,7 @@ bool quant_advisor_inspect(const quant_advisor_inspect_options & opts,
                 cp.type_k          = tk;
                 cp.type_v          = tv;
                 cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp.op_offload      = false; // measure pure activation compute without baking in a GPU copy buffer for CPU MoE weights
 
                 llama_context * ctx = llama_init_from_model(model_na, cp);
                 if (!ctx) {

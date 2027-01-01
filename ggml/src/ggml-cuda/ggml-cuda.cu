@@ -4354,6 +4354,63 @@ static size_t ggml_cuda_scratch_mul_mat_id(int device, const ggml_tensor * dst) 
     return ret;
 }
 
+static size_t ggml_cuda_scratch_argsort(int device, const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = ggml_nrows(src0);
+    if (ncols <= 0 || nrows <= 0) {
+        return 0;
+    }
+    size_t ncols_pad = 1;
+    while (ncols_pad < (size_t) ncols) {
+        ncols_pad <<= 1;
+    }
+    const size_t shared_mem = ncols_pad * sizeof(int);
+    const size_t max_smpb   = ggml_cuda_info().devices[device].smpb;
+    // mirrors ggml_cuda_op_argsort: small rows fit in shared memory (0 pool scratch)
+    if (shared_mem <= max_smpb && ncols <= 1024) {
+        return 0;
+    }
+    // CUB / bitonic global paths chunk rows to ~64 MiB via ggml_cuda_chunk_nrows
+    const int64_t chunk_nrows = ggml_cuda_chunk_nrows(src0->nb[1], nrows);
+    return (size_t) ncols * (size_t) chunk_nrows * 16 + 4u * 1024 * 1024;
+}
+
+static size_t ggml_cuda_scratch_top_k(int device, const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = ggml_nrows(src0);
+    if (ncols <= 0 || nrows <= 0) {
+        return 0;
+    }
+    size_t ncols_pad = 1;
+    while (ncols_pad < (size_t) ncols) {
+        ncols_pad <<= 1;
+    }
+    const size_t max_smpb = ggml_cuda_info().devices[device].smpb;
+    // mirrors ggml_cuda_op_top_k:
+    //  - bitonic short/few-rows: chunked tmp_alloc (4 B/elem, <= 64 MiB)
+    //  - top_k_radix_cuda (nrows > threshold or large ncols): chunked histograms (<= 64 MiB)
+    //  - top_k_argsort_cuda(CUB) / per-row DeviceTopK for small nrows
+    if (ncols <= 1024 && ncols_pad * sizeof(int) <= max_smpb) {
+        const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) ncols * sizeof(int), nrows);
+        return (size_t) ncols * (size_t) chunk_nrows * sizeof(int) + 4u * 1024 * 1024;
+    }
+    const int64_t blocks_per_row = std::min<int64_t>((ncols + 1023) / 1024, 64);
+    const size_t  hist_row_bytes = (size_t) blocks_per_row * 256u * sizeof(int);
+    const int64_t radix_chunk    = ggml_cuda_chunk_nrows(hist_row_bytes, nrows);
+    const size_t  radix_bytes    = (size_t) radix_chunk * (hist_row_bytes + 32u) + 4u * 1024 * 1024;
+    if (nrows > 16 || ncols > 4096) {
+        // Large ncols or multi-row uses top_k_radix_cuda (or per-row DeviceTopK for nrows <= 2)
+        const size_t single_row_cub = (size_t) ncols * 12u + 4u * 1024 * 1024;
+        return nrows <= 2 ? std::max(radix_bytes, single_row_cub) : radix_bytes;
+    }
+    // Small nrows & ncols <= 4096 may use chunked top_k_argsort_cuda(use_cub=true)
+    const int64_t sort_chunk = ggml_cuda_chunk_nrows((size_t) ncols * sizeof(int), nrows);
+    const size_t  sort_bytes = (size_t) ncols * (size_t) sort_chunk * 20u + 4u * 1024 * 1024;
+    return std::max(radix_bytes, sort_bytes);
+}
+
 static size_t ggml_backend_cuda_device_get_op_scratch_size(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const int device = dev_ctx->device;
@@ -4376,10 +4433,12 @@ static size_t ggml_backend_cuda_device_get_op_scratch_size(ggml_backend_dev_t de
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_scratch_size(device, op);
         case GGML_OP_ARGSORT:
+            return ggml_cuda_scratch_argsort(device, op);
         case GGML_OP_TOP_K:
-            // keys, indices and the radix/CUB temporary storage
-            return (size_t) ggml_nelements(op->src[0]) * 12 + 4u*1024*1024;
+            return ggml_cuda_scratch_top_k(device, op);
         case GGML_OP_SOFT_MAX:
+            // softmax.cu computes in registers/shared memory; only 2 * nsm floats for the rare multi-block path
+            return 4u*1024*1024;
         case GGML_OP_SOFT_MAX_BACK:
         case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:

@@ -1718,6 +1718,146 @@ void test_pooled_byte_cap_bucketing_and_attribution() {
     std::printf("[PASS] test_pooled_byte_cap_bucketing_and_attribution\n");
 }
 
+void test_moe_compute_store_and_depolluted_mem_profile() {
+    // Regression test for heterogeneous 24 GiB + 12 GiB MoE placement (e.g. 3090 + 3060):
+    //  1) Legacy inspect.cpp compute_fixed_bytes (~3.57 GiB @ ub=512, polluted by a 3.26 GiB Q8_0
+    //     MoE op-offload copy buffer) must be stripped before ubatch=2048 scaling so the 24 GiB GPU
+    //     does NOT reserve ~9.5 GiB of phantom compute.
+    //  2) Store-only 12 GiB GPU (tensor-split=0, holding -ot routed MoE layers at ubatch=2048) must
+    //     reserve ~1.3 GiB compute_store rather than the old 384 MiB cap so it cannot pack 3x3.7 GiB
+    //     (11.1 GiB) onto a 12.0 GiB card and OOM during sched_reserve.
+    quant_advisor_inventory inv;
+    inv.model_name    = "glm52-moe-mem-regression";
+    inv.arch          = "deepseek2";
+    inv.n_layer       = 6;
+    inv.n_layer_nextn = 0;
+    inv.n_expert      = 256;
+    inv.n_expert_used = 8;
+    inv.n_embd        = 6144;
+    inv.n_ff_exp      = 2048;
+    inv.n_head        = 64;
+    inv.n_head_kv     = 64;
+    inv.head_size     = 192;
+    inv.head_size_v   = 128;
+
+    for (int il = 0; il < 6; ++il) {
+        quant_advisor_tensor_desc ta;
+        ta.name = "blk." + std::to_string(il) + ".attn_q_b.weight";
+        ta.layer = il; ta.kind = FIT_ADVISOR_TENSOR_ATTN; ta.role = "attn";
+        ta.ne[0] = 6144; ta.ne[1] = 6144; ta.ne[2] = 1; ta.ne[3] = 1;
+        ta.quantizable = true; ta.fixed_type = GGML_TYPE_Q8_0;
+        inv.tensors.push_back(ta);
+
+        for (const char * suf : { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" }) {
+            quant_advisor_tensor_desc te;
+            te.name = "blk." + std::to_string(il) + "." + suf + ".weight";
+            te.layer = il; te.kind = FIT_ADVISOR_TENSOR_FFN_EXPS;
+            te.role = (std::string(suf).find("down") != std::string::npos) ? "ffn_exps_down" : "ffn_exps_gu";
+            te.ne[0] = 6144; te.ne[1] = 2048; te.ne[2] = 256; te.ne[3] = 1;
+            te.quantizable = true; te.fixed_type = GGML_TYPE_Q8_0;
+            inv.tensors.push_back(te);
+        }
+    }
+    inv.build_default_groups(0);
+
+    // Polluted GLM-5.2-style mem_profile (3.264 GiB Q8_0 MoE copy + ~307 MiB activation base @ ub=512)
+    quant_advisor_mem_profile_entry mp;
+    mp.type_k                  = GGML_TYPE_F16;
+    mp.type_v                  = GGML_TYPE_F16;
+    mp.ubatch_ref              = 512;
+    mp.ctx_fixed_bytes         = 1.3 * 1024 * 1024;
+    mp.ctx_bytes_per_tok       = 95232.0;
+    mp.compute_fixed_bytes     = 3571.0 * 1024 * 1024;
+    mp.compute_bytes_per_tok   = 981.33;
+    inv.mem_profiles.push_back(mp);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name     = "a_q8";
+    anch.base_bpw = 8.5;
+    for (const auto & g : inv.groups) {
+        for (ggml_type q : { GGML_TYPE_Q3_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id = g.id; pe.type = q; pe.bytes = inv.group_bytes(g, q); pe.kld_probed = true;
+            pe.delta.overall.mean_kld = (q == GGML_TYPE_Q8_0) ? 0.0 : 0.01;
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    // 1x 24 GiB 3090 (CUDA0) + 1x 12 GiB 3060 (CUDA1, 11.77 GiB free) + CPU RAM
+    quant_advisor_hardware hw;
+    hw.hostname = "hetero-3090-3060";
+    quant_advisor_hw_device g0;
+    g0.name = "CUDA0"; g0.buft = "CUDA0"; g0.fingerprint_key = "gpu3090";
+    g0.total_memory = 24ll * 1024 * 1024 * 1024;
+    g0.free_memory  = 23800ll * 1024 * 1024;
+    g0.margin       = 164ll * 1024 * 1024;
+    hw.devices.push_back(g0);
+
+    quant_advisor_hw_device g1;
+    g1.name = "CUDA1"; g1.buft = "CUDA1"; g1.fingerprint_key = "gpu3060";
+    g1.total_memory = 12ll * 1024 * 1024 * 1024;
+    g1.free_memory  = 12048ll * 1024 * 1024;
+    g1.margin       = 146ll * 1024 * 1024;
+    hw.devices.push_back(g1);
+
+    quant_advisor_hw_device cpu;
+    cpu.name = "CPU"; cpu.buft = "CPU"; cpu.fingerprint_key = "cpu";
+    cpu.is_cpu = true;
+    cpu.total_memory = 128ll * 1024 * 1024 * 1024;
+    cpu.free_memory  = 120ll * 1024 * 1024 * 1024;
+    cpu.margin       = 4ll * 1024 * 1024 * 1024;
+    hw.devices.push_back(cpu);
+
+    auto make_meas = [](double bw) {
+        fit_advisor_device_measurements dm;
+        for (ggml_type q : { GGML_TYPE_Q3_K, GGML_TYPE_Q8_0 }) {
+            fit_advisor_matmul_rate mm;
+            mm.supported = true; mm.bytes_per_s = bw; mm.s_per_byte_b1 = 1.0 / bw;
+            dm.matmul[ggml_type_name(q)] = mm;
+        }
+        return dm;
+    };
+    hw.measurements.devices["gpu3090"] = make_meas(900e9);
+    hw.measurements.devices["gpu3060"] = make_meas(350e9);
+    hw.measurements.devices["cpu"]     = make_meas(55e9);
+
+    quant_advisor_solve_options opts;
+    opts.ladder      = { GGML_TYPE_Q3_K }; // each MoE layer = 3 x 1320 MiB = 3960 MiB (~3.87 GiB)
+    opts.kv_opts     = { { GGML_TYPE_F16, GGML_TYPE_F16 } };
+    opts.ubatch_opts = { 2048 };
+    opts.n_ctx       = 32768;
+    opts.allow_mtp   = false;
+    opts.mode        = QUANT_ADVISOR_MODE_WEIGHTED;
+    opts.time_weight = 10.0;
+
+    const auto r = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(r.ok);
+    // Count MoE layers placed on CUDA0 (24 GiB) and CUDA1 (12 GiB)
+    int moe_g0 = 0, moe_g1 = 0;
+    for (int il = 0; il < 6; ++il) {
+        const auto it = r.recipe.tensor_devices.find("blk." + std::to_string(il) + ".ffn_gate_exps.weight");
+        CHECK(it != r.recipe.tensor_devices.end());
+        if (it->second == "CUDA0") { ++moe_g0; }
+        if (it->second == "CUDA1") { ++moe_g1; }
+    }
+    // With de-polluted compute_layers (~1.9 GiB instead of ~9.5 GiB), CUDA0 (24 GiB) easily holds >= 4 Q3_K MoE layers!
+    CHECK(moe_g0 >= 4);
+    // With physics-based MoE compute_store (~1.29 GiB @ ub=2048), CUDA1 (11.77 GiB free) can hold at most 2 Q3_K layers
+    // (2 x 3960 = 7920 MiB), NOT 3 (3 x 3960 = 11880 MiB which would OOM during sched_reserve!).
+    CHECK(moe_g1 <= 2);
+    // Verify store-only compute overhead on CUDA1 is >= 1000 MiB (not the old 384 MiB cap) when CUDA1 holds MoE weights
+    if (moe_g1 > 0 && r.recipe.device_used_bytes.count("CUDA1")) {
+        const size_t weights_g1 = (size_t) moe_g1 * 3960ull * 1024 * 1024;
+        const size_t used_g1    = r.recipe.device_used_bytes.at("CUDA1");
+        CHECK(used_g1 > weights_g1 + 1000ull * 1024 * 1024);
+    }
+    std::printf("[PASS] test_moe_compute_store_and_depolluted_mem_profile (CUDA0=%d MoE layers, CUDA1=%d MoE layers)\n",
+        moe_g0, moe_g1);
+}
+
 } // namespace
 
 int main() {
@@ -1739,6 +1879,7 @@ int main() {
     test_joint_ffn_two_point_split();
     test_elastic_gpu_exclusion_mainline_and_solve_config();
     test_pooled_byte_cap_bucketing_and_attribution();
+    test_moe_compute_store_and_depolluted_mem_profile();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }

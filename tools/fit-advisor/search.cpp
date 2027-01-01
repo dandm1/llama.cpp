@@ -958,7 +958,10 @@ fit_advisor_search_result fit_advisor_search(const fit_advisor_inventory & inv, 
                         const int64_t mod_headroom  = mod_pj.devices[d].projected_free() - mod_pj.devices[d].margin;
                         const int64_t unmodelled_surplus = real_headroom - mod_headroom;
                         if (unmodelled_surplus >= (int64_t) (512 * UNIT) && real_headroom >= (int64_t) (1024 * UNIT)) {
-                            const int64_t max_b = m.free[d] - m.margin[d] - (int64_t) (64 * UNIT);
+                            // The solver's LHS still carries the conservative modeled compute+scratch, so the RHS
+                            // budget must exceed (free - margin) by unmodelled_surplus to let real weights fill the gap;
+                            // the very next probe round validates the tighter placement against real memory.
+                            const int64_t max_b  = m.free[d] - m.margin[d] + unmodelled_surplus - (int64_t) (64 * UNIT);
                             const int64_t next_b = std::min(max_b, budget[d] + unmodelled_surplus - (int64_t) (64 * UNIT));
                             if (next_b > budget[d] + (int64_t) (256 * UNIT)) {
                                 expanded[d] = next_b;

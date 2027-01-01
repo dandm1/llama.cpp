@@ -594,6 +594,15 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     const uint32_t n_layer_all         = inv.n_layer + inv.n_layer_nextn;
     const uint32_t active_layers       = inv.n_layer + (use_mtp ? inv.n_layer_nextn : 0u);
 
+    // Largest reference MoE expert tensor (needed both to strip legacy op-offload copy pollution
+    // from mem_profiles.compute_fixed_bytes and to size op-offload copy buffers separately).
+    size_t max_exp_bytes_global = 0;
+    for (size_t ti = 0; ti < inv.tensors.size(); ++ti) {
+        if (inv.tensors[ti].kind == FIT_ADVISOR_TENSOR_FFN_EXPS) {
+            max_exp_bytes_global = std::max(max_exp_bytes_global, inv_fa.tensors[ti].nbytes);
+        }
+    }
+
     // Compute per-layer KV bytes & compute buffers (preferring dynamically measured no_alloc mem_profiles)
     const quant_advisor_mem_profile_entry * mem_prof = inv.find_mem_profile(kv_k, kv_v);
     int64_t ctx_per_layer       = kv_bytes_per_layer(inv, opts.n_ctx, kv_k, kv_v);
@@ -610,8 +619,16 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
                                  + mem_prof->mtp_ctx_bytes_per_tok * (double) opts.n_ctx;
             ctx_per_draft_layer = (int64_t) std::llround(mtp_tot / (double) inv.n_layer_nextn);
         }
+        double pure_comp_fixed = mem_prof->compute_fixed_bytes;
+        if (inv.is_moe() && max_exp_bytes_global > 0 &&
+            pure_comp_fixed > 0.9 * (double) max_exp_bytes_global) {
+            // Older inspect.cpp runs left op_offload enabled with n_gpu_layers=0, baking one
+            // anchor-precision MoE weight copy buffer into compute_fixed_bytes. Strip it before
+            // scaling linearly with ubatch; op-offload copies are modeled separately via compute_copies.
+            pure_comp_fixed = std::max(256.0 * (double) MB, pure_comp_fixed - (double) max_exp_bytes_global);
+        }
         const double ub_scale = (double) ubatch / (double) std::max<uint32_t>(1u, mem_prof->ubatch_ref);
-        const double comp_b   = mem_prof->compute_fixed_bytes * ub_scale
+        const double comp_b   = pure_comp_fixed * ub_scale
                               + mem_prof->compute_bytes_per_tok * (double) opts.n_ctx
                               + (use_mtp ? mem_prof->mtp_compute_extra_bytes : 0.0);
         dyn_compute_total = std::max<int64_t>(256ll * MB, (int64_t) std::llround(comp_b));
@@ -665,7 +682,6 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
         }
     }
 
-    size_t max_exp_bytes_global = 0;
     for (const auto & pu : placement_units) {
         max_exp_bytes_global = std::max(max_exp_bytes_global, pu.max_bytes_ref);
     }
@@ -882,20 +898,36 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
     for (size_t d = 0; d < nd; ++d) {
         const int64_t margin = gpu_devs[d]->margin;
         qin.budget[d] = std::max<int64_t>(0, gpu_devs[d]->free_memory - margin);
-        if (dyn_compute_total > 0) {
-            // Symmetric per-GPU compute scratchpad share when nd > 1 so CUDA0 is not artificially
-            // penalized relative to CUDA1..N when free_gpu_bonus evaluates which card to leave empty.
-            const double share = (nd <= 1) ? 1.0 : 0.55;
-            qin.compute_layers[d] = std::max<int64_t>(512ll * MB, (int64_t) std::llround((double) dyn_compute_total * share)) + 256ll * MB;
-            qin.compute_store[d]  = std::min<int64_t>(qin.compute_layers[d], 384ll * MB);
-        } else {
-            qin.compute_layers[d] = 512ll * MB;
-            qin.compute_store[d]  = 256ll * MB;
+
+        // Physics-based store-only compute buffer for a GPU with tensor-split=0 that only executes
+        // -ot routed MoE mul_mat_id ops: intermediate activations (gate, up, swiglu: 3*n_ff_exp +
+        // down: n_embd) * n_expert_used * ubatch * 4B, plus ~35% gallocr/q8_1 scratch + 256 MiB driver pad.
+        int64_t moe_store_est = 256ll * MB;
+        if (inv.is_moe()) {
+            const int64_t n_ff  = inv.n_ff_exp > 0 ? (int64_t) inv.n_ff_exp : (int64_t) inv.n_embd;
+            const int64_t n_act = (int64_t) std::max<uint32_t>(1u, inv.n_expert_used);
+            const int64_t moe_act_bytes = (3ll * n_ff + (int64_t) inv.n_embd) * n_act * (int64_t) ubatch * (int64_t) sizeof(float);
+            moe_store_est = std::max<int64_t>(384ll * MB, (int64_t) std::llround(1.35 * (double) moe_act_bytes) + 384ll * MB);
         }
-        // Account for op-offload copy buffer on layer-holding GPUs when CPU experts may exist
+
+        if (dyn_compute_total > 0) {
+            // Every layer-holding GPU executes full ubatch layer activations; add scratch + unaccounted
+            // driver overhead pad (256 MiB on single-GPU, 512 MiB on multi-GPU where extra CUDA contexts/NCCL apply).
+            const int64_t pad = (nd <= 1) ? 256ll * MB : 512ll * MB;
+            qin.compute_layers[d] = std::max<int64_t>(512ll * MB, dyn_compute_total) + pad;
+            qin.compute_store[d]  = inv.is_moe()
+                ? std::min<int64_t>(qin.compute_layers[d], moe_store_est)
+                : std::min<int64_t>(qin.compute_layers[d], 384ll * MB);
+        } else {
+            qin.compute_layers[d] = std::max<int64_t>(512ll * MB, moe_store_est + 256ll * MB);
+            qin.compute_store[d]  = inv.is_moe() ? moe_store_est : 256ll * MB;
+        }
+        // Account for op-offload copy buffer on layer-holding GPUs when CPU experts may exist.
+        // llama.cpp copies at most one quantized MoE tensor at a time (~0.55x of Q8_0 ref, capped at 1792 MiB).
         if (has_cpu && !opts.gpu_only && max_exp_bytes_global > 0 && inv.is_moe()) {
-            const int64_t ub_scale_copy = (ubatch >= 1024) ? 2 : 1;
-            qin.compute_copies[d]   = std::min<int64_t>(1536ll * MB * ub_scale_copy, (int64_t) max_exp_bytes_global);
+            const int64_t copy_est = std::min<int64_t>(1792ll * MB,
+                std::max<int64_t>(512ll * MB, (int64_t) std::llround(0.55 * (double) max_exp_bytes_global)));
+            qin.compute_copies[d]   = std::min<int64_t>(copy_est, (int64_t) max_exp_bytes_global);
             qin.copies_ref_bytes[d] = (int64_t) max_exp_bytes_global;
         }
     }
