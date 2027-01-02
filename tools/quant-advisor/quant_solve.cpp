@@ -222,9 +222,20 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
         }
         return out;
     }
-    std::sort(probed.begin(), probed.end(), [](const entry_ref & a, const entry_ref & b) {
+    std::sort(probed.begin(), probed.end(), [&](const entry_ref & a, const entry_ref & b) {
         if (a.bytes != b.bytes) { return a.bytes < b.bytes; }
-        return type_bpw(a.type) < type_bpw(b.type);
+        const double ba = type_bpw(a.type);
+        const double bb = type_bpw(b.type);
+        if (std::abs(ba - bb) > 1e-6) { return ba < bb; }
+        // Equal-byte/equal-bpw tie-breaker (e.g. iq4_xs vs native mxfp4, both 4.25 bpw):
+        // native ceiling must sort LAST (highest quality), and otherwise lower KLD sorts later.
+        const bool a_ceil = (native_ceil != GGML_TYPE_COUNT && a.type == native_ceil) || is_high_prec_type(a.type);
+        const bool b_ceil = (native_ceil != GGML_TYPE_COUNT && b.type == native_ceil) || is_high_prec_type(b.type);
+        if (a_ceil != b_ceil) { return !a_ceil; }
+        const double ka = a.pe->delta.weighted(corpus_weights).mean_kld;
+        const double kb = b.pe->delta.weighted(corpus_weights).mean_kld;
+        if (std::abs(ka - kb) > 1e-12) { return ka > kb; }
+        return (int) a.type < (int) b.type;
     });
 
     const bool high_prec_anchor = (anchor->base_bpw >= 7.5 || anchor->base_metrics.overall.mean_kld < 1e-3 || native_ceil != GGML_TYPE_COUNT);
@@ -813,8 +824,13 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             if (!has_ceil) {
                 capped.push_back(native_ceil);
             }
-            std::stable_sort(capped.begin(), capped.end(), [](ggml_type a, ggml_type b) {
-                return type_bpw(a) < type_bpw(b);
+            std::stable_sort(capped.begin(), capped.end(), [&](ggml_type a, ggml_type b) {
+                const double ba = type_bpw(a);
+                const double bb = type_bpw(b);
+                if (std::abs(ba - bb) > 1e-6) { return ba < bb; }
+                const bool a_ceil = (a == native_ceil);
+                const bool b_ceil = (b == native_ceil);
+                return !a_ceil && b_ceil;
             });
             q_choices = std::move(capped);
         }
