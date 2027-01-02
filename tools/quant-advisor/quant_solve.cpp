@@ -185,8 +185,12 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
         const quant_advisor_inventory & inv,
         const quant_advisor_group_desc & g,
         const std::vector<ggml_type> & q_choices,
-        const std::map<std::string, double> & corpus_weights) {
+        const std::map<std::string, double> & corpus_weights,
+        std::set<ggml_type> * dominated_out = nullptr) {
     std::map<ggml_type, group_quality_cost> out;
+    if (dominated_out) {
+        dominated_out->clear();
+    }
     const ggml_type native_ceil = quant_advisor_group_native_ceiling(inv, g);
     if (g.pinned || !anchor) {
         for (const ggml_type q : q_choices) {
@@ -224,6 +228,48 @@ std::map<ggml_type, group_quality_cost> build_monotone_group_quality(
     });
 
     const bool high_prec_anchor = (anchor->base_bpw >= 7.5 || anchor->base_metrics.overall.mean_kld < 1e-3 || native_ceil != GGML_TYPE_COUNT);
+
+    // Exclude strictly Pareto-dominated non-monotone spikes (larger/slower quant with clearly
+    // worse KLD than an already-available smaller quant, e.g. IQ2_S blowing up on MXFP4 experts)
+    // BEFORE PAVA so bad higher-bpw formats are dropped instead of dragging lower-bpw KLD upward!
+    {
+        const ggml_type top_q = probed.back().type;
+        const double    top_k = probed.back().pe->delta.weighted(corpus_weights).mean_kld;
+        const bool keep_top_ceiling = high_prec_anchor &&
+            (is_high_prec_type(top_q) || (native_ceil != GGML_TYPE_COUNT && top_q == native_ceil)) &&
+            std::abs(top_k) < 1e-12;
+        const size_t limit = keep_top_ceiling ? (probed.size() - 1) : probed.size();
+
+        std::vector<entry_ref> kept;
+        kept.reserve(probed.size());
+        double best_smaller_kld = 1e30;
+        size_t best_smaller_bytes = 0;
+        for (size_t i = 0; i < limit; ++i) {
+            double k = probed[i].pe->delta.weighted(corpus_weights).mean_kld;
+            if (high_prec_anchor) {
+                k = std::max(0.0, k);
+            }
+            const bool strictly_larger = (!kept.empty() && probed[i].bytes > best_smaller_bytes);
+            const double dom_thresh = std::max(best_smaller_kld * 1.10, best_smaller_kld + 2e-3);
+            if (strictly_larger && k > dom_thresh) {
+                if (dominated_out) {
+                    dominated_out->insert(probed[i].type);
+                }
+                continue;
+            }
+            kept.push_back(probed[i]);
+            if (k < best_smaller_kld) {
+                best_smaller_kld   = k;
+                best_smaller_bytes = probed[i].bytes;
+            }
+        }
+        if (keep_top_ceiling) {
+            kept.push_back(probed.back());
+        }
+        if (!kept.empty()) {
+            probed = std::move(kept);
+        }
+    }
     std::vector<ggml_type> sorted_types;
     sorted_types.reserve(probed.size());
     for (const auto & e : probed) {
@@ -820,9 +866,22 @@ quant_advisor_solve_result solve_single_key(const quant_advisor_inventory & inv,
             }
         }
 
+        std::set<ggml_type> dominated_q;
         const auto cleaned_q = is_mtp_group
             ? std::map<ggml_type, group_quality_cost>{}
-            : build_monotone_group_quality(anchor, inv, g, q_choices, opts.corpus_weights);
+            : build_monotone_group_quality(anchor, inv, g, q_choices, opts.corpus_weights, &dominated_q);
+        if (!dominated_q.empty() && q_choices.size() > 1) {
+            std::vector<ggml_type> non_dom;
+            non_dom.reserve(q_choices.size());
+            for (const ggml_type q : q_choices) {
+                if (dominated_q.count(q) == 0) {
+                    non_dom.push_back(q);
+                }
+            }
+            if (!non_dom.empty()) {
+                q_choices = std::move(non_dom);
+            }
+        }
 
         const auto prev_it = opts.prev_group_types.find(g.id);
         for (const auto & [layer_id, t_indices] : by_layer) {

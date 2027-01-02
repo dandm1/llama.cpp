@@ -1277,6 +1277,78 @@ void test_monotone_negative_delta_cleanup() {
     std::printf("[PASS] test_monotone_negative_delta_cleanup (100%% q8_0 chosen despite negative poetry noise)\n");
 }
 
+void test_non_monotone_dominated_quant_exclusion() {
+    // Regression test for non-monotone higher-bpw spikes (e.g. IQ2_S blowing up on MXFP4 experts):
+    // a strictly larger/worse quant must be EXCLUDED rather than dragging smaller quants (IQ1_M) up via PAVA!
+    quant_advisor_inventory inv = make_synthetic_inventory(4, false);
+    inv.build_default_groups(4);
+
+    quant_advisor_sensitivity sens;
+    sens.model_name = inv.model_name;
+    quant_advisor_anchor anch;
+    anch.name     = "anchor_q8_0";
+    anch.base_bpw = 8.5;
+    anch.base_metrics.overall.mean_kld = 0.0001;
+    for (const auto & g : inv.groups) {
+        if (g.pinned) { continue; }
+        for (ggml_type q : { GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q8_0 }) {
+            quant_advisor_probe_entry pe;
+            pe.group_id   = g.id;
+            pe.type       = q;
+            pe.bytes      = inv.group_bytes(g, q);
+            pe.kld_probed = true;
+            double dk = 0.0;
+            if      (q == GGML_TYPE_IQ1_M)  { dk = 0.020; }
+            else if (q == GGML_TYPE_IQ2_XS) { dk = 1.500; } // dominated spike
+            else if (q == GGML_TYPE_IQ2_S)  { dk = 2.000; } // dominated spike
+            else if (q == GGML_TYPE_Q2_K)   { dk = 0.010; }
+            else if (q == GGML_TYPE_Q3_K)   { dk = 0.004; }
+            else if (q == GGML_TYPE_Q8_0)   { dk = 0.000; }
+            pe.delta.overall.mean_kld  = dk;
+            pe.delta.overall.p95_kld   = dk * 2.0;
+            pe.delta.overall.top1_drop = std::min(1.0, dk * 1.5);
+            pe.delta.by_corpus["general"] = pe.delta.overall;
+            anch.entries.push_back(pe);
+        }
+    }
+    sens.anchors.push_back(anch);
+
+    // Tight VRAM GPU that forces IQ1_M for at least some groups to hit speed/memory target
+    quant_advisor_hardware hw;
+    hw.hostname = "tight-gpu";
+    quant_advisor_hw_device gpu;
+    gpu.name = "CUDA0"; gpu.buft = "CUDA0"; gpu.fingerprint_key = "gpu0";
+    gpu.total_memory = 16ll * 1024 * 1024 * 1024;
+    gpu.free_memory  = 15ll * 1024 * 1024 * 1024;
+    hw.devices.push_back(gpu);
+    fit_advisor_device_measurements dm;
+    for (ggml_type q : { GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q8_0 }) {
+        fit_advisor_matmul_rate mr;
+        mr.supported = true; mr.bytes_per_s = 900e9; mr.s_per_byte_b1 = 1.0 / 900e9;
+        dm.matmul[ggml_type_name(q)] = mr;
+    }
+    hw.measurements.devices["gpu0"] = dm;
+
+    quant_advisor_solve_options opts;
+    opts.ladder         = { GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q8_0 };
+    opts.kv_opts        = { { GGML_TYPE_F16, GGML_TYPE_F16 } };
+    opts.mode           = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+    opts.max_kld        = 0.5; // feasible ONLY if iq1_m keeps true ~0.020/group KLD instead of PAVA-averaged ~2.0!
+    opts.allow_mtp      = false;
+
+    const auto r = quant_advisor_solve(inv, sens, hw, opts);
+    CHECK(r.ok);
+    // Must pick iq1_m (never dominated iq2_s or iq2_xs) and predicted KLD must stay near true iq1_m sum (<< 0.5)!
+    bool saw_iq1m = false;
+    for (const auto & [gid, qname] : r.recipe.group_types) {
+        CHECK(qname != "iq2_s" && qname != "iq2_xs");
+        if (qname == "iq1_m") { saw_iq1m = true; }
+    }
+    CHECK(saw_iq1m);
+    CHECK(r.recipe.predicted_metrics.mean_kld < 0.5);
+    std::printf("[PASS] test_non_monotone_dominated_quant_exclusion (pred_kld=%.4f, dominated iq2_s/iq2_xs excluded)\n", r.recipe.predicted_metrics.mean_kld);
+}
+
 void test_adaptive_bisection_floor_and_q2k() {
     const std::vector<ggml_type> ladder11 = {
         GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
@@ -1875,6 +1947,7 @@ int main() {
     test_unified_per_layer_gpu_cpu_split_and_co_location();
     test_parallel_solve_and_batch_verify_spec();
     test_monotone_negative_delta_cleanup();
+    test_non_monotone_dominated_quant_exclusion();
     test_adaptive_bisection_floor_and_q2k();
     test_joint_ffn_two_point_split();
     test_elastic_gpu_exclusion_mainline_and_solve_config();
