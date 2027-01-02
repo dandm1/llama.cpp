@@ -894,7 +894,8 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, default=None, help="Local HF safetensors directory (required unless --hf-repo is set)")
     parser.add_argument("--hf-repo", type=str, default="", help="Stream safetensors directly from a HuggingFace repo ID using a tiny sliding disk window")
     parser.add_argument("--hf-revision", type=str, default="main", help="HuggingFace revision/branch for --hf-repo")
-    parser.add_argument("--hf-work-dir", type=Path, default=None, help="Scratch directory for --hf-repo sliding shard window (default: temp dir)")
+    parser.add_argument("--hf-work-dir", type=Path, default=None, help="Directory for --hf-repo shards (default: temp dir unless --hf-keep-shards)")
+    parser.add_argument("--hf-keep-shards", action="store_true", help="Keep downloaded safetensors shards on disk in --hf-work-dir (reusable as --model-dir; skips already-complete shards on resume)")
     parser.add_argument("--hf-window-shards", type=int, default=3, help="Max input safetensors shards kept on disk concurrently (default: 3)")
     parser.add_argument("--hf-dl-workers", type=int, default=2, help="Parallel HF shard download workers (default: 2)")
     parser.add_argument("--hf-min-speed-mbps", type=float, default=0.0, help="Fast-fail if HF download average drops below this MB/s after 2 shards")
@@ -946,6 +947,10 @@ def main() -> int:
 
         if args.hf_work_dir is not None:
             work_dir = args.hf_work_dir
+            work_dir.mkdir(parents=True, exist_ok=True)
+        elif args.hf_keep_shards:
+            repo_slug = args.hf_repo.rstrip("/").split("/")[-1] or "model"
+            work_dir = args.out.parent / f"{repo_slug}-safetensors"
             work_dir.mkdir(parents=True, exist_ok=True)
         else:
             tmp_hf_dir = Path(tempfile.mkdtemp(prefix="qa_hf_stream_"))
@@ -1202,12 +1207,14 @@ def main() -> int:
                     window_shards=args.hf_window_shards,
                     download_workers=args.hf_dl_workers,
                     min_speed_mbps=args.hf_min_speed_mbps,
+                    keep_shards=args.hf_keep_shards,
                 )
                 logging.info(
-                    "hf_shard_stream: tracking %d input shards (window=%d, workers=%d)",
+                    "hf_shard_stream: tracking %d input shards (window=%d, workers=%d, keep_shards=%s)",
                     shard_mgr.total_shards,
                     args.hf_window_shards,
                     args.hf_dl_workers,
+                    args.hf_keep_shards,
                 )
 
             args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -1306,6 +1313,7 @@ def main() -> int:
                                 window_shards=args.hf_window_shards,
                                 download_workers=args.hf_dl_workers,
                                 min_speed_mbps=args.hf_min_speed_mbps,
+                                keep_shards=args.hf_keep_shards,
                             )
                             logging.info("hf_shard_stream (DSpark): tracking %d input shards", dspark_mgr.total_shards)
                         args.dspark_out.parent.mkdir(parents=True, exist_ok=True)

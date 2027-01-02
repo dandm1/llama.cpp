@@ -42,6 +42,34 @@ def _fetch_range(url: str, start: int, end_inclusive: int, token: str | None, ti
         return resp.read()
 
 
+def _is_complete_safetensors_shard(path: Path) -> bool:
+    """Return True if `path` already exists on disk with full safetensors payload (not a header-only stub)."""
+    try:
+        if not path.is_file():
+            return False
+        sz = path.stat().st_size
+        if sz < 8:
+            return False
+        with path.open("rb") as f:
+            hdr_len = int.from_bytes(f.read(8), byteorder="little")
+            if hdr_len <= 0 or 8 + hdr_len > sz or hdr_len > 128 * 1024 * 1024:
+                return False
+            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        max_end = 0
+        n_tensors = 0
+        for k, v in hdr.items():
+            if k == "__metadata__" or not isinstance(v, dict):
+                continue
+            offs = v.get("data_offsets")
+            if isinstance(offs, list) and len(offs) == 2:
+                n_tensors += 1
+                if int(offs[1]) > max_end:
+                    max_end = int(offs[1])
+        return (n_tensors == 0) or (max_end > 0 and sz >= 8 + hdr_len + max_end)
+    except Exception:
+        return False
+
+
 def _fetch_safetensors_header_stub(
     repo_id: str,
     rel_filename: str,
@@ -50,6 +78,8 @@ def _fetch_safetensors_header_stub(
     token: str | None = None,
 ) -> int:
     """Download only the 8-byte length prefix + JSON header of a remote .safetensors shard."""
+    if _is_complete_safetensors_shard(dest_path):
+        return 0
     url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{rel_filename}"
     chunk = _fetch_range(url, 0, 131071, token=token)
     if len(chunk) < 8:
@@ -303,6 +333,7 @@ class SlidingShardManager:
         window_shards: int = 3,
         download_workers: int = 2,
         min_speed_mbps: float = 0.0,
+        keep_shards: bool = False,
     ) -> None:
         self.repo_id = repo_id
         self.work_dir = work_dir.resolve()
@@ -311,6 +342,7 @@ class SlidingShardManager:
         self.window_shards = max(1, int(window_shards))
         self.download_workers = max(1, int(download_workers))
         self.min_speed_mbps = float(min_speed_mbps)
+        self.keep_shards = bool(keep_shards)
         self.tensor_deps = tensor_deps
 
         # Build refcounts and first-needed ordering across all shards inside work_dir
@@ -340,7 +372,21 @@ class SlidingShardManager:
         self._active_dl_wall_s = 0.0
         self._shards_downloaded = 0
         self._shards_deleted = 0
+        self._shards_reused = 0
         self._next_order_idx = 0
+
+        # Pre-register any shards already completely present on disk (resumes cleanly & avoids re-downloading)
+        for p in self._shard_order:
+            if _is_complete_safetensors_shard(p):
+                self._ready.add(p)
+                self._shards_reused += 1
+        if self._shards_reused > 0:
+            logging.info(
+                "hf_shard_stream: reusing %d/%d complete safetensors shard(s) already present in %s",
+                self._shards_reused,
+                len(self._shard_order),
+                self.work_dir,
+            )
 
         os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
         self._schedule_window()
@@ -477,6 +523,8 @@ class SlidingShardManager:
                     self._deleted.add(p)
                     to_delete.append(p)
         for p in to_delete:
+            if self.keep_shards:
+                continue
             try:
                 p.unlink(missing_ok=True)
                 with self._lock:
