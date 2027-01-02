@@ -315,15 +315,14 @@ class StreamingQuantizedTensor:
 
         return dst, freed_bytes
 
-    def _quantize_chunk_rows_to_file(
+    def quantize_chunk_rows(
         self,
-        fout: Any,
         f32_ch: np.ndarray,
         row_offset: int,
         has_imat: bool,
         im_arr: np.ndarray | None,
         n_experts: int,
-    ) -> int:
+    ) -> tuple[np.ndarray, int]:
         from cuda_quant_bridge import QA_CUDA_SRC_F32
 
         f32_ch = np.ascontiguousarray(f32_ch, dtype=np.float32).reshape(-1, self.ne0)
@@ -405,6 +404,18 @@ class StreamingQuantizedTensor:
             else:
                 for j in jobs:
                     _qjob(j)
+        return c_dst, c_rows
+
+    def _quantize_chunk_rows_to_file(
+        self,
+        fout: Any,
+        f32_ch: np.ndarray,
+        row_offset: int,
+        has_imat: bool,
+        im_arr: np.ndarray | None,
+        n_experts: int,
+    ) -> int:
+        c_dst, c_rows = self.quantize_chunk_rows(f32_ch, row_offset, has_imat, im_arr, n_experts)
         c_dst.tofile(fout)
         del c_dst
         return c_rows
@@ -901,7 +912,8 @@ def main() -> int:
     parser.add_argument("--hf-min-speed-mbps", type=float, default=0.0, help="Fast-fail if HF download average drops below this MB/s after 2 shards")
     parser.add_argument("--repo-root", required=True, type=Path)
     parser.add_argument("--recipe", type=Path, default=None, help="optional recipe.json (not required for --skeleton-only or uniform --default-type)")
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--out", type=Path, default=None, help="Output GGUF path (required unless --batch-spec is provided)")
+    parser.add_argument("--batch-spec", type=Path, default=None, help="JSON list of target specs to build simultaneously off a single tensor stream")
     parser.add_argument("--imatrix", type=Path, default=None, help="GGUF .imatrix, .qimp pack, or dir of *.imatrix")
     parser.add_argument("--corpus-weights", type=str, default="", help="Optional domain weights for .qimp/dir blending (JSON or k=v,k2=v2)")
     parser.add_argument("--ggml-lib", type=Path, default=None)
@@ -931,6 +943,17 @@ def main() -> int:
 
     if not args.model_dir and not args.hf_repo:
         parser.error("Either --model-dir or --hf-repo must be specified")
+    if not args.batch_spec and not args.out:
+        parser.error("Either --out or --batch-spec must be specified")
+
+    batch_specs: list[dict[str, Any]] | None = None
+    if args.batch_spec is not None:
+        raw_bs = json.loads(args.batch_spec.read_text(encoding="utf-8"))
+        batch_specs = raw_bs["targets"] if isinstance(raw_bs, dict) and "targets" in raw_bs else list(raw_bs)
+        if not batch_specs:
+            parser.error("--batch-spec must contain at least one target")
+        if args.out is None:
+            args.out = Path(str(batch_specs[0]["out"])).expanduser()
 
     logging.basicConfig(level=logging.INFO, format="build_from_safetensors: %(message)s")
     setup_repo_imports(args.repo_root)
@@ -1017,6 +1040,23 @@ def main() -> int:
             model_class = get_model_class(arch, mmproj=False)
 
             want_no_mtp = args.no_mtp or (not args.skeleton_only and not args.keep_mtp and recipe_use_mtp is False)
+            if batch_specs is not None:
+                # Only strip MTP on the master model if EVERY batch target wants MTP stripped
+                all_no_mtp = True
+                for bsp in batch_specs:
+                    b_use_mtp = None
+                    if bsp.get("recipe"):
+                        try:
+                            b_rec = json.loads(Path(str(bsp["recipe"])).expanduser().read_text(encoding="utf-8"))
+                            if "use_mtp" in b_rec:
+                                b_use_mtp = bool(b_rec["use_mtp"])
+                        except Exception:
+                            pass
+                    t_no_mtp = bool(bsp.get("no_mtp", False)) or (not bool(bsp.get("keep_mtp", False)) and b_use_mtp is False)
+                    if not t_no_mtp:
+                        all_no_mtp = False
+                        break
+                want_no_mtp = all_no_mtp
             if want_no_mtp and getattr(model_class, "supports_mtp_export", False):
                 logging.info(
                     "Stripping NextN/MTP draft layers from output GGUF (%s)",
@@ -1057,6 +1097,109 @@ def main() -> int:
                 logging.info("Auto-detected lossless baseline type from source safetensors: %s", auto_type)
             eff_default_type = auto_type if args.default_type.lower() == "auto" else args.default_type
             eff_backbone_type = auto_type if args.backbone_type.lower() == "auto" else args.backbone_type
+
+            # Multi-recipe single-stream fan-out path (--batch-spec)
+            if batch_specs is not None:
+                from multi_target_writer import prepare_fanout_target, write_tensors_fanout
+
+                master_items: list[tuple[str, Any]] = []
+                for shard in model.gguf_writer.tensors:
+                    master_items.extend(shard.items())
+                n_layer = int(hparams.get("num_hidden_layers", hparams.get("n_layer", 0)) or 0)
+                imatrix_cache: dict[str, dict[str, np.ndarray]] = {}
+                fanout_targets = [
+                    prepare_fanout_target(
+                        spec=bsp,
+                        master_writer=model.gguf_writer,
+                        master_items=master_items,
+                        n_layer=n_layer,
+                        ggml_lib=ggml_lib,
+                        cuda_quant=cuda_quant,
+                        imatrix_path=args.imatrix,
+                        imatrix_cache=imatrix_cache,
+                        eff_default_type=eff_default_type,
+                        eff_backbone_type=eff_backbone_type,
+                        dry_run=args.dry_run,
+                    )
+                    for bsp in batch_specs
+                ]
+                logging.info(
+                    "Fan-out streaming %d master tensors into %d recipes (total projected: %.2f GiB, hf_stream=%s)",
+                    len(master_items),
+                    len(fanout_targets),
+                    sum(t.total_bytes for t in fanout_targets) / (1024 ** 3),
+                    bool(args.hf_repo),
+                )
+                if args.dry_run:
+                    return 0
+
+                if args.hf_repo:
+                    from hf_shard_stream import SlidingShardManager, collect_lazy_file_deps
+
+                    tensor_deps = [collect_lazy_file_deps(ti.tensor) for _, ti in master_items]
+                    shard_mgr = SlidingShardManager(
+                        args.hf_repo,
+                        model_dir,
+                        tensor_deps,
+                        revision=args.hf_revision,
+                        window_shards=args.hf_window_shards,
+                        download_workers=args.hf_dl_workers,
+                        min_speed_mbps=args.hf_min_speed_mbps,
+                        keep_shards=args.hf_keep_shards,
+                    )
+                    logging.info(
+                        "hf_shard_stream (fanout): tracking %d input shards (window=%d, workers=%d, keep_shards=%s)",
+                        shard_mgr.total_shards,
+                        args.hf_window_shards,
+                        args.hf_dl_workers,
+                        args.hf_keep_shards,
+                    )
+
+                write_tensors_fanout(
+                    master_items,
+                    fanout_targets,
+                    shard_mgr=shard_mgr,
+                    compute_sha256=(args.manifest_out is not None),
+                    progress_json=args.progress_json,
+                )
+
+                for t in fanout_targets:
+                    if t.manifest_out is not None:
+                        t.manifest_out.parent.mkdir(parents=True, exist_ok=True)
+                        m_obj = {
+                            "version": 1,
+                            "label": t.label,
+                            "out": str(t.out_path),
+                            "hf_repo": args.hf_repo or "",
+                            "upload_hf_repo": t.upload_hf_repo,
+                            "upload_hf_subdir": t.upload_hf_subdir,
+                            "total_bytes": sum(s["bytes"] for s in t.manifest_shards),
+                            "shards": t.manifest_shards,
+                        }
+                        t.manifest_out.write_text(json.dumps(m_obj, indent=2), encoding="utf-8")
+                        if t.upload_hf_repo:
+                            _upload_shard_to_hf(t.manifest_out, t.upload_hf_repo, t.upload_hf_subdir, private=t.upload_hf_private)
+
+                if args.manifest_out is not None:
+                    args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
+                    batch_manifest = {
+                        "version": 1,
+                        "mode": "fanout",
+                        "hf_repo": args.hf_repo or "",
+                        "targets": [
+                            {
+                                "label": t.label,
+                                "out": str(t.out_path),
+                                "total_bytes": sum(s["bytes"] for s in t.manifest_shards),
+                                "shards": t.manifest_shards,
+                            }
+                            for t in fanout_targets
+                        ],
+                    }
+                    args.manifest_out.write_text(json.dumps(batch_manifest, indent=2), encoding="utf-8")
+
+                logging.info("Done: fan-out wrote %d recipes!", len(fanout_targets))
+                return 0
 
             # Replace every recipe-targeted tensor with a StreamingQuantizedTensor in-place
             n_replaced = 0
