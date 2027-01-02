@@ -1580,29 +1580,76 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
     }
 
     // Precompute shared (kld_scale, ref_gen_us_per_tok, ref_pp_us_per_tok) ONCE across all outer jobs
+    int64_t ple_elems = 0;
+    for (const auto & t : inv.tensors) {
+        if (t.layer < (int32_t) inv.n_layer && t.name.find("per_layer_token_embd") != std::string::npos) {
+            ple_elems += t.n_elements();
+        }
+    }
+    const int64_t active_trunk_ne = std::max<int64_t>(1, inv.trunk_elements() - ple_elems);
+    int64_t vram_usable = 0;
+    for (const auto & d : hw.devices) {
+        if (!d.is_cpu) {
+            vram_usable += std::max<int64_t>(0, d.free_memory - d.margin - 512ll * MB);
+        }
+    }
+    const double est_bpw_vram = has_gpu_hw
+        ? std::clamp(8.0 * (double) vram_usable / (double) active_trunk_ne, 2.0, 8.5)
+        : est_bpw;
+
     double shared_kld_scale = opts.kld_scale_override;
     double shared_ref_gen   = 0.0;
     double shared_ref_pp    = 0.0;
     if (opts.mode == QUANT_ADVISOR_MODE_ELASTIC) {
         if (shared_kld_scale <= 0.0) {
-            double est_k = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).mean_kld : 0.025;
-            if (anchor) {
+            std::set<ggml_type> ladder_set(opts.ladder.begin(), opts.ladder.end());
+            auto est_k_at = [&](double target_bpw, bool skip_ple) -> double {
+                double est_k = anchor ? anchor->base_metrics.weighted(opts.corpus_weights).mean_kld : 0.025;
+                if (!anchor) {
+                    return est_k;
+                }
                 for (const auto & g : inv.groups) {
                     if (g.pinned || g.layer_begin >= (int32_t) inv.n_layer) { continue; }
-                    const quant_advisor_probe_entry * best_pe = nullptr;
-                    double best_bd = 1e9;
+                    if (skip_ple && g.id.find("per_layer_token_embd") != std::string::npos) { continue; }
+                    // Gather probed entries in ladder, sort ascending by bpw, and skip strictly dominated spikes
+                    std::vector<std::pair<double, double>> pts;
                     for (const auto & pe : anchor->entries) {
-                        if (pe.group_id == g.id && pe.kld_probed) {
-                            const double bd = std::abs(type_bpw(pe.type) - est_bpw);
-                            if (bd < best_bd) { best_bd = bd; best_pe = &pe; }
+                        if (pe.group_id != g.id || !pe.kld_probed) { continue; }
+                        if (!ladder_set.empty() && ladder_set.find(pe.type) == ladder_set.end()) { continue; }
+                        pts.emplace_back(type_bpw(pe.type), std::max(0.0, pe.delta.weighted(opts.corpus_weights).mean_kld));
+                    }
+                    std::sort(pts.begin(), pts.end(), [](const auto & a, const auto & b) {
+                        if (a.first != b.first) { return a.first < b.first; }
+                        return a.second > b.second;
+                    });
+                    double best_smaller = std::numeric_limits<double>::infinity();
+                    double best_bd = 1e9;
+                    double best_dk = 0.0;
+                    bool found = false;
+                    for (const auto & [bpw_i, dk_i] : pts) {
+                        if (std::isfinite(best_smaller) && dk_i > std::max(best_smaller * 1.10, best_smaller + 2e-3)) {
+                            continue;
+                        }
+                        best_smaller = std::min(best_smaller, dk_i);
+                        const double bd = std::abs(bpw_i - target_bpw);
+                        if (bd < best_bd) {
+                            best_bd = bd;
+                            best_dk = dk_i;
+                            found = true;
                         }
                     }
-                    if (best_pe) {
-                        est_k += std::max(0.0, best_pe->delta.weighted(opts.corpus_weights).mean_kld);
+                    if (found) {
+                        est_k += best_dk;
                     }
                 }
-            }
-            shared_kld_scale = std::max(0.025, est_k);
+                return est_k;
+            };
+            const double est_k_total = est_k_at(est_bpw, /*skip_ple=*/false);
+            const double est_k_vram  = has_gpu_hw ? est_k_at(est_bpw_vram, /*skip_ple=*/true) : 0.0;
+            // On large-RAM hybrid machines where lossless fits in host RAM, est_k_total collapses to ~0 while
+            // speeding up via VRAM offloading crosses substantial KLD steps. Anchor the KLD scale using the
+            // VRAM-fit operating point (capped at 0.25 so extreme sub-2bpw models don't over-compress).
+            shared_kld_scale = std::max({ 0.025, est_k_total, std::min(0.25, 0.75 * est_k_vram) });
         }
         if (opts.target_gen_tps > 0.0) {
             shared_ref_gen = 1e6 / opts.target_gen_tps;
@@ -1622,7 +1669,7 @@ quant_advisor_solve_result quant_advisor_solve(const quant_advisor_inventory & i
             }
             const double active_frac = (inv.n_expert > 0 && inv.n_expert_used > 0)
                 ? std::min(1.0, (double) inv.n_expert_used / (double) inv.n_expert + 0.04) : 1.0;
-            const double active_bytes = (double) inv.trunk_elements() * active_frac * (4.5 / 8.0);
+            const double active_bytes = (double) active_trunk_ne * active_frac * (4.5 / 8.0);
             shared_ref_gen = std::max(500.0, (active_bytes / ref_bw) * 1e6 + 2000.0);
         }
         if (opts.target_pp_tps > 0.0) {
@@ -1868,12 +1915,22 @@ bool quant_advisor_load_solve_config(const std::string & path, quant_advisor_sol
         if (j.contains("preset") && !j["preset"].get<std::string>().empty()) {
             quant_advisor_apply_solve_preset(j["preset"].get<std::string>(), opts);
         }
-        if (j.contains("mode")) {
+        bool explicit_mode = false;
+        if (j.contains("mode") && !j["mode"].get<std::string>().empty()) {
             const std::string m = j["mode"].get<std::string>();
-            if (m == "elastic") { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; }
-            else if (m == "min_kld") { opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED; }
-            else if (m == "min_time") { opts.mode = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD; }
-            else if (m == "weighted") { opts.mode = QUANT_ADVISOR_MODE_WEIGHTED; }
+            if (m == "elastic") {
+                opts.mode = QUANT_ADVISOR_MODE_ELASTIC;
+                explicit_mode = true;
+            } else if (m == "min_kld" || m == "min_kld_for_speed" || m == "min-kld-for-speed") {
+                opts.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+                explicit_mode = true;
+            } else if (m == "min_time" || m == "min_time_for_kld" || m == "min-time-for-kld") {
+                opts.mode = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+                explicit_mode = true;
+            } else if (m == "weighted") {
+                opts.mode = QUANT_ADVISOR_MODE_WEIGHTED;
+                explicit_mode = true;
+            }
         }
         if (j.contains("workload"))              { opts.workload = j["workload"].get<std::string>(); }
         if (j.contains("n_ctx"))                 { opts.n_ctx = j["n_ctx"].get<uint32_t>(); }
@@ -1912,7 +1969,7 @@ bool quant_advisor_load_solve_config(const std::string & path, quant_advisor_sol
                 if (tk != GGML_TYPE_COUNT && tv != GGML_TYPE_COUNT) { opts.kv_opts.emplace_back(tk, tv); }
             }
         }
-        if (j.contains("e_gen"))                 { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; opts.e_gen = j["e_gen"].get<double>(); }
+        if (j.contains("e_gen"))                 { if (!explicit_mode) { opts.mode = QUANT_ADVISOR_MODE_ELASTIC; } opts.e_gen = j["e_gen"].get<double>(); }
         if (j.contains("e_pp"))                  { opts.e_pp = j["e_pp"].get<double>(); }
         if (j.contains("target_gen_tps"))        { opts.target_gen_tps = j["target_gen_tps"].get<double>(); }
         if (j.contains("target_pp_tps"))         { opts.target_pp_tps = j["target_pp_tps"].get<double>(); }
@@ -1945,6 +2002,10 @@ bool quant_advisor_load_solve_config(const std::string & path, quant_advisor_sol
         if (j.contains("time_limit_s"))          { opts.time_limit_s = j["time_limit_s"].get<double>(); }
         if (j.contains("mip_rel_gap"))           { opts.mip_rel_gap = j["mip_rel_gap"].get<double>(); }
         if (j.contains("min_gen_tps"))           { opts.min_gen_tps = j["min_gen_tps"].get<double>(); }
+        if (j.contains("max_kld"))               { opts.max_kld = j["max_kld"].get<double>(); }
+        if (opts.mode == QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED && opts.min_gen_tps <= 0.0 && opts.target_gen_tps > 0.0) {
+            opts.min_gen_tps = opts.target_gen_tps;
+        }
         if (j.contains("output_gguf_hint"))      { opts.output_gguf_hint = j["output_gguf_hint"].get<std::string>(); }
         return true;
     } catch (const std::exception & e) {
@@ -1963,9 +2024,14 @@ std::vector<quant_advisor_solve_result> quant_advisor_solve_pareto(const quant_a
 
     if (opts.mode == QUANT_ADVISOR_MODE_ELASTIC) {
         const double log_lo = std::log(0.03);
-        const double log_hi = std::log(2.50);
+        const double log_hi = std::log(3.00);
         const double pp_ratio = opts.e_gen > 1e-6 ? std::clamp(opts.e_pp / opts.e_gen, 0.0, 1.0) : 0.25;
         std::set<std::string> seen;
+        auto push_unique = [&](quant_advisor_solve_result && ri) {
+            if (ri.ok && seen.insert(ri.recipe.hash() + "|" + std::to_string((int) std::llround(ri.recipe.predicted_gen_tps))).second) {
+                out.push_back(std::move(ri));
+            }
+        };
         for (int i = 0; i < n; ++i) {
             const double frac = (n == 1) ? 0.0 : (double) i / (double) (n - 1);
             quant_advisor_solve_options oi = opts;
@@ -1973,11 +2039,39 @@ std::vector<quant_advisor_solve_result> quant_advisor_solve_pareto(const quant_a
             oi.e_pp  = oi.e_gen * pp_ratio;
             oi.target_gen_tps = 0.0;
             oi.target_pp_tps  = 0.0;
-            auto ri = quant_advisor_solve(inv, sens, hw, oi);
-            if (ri.ok && seen.insert(ri.recipe.hash() + "|" + std::to_string((int) ri.recipe.predicted_gen_tps)).second) {
-                out.push_back(std::move(ri));
+            push_unique(quant_advisor_solve(inv, sens, hw, oi));
+        }
+        // Always anchor both ends of the achievable speed-quality frontier and fill any collapsed/wide gaps
+        // using epsilon-constraint (min_kld_for_speed) solves so non-convex cliffs are never missed.
+        quant_advisor_solve_options o_qual = opts;
+        o_qual.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+        o_qual.min_gen_tps = 0.0;
+        o_qual.max_request_s = 0.0;
+        auto r_qual = quant_advisor_solve(inv, sens, hw, o_qual);
+        const double tps_lo = r_qual.ok ? r_qual.recipe.predicted_gen_tps : 0.0;
+        push_unique(std::move(r_qual));
+
+        quant_advisor_solve_options o_fast = opts;
+        o_fast.mode = QUANT_ADVISOR_MODE_MIN_TIME_FOR_KLD;
+        o_fast.max_kld = 1e6;
+        auto r_fast = quant_advisor_solve(inv, sens, hw, o_fast);
+        const double tps_hi = r_fast.ok ? r_fast.recipe.predicted_gen_tps : 0.0;
+        push_unique(std::move(r_fast));
+
+        if (tps_lo > 0.0 && tps_hi > tps_lo * 1.12 && (int) out.size() < std::min(n, 5)) {
+            const int fill_n = std::max(2, std::min(n - 2, 4));
+            for (int i = 1; i <= fill_n; ++i) {
+                const double frac = (double) i / (double) (fill_n + 1);
+                quant_advisor_solve_options oi = opts;
+                oi.mode = QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED;
+                oi.min_gen_tps = tps_lo + frac * (tps_hi - tps_lo);
+                oi.target_gen_tps = 0.0;
+                push_unique(quant_advisor_solve(inv, sens, hw, oi));
             }
         }
+        std::sort(out.begin(), out.end(), [](const auto & a, const auto & b) {
+            return a.recipe.predicted_gen_tps < b.recipe.predicted_gen_tps;
+        });
         return out;
     }
 

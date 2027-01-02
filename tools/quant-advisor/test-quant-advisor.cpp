@@ -1930,6 +1930,28 @@ void test_moe_compute_store_and_depolluted_mem_profile() {
         moe_g0, moe_g1);
 }
 
+void test_solve_config_explicit_mode_preservation() {
+    const std::string cfg_path = "/tmp/test_qa_explicit_mode.json";
+    {
+        std::ofstream f(cfg_path);
+        f << R"({
+            "mode": "min_kld_for_speed",
+            "e_gen": 1.2,
+            "e_pp": 0.25,
+            "target_gen_tps": 42.5,
+            "max_kld": 0.35
+        })";
+    }
+    quant_advisor_solve_options opts;
+    std::string err;
+    CHECK(quant_advisor_load_solve_config(cfg_path, opts, err));
+    CHECK(opts.mode == QUANT_ADVISOR_MODE_MIN_KLD_FOR_SPEED);
+    CHECK(std::abs(opts.min_gen_tps - 42.5) < 1e-6);
+    CHECK(std::abs(opts.max_kld - 0.35) < 1e-6);
+    std::remove(cfg_path.c_str());
+    std::printf("[PASS] test_solve_config_explicit_mode_preservation\n");
+}
+
 } // namespace
 
 int main() {
@@ -1953,6 +1975,7 @@ int main() {
     test_elastic_gpu_exclusion_mainline_and_solve_config();
     test_pooled_byte_cap_bucketing_and_attribution();
     test_moe_compute_store_and_depolluted_mem_profile();
+    test_solve_config_explicit_mode_preservation();
     std::printf("All quant-advisor unit tests passed!\n");
     return 0;
 }
